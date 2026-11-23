@@ -127,8 +127,14 @@ def tiny_audio_encoder(omni_ctx: None) -> Iterator[Qwen3OmniMoeAudioEncoder]:
     ],
 )
 def test_maybe_patch_qwen3_omni_thinker_scoping(
-    architectures: list[str] | None, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
+    architectures: list[str] | None,
+    expected: bool,
 ) -> None:
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.qwen3omni_talker.maybe_patch_qwen3_omni_talker",
+        lambda *_: False,
+    )
     with restore_class_attrs(Qwen3OmniMoeAudioEncoder, _PATCHED_ATTRS):
         orig_forward = Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata
         orig_prepare = Qwen3OmniMoeAudioEncoder.prepare_encoder_metadata

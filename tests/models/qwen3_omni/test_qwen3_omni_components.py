@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU vs. float32 CPU parity and recompile tests for the Qwen3-Omni Audio Encoder."""
+"""TPU vs. float32 CPU parity and recompile tests for Qwen3-Omni components."""
 
 from __future__ import annotations
 
@@ -26,15 +26,27 @@ from transformers import Qwen3OmniMoeAudioEncoderConfig
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder as HfQwen3OmniMoeAudioEncoder,
 )
+from vllm_omni.model_executor.models.common.qwen3_code_predictor import (
+    CodePredictorWrapper,
+    CodePredictorWrapperConfig,
+)
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeAudioEncoder,
     _get_feat_extract_output_lengths,
 )
 
+from tests.models.qwen3_omni.utils import (
+    TINY_CP_CONFIG,
+    init_linear_weights,
+    isolate_talker_patch_targets,
+)
 from tests.omni_test_utils import (
     assert_all_loaded,
     assert_parity,
     restore_class_attrs,
+)
+from vllm_omni_torchtpu.patches.qwen3omni_talker import (
+    maybe_patch_qwen3_omni_talker,
 )
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_audio_forward_with_encoder_metadata,
@@ -360,3 +372,136 @@ def test_audio_encoder_static_bucketing_avoids_tpu_recompiles(
     before = len(torch.tpu._get_cache_stats().per_entry_stats)
     _run_tpu_audio_with_metadata(tpu, [620])
     assert len(torch.tpu._get_cache_stats().per_entry_stats) > before
+
+
+@pytest.mark.parametrize(
+    ("use_parallel_embedding", "use_projection", "talker_hidden_size", "return_proj"),
+    [
+        (True, False, TINY_CP_CONFIG.hidden_size, True),
+        (False, True, 48, False),
+    ],
+    ids=["qwen3_omni_default", "projected_codes_only"],
+)
+def test_code_predictor_wrapper_on_tpu_matches_cpu_reference(
+    omni_ctx: None,
+    use_parallel_embedding: bool,
+    use_projection: bool,
+    talker_hidden_size: int,
+    return_proj: bool,
+) -> None:
+    """Patched CodePredictorWrapper matches unpatched CPU reference on TPU inputs."""
+    if not torch.accelerator.is_available():
+        pytest.fail("Needs a TPU to verify CodePredictorWrapper TPU offload.")
+
+    with isolate_talker_patch_targets():
+        torch.manual_seed(0)
+        wrapper_cfg = CodePredictorWrapperConfig(
+            use_parallel_embedding=use_parallel_embedding,
+            use_projection=use_projection,
+            use_cuda_graphs=False,
+            return_proj_buf=return_proj,
+        )
+        # Run reference BEFORE installing the TPU patch to avoid self-comparison.
+        ref_wrapper = CodePredictorWrapper(
+            vllm_config=SimpleNamespace(model_config=SimpleNamespace()),
+            cp_config=TINY_CP_CONFIG,
+            wrapper_config=wrapper_cfg,
+            talker_hidden_size=talker_hidden_size,
+        ).eval()
+        init_linear_weights(ref_wrapper, seed=0)
+        ref_wrapper.set_sampling_params(do_sample=False)
+
+        layer0_code = torch.tensor([[3], [5]], dtype=torch.long)
+        layer0_embed = torch.randn(2, 1, talker_hidden_size)
+        last_talker_hidden = torch.randn(2, 1, talker_hidden_size)
+        sample_uniforms = torch.rand(
+            2, TINY_CP_CONFIG.num_code_groups - 1, TINY_CP_CONFIG.vocab_size
+        )
+
+        with torch.no_grad():
+            ref_out = ref_wrapper(
+                layer0_code=layer0_code,
+                layer0_embed=layer0_embed,
+                last_talker_hidden=last_talker_hidden,
+                do_sample=True,
+                sample_uniforms=sample_uniforms,
+            )
+
+        assert (
+            maybe_patch_qwen3_omni_talker(["Qwen3OmniMoeForConditionalGeneration"])
+            is True
+        )
+
+        tpu_dev = torch.device("tpu")
+        tpu_wrapper = CodePredictorWrapper(
+            vllm_config=SimpleNamespace(model_config=SimpleNamespace()),
+            cp_config=TINY_CP_CONFIG,
+            wrapper_config=wrapper_cfg,
+            talker_hidden_size=talker_hidden_size,
+        ).eval()
+        tpu_wrapper.load_state_dict(ref_wrapper.state_dict())
+        tpu_wrapper.set_sampling_params(do_sample=False)
+        tpu_wrapper = tpu_wrapper.to(tpu_dev)
+
+        with torch.no_grad():
+            tpu_out = tpu_wrapper(
+                layer0_code=layer0_code.to(tpu_dev),
+                layer0_embed=layer0_embed.to(tpu_dev),
+                last_talker_hidden=last_talker_hidden.to(tpu_dev),
+                do_sample=True,
+                sample_uniforms=sample_uniforms.to(tpu_dev),
+            )
+
+        assert next(tpu_wrapper.parameters()).device.type == "cpu"
+        if return_proj:
+            ref_codes, ref_proj = ref_out
+            tpu_codes, tpu_proj = tpu_out
+            assert tpu_codes.device.type == "tpu"
+            assert tpu_proj.device.type == "tpu"
+            assert torch.equal(tpu_codes.cpu(), ref_codes)
+            assert_parity(
+                tpu_proj,
+                ref_proj,
+                name="CodePredictorWrapper proj_buf",
+                max_rel_l2=1e-4,
+                max_abs=1e-4,
+            )
+        else:
+            assert isinstance(tpu_out, torch.Tensor)
+            assert tpu_out.device.type == "tpu"
+            assert torch.equal(tpu_out.cpu(), ref_out)
+
+
+def test_patched_talker_preprocess_moves_tpu_codes_to_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Patched talker_preprocess offloads a real TPU codes tensor to CPU."""
+    if not torch.accelerator.is_available():
+        pytest.fail("Needs a TPU to verify talker_preprocess CPU offload.")
+
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
+        Qwen3OmniMoeForConditionalGeneration,
+    )
+
+    tpu_dev = torch.device("tpu")
+    expected = torch.randint(0, 64, (3, 16), dtype=torch.long)
+
+    def _fake_orig(self, input_ids, input_embeds, *args, **kwargs):
+        return input_ids, input_embeds, {"codes": {"audio": expected.to(tpu_dev)}}
+
+    with isolate_talker_patch_targets():
+        monkeypatch.setattr(
+            Qwen3OmniMoeForConditionalGeneration, "talker_preprocess", _fake_orig
+        )
+        assert (
+            maybe_patch_qwen3_omni_talker(["Qwen3OmniMoeForConditionalGeneration"])
+            is True
+        )
+        in_ids = torch.tensor([1, 2, 3], dtype=torch.long, device=tpu_dev)
+        in_embeds = torch.randn(3, 8, device=tpu_dev)
+        _, _, update_dict = Qwen3OmniMoeForConditionalGeneration.talker_preprocess(
+            SimpleNamespace(), in_ids, in_embeds
+        )
+        got = update_dict["codes"]["audio"]
+        assert got.device.type == "cpu"
+        assert torch.equal(got, expected)

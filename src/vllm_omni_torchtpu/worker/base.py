@@ -67,3 +67,13 @@ class OmniTPUWorkerBase(TPUWorker):
             "allocated_bytes": stats.allocated_bytes,
             "reserved_bytes": stats.reserved_bytes,
         }
+
+    def shutdown(self) -> None:
+        """Close runner-owned Omni connector resources before worker shutdown."""
+        runner = getattr(self, "model_runner", None)
+        runner_shutdown = getattr(runner, "shutdown", None)
+        try:
+            if callable(runner_shutdown):
+                runner_shutdown()
+        finally:
+            super().shutdown()

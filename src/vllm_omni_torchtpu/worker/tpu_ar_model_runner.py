@@ -26,6 +26,9 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.patches.qwen3omni_talker import (
+    maybe_patch_qwen3_omni_talker,
+)
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _AUDIO_CHUNK_BUCKETS,
     _padded_audio_forward,
@@ -132,6 +135,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             self.model_config.architectures,
             enforce_eager=self.enforce_eager,
         )
+        maybe_patch_qwen3_omni_talker(self.model_config.architectures)
         super().load_model()
         model = self.get_model()
         has_unsupported_flags = [

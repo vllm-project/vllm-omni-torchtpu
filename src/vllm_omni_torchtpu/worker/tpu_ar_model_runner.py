@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.multimodal.utils import copy_mm_embedding_modality
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
@@ -40,7 +42,9 @@ from vllm_omni_torchtpu.patches.qwen3omni_talker import (
 )
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _AUDIO_CHUNK_BUCKETS,
+    _VISION_PATCH_BUCKETS,
     _padded_audio_forward,
+    _padded_vit_forward,
     maybe_patch_qwen3_omni_thinker,
 )
 from vllm_omni_torchtpu.worker.tpu_model_runner import (
@@ -57,6 +61,13 @@ def _get_audio_encoder(model: Any) -> Any | None:
     thinker = getattr(model, "thinker", None)
     target = thinker if thinker is not None else model
     return getattr(target, "audio_tower", None)
+
+
+def _get_vision_encoder(model: Any) -> Any | None:
+    """Return the vision encoder if present on ``model`` or ``model.thinker``."""
+    thinker = getattr(model, "thinker", None)
+    target = thinker if thinker is not None else model
+    return getattr(target, "visual", None)
 
 
 def _reachable_audio_buckets(
@@ -97,6 +108,41 @@ def _precompile_audio_encoder(audio_tower: Any, buckets: tuple[int, ...]) -> Non
         )
         dummy_lens = torch.tensor([num_frames], device="cpu", dtype=torch.long)
         out = audio_tower(dummy_feats, dummy_lens)
+        if out.device.type == "tpu":
+            synchronize_tensors(out)
+
+
+def _reachable_vision_buckets(visual: Any, max_vision_tokens: int) -> tuple[int, ...]:
+    """Return static vision patch buckets reachable within ``max_vision_tokens``."""
+    if max_vision_tokens <= 0:
+        return ()
+    merge_unit = int(getattr(visual, "spatial_merge_size", 2)) ** 2
+    max_patches = max_vision_tokens * merge_unit
+    last_bucket = next(
+        (b for b in _VISION_PATCH_BUCKETS if max_patches <= b),
+        _VISION_PATCH_BUCKETS[-1],
+    )
+    return tuple(b for b in _VISION_PATCH_BUCKETS if b <= last_bucket)
+
+
+@torch.no_grad()
+def _precompile_vision_encoder(visual: Any, buckets: tuple[int, ...]) -> None:
+    """Warm each static vision encoder bucket with zero host-side patch inputs."""
+    patch_embed = visual.patch_embed
+    patch_dim = (
+        patch_embed.proj.in_channels
+        * patch_embed.temporal_patch_size
+        * patch_embed.patch_size**2
+    )
+    dtype = patch_embed.proj.weight.dtype
+    for bucket_patches in buckets:
+        dummy_pixels = torch.zeros(
+            (bucket_patches, patch_dim),
+            device="cpu",
+            dtype=dtype,
+        )
+        dummy_grid = torch.tensor([[1, 64, bucket_patches // 64]], dtype=torch.int32)
+        out = visual(dummy_pixels, dummy_grid)
         if out.device.type == "tpu":
             synchronize_tensors(out)
 
@@ -206,13 +252,59 @@ def _merge_chunk_payload(
     return merged
 
 
+def _slice_mm_embeds_by_row_indices(
+    mm_embeds: Sequence[torch.Tensor],
+    row_indices: torch.Tensor,
+) -> list[torch.Tensor]:
+    """Slice ``mm_embeds`` across a contiguous 1D range of concatenated rows.
+
+    Preserves each item's feature width and ``.modality`` attribute across
+    chunk boundaries without concatenating mixed-dimension tensors.
+    """
+    if row_indices.ndim != 1:
+        raise ValueError(
+            f"Expected 1D row_indices, got shape {tuple(row_indices.shape)}."
+        )
+    if row_indices.numel() == 0:
+        return []
+
+    total_rows = sum(int(emb.shape[0]) for emb in mm_embeds)
+    start = int(row_indices[0].item())
+    end = int(row_indices[-1].item()) + 1
+    if start < 0 or end > total_rows or end - start != row_indices.numel():
+        raise ValueError(
+            f"row_indices span [{start}, {end}) (len={row_indices.numel()}) "
+            f"is invalid for {total_rows} cached multimodal embedding rows."
+        )
+    expected = torch.arange(
+        start, end, dtype=row_indices.dtype, device=row_indices.device
+    )
+    if not torch.equal(row_indices, expected):
+        raise ValueError(
+            f"row_indices must be a contiguous ascending range [{start}, {end})."
+        )
+
+    result: list[torch.Tensor] = []
+    offset = 0
+    for emb in mm_embeds:
+        n = int(emb.shape[0])
+        item_start, item_end = offset, offset + n
+        offset = item_end
+        if item_end <= start or item_start >= end:
+            continue
+        sliced = emb[max(0, start - item_start) : min(n, end - item_start)]
+        copy_mm_embedding_modality(emb, sliced)
+        result.append(sliced)
+    return result
+
+
 class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
     """TPU runner for autoregressive stages; counterpart of ``GPUARModelRunner``.
 
     Serves the Thinker and Talker stages on TPU, wiring inter-stage Omni
-    connectors (with ``OmniKVTransferManager``) and the Talker's
-    ``preprocess``, ``talker_mtp``, ``postprocess``, and ``make_omni_output``
-    hooks.
+    connectors (with ``OmniKVTransferManager``), multimodal mixed-dimension
+    chunk slicing and DeepStack clearing, and the Talker's ``preprocess``,
+    ``talker_mtp``, ``postprocess``, and ``make_omni_output`` hooks.
     """
 
     _omni_connector_initialized: bool = False
@@ -220,6 +312,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._omni_mm_embeds_list: list[torch.Tensor] | None = None
         self._omni_chunk_req_slice: tuple[int, int] | None = None
         self._omni_chunk_outputs: list[
             tuple[list[tuple[str, int, int, int]], dict[str, Any]]
@@ -330,12 +423,12 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
         return spans
 
     def capture_model(self) -> None:
-        """Precompile backbone and reachable static audio encoder buckets on TPU.
+        """Precompile backbone and reachable static audio/vision buckets on TPU.
 
-        Warms only the patched audio encoder buckets when an audio encoder is
-        present on the loaded stage model (skipping Talker and non-audio stages
-        automatically). Text embeddings and the decoder backbone are already
-        precompiled by ``super().capture_model()``.
+        Warms only patched audio/vision encoder buckets when present on the
+        loaded Thinker stage (skipping Talker and non-MM stages automatically).
+        Text embeddings and the decoder backbone are already precompiled by
+        ``super().capture_model()``.
         """
         super().capture_model()
         if (
@@ -344,38 +437,90 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             or self.model_stage not in (None, "thinker")
         ):
             return
-        audio_tower = _get_audio_encoder(self.model)
-        if audio_tower is None or getattr(audio_tower, "_tpu_enforce_eager", False):
-            return
-        forward_fn = getattr(audio_tower.forward, "__func__", audio_tower.forward)
-        if forward_fn is not _padded_audio_forward:
-            return
-        mm_config = getattr(self.model_config, "multimodal_config", None)
-        if mm_config is not None and mm_config.get_limit_per_prompt("audio") == 0:
-            return
-        max_audio_tokens = (
+        max_mm_tokens = (
             self.mm_budget.get_encoder_budget()
             if self.mm_budget is not None
             else self.scheduler_config.max_num_encoder_input_tokens
         )
         max_model_len = getattr(self.model_config, "max_model_len", None)
         if max_model_len is not None:
-            max_audio_tokens = min(max_audio_tokens, max_model_len)
-        buckets = _reachable_audio_buckets(audio_tower, max_audio_tokens)
-        if not buckets:
+            max_mm_tokens = min(max_mm_tokens, max_model_len)
+        mm_config = getattr(self.model_config, "multimodal_config", None)
+
+        audio_tower = _get_audio_encoder(self.model)
+        audio_buckets: tuple[int, ...] = ()
+        if (
+            audio_tower is not None
+            and not getattr(audio_tower, "_tpu_enforce_eager", False)
+            and getattr(audio_tower.forward, "__func__", audio_tower.forward)
+            is _padded_audio_forward
+            and (mm_config is None or mm_config.get_limit_per_prompt("audio") != 0)
+        ):
+            audio_buckets = _reachable_audio_buckets(audio_tower, max_mm_tokens)
+
+        visual = _get_vision_encoder(self.model)
+        vision_buckets: tuple[int, ...] = ()
+        if (
+            visual is not None
+            and getattr(visual.forward, "__func__", visual.forward)
+            is _padded_vit_forward
+            and (
+                mm_config is None
+                or mm_config.get_limit_per_prompt("image") != 0
+                or mm_config.get_limit_per_prompt("video") != 0
+            )
+        ):
+            vision_buckets = _reachable_vision_buckets(visual, max_mm_tokens)
+
+        if not audio_buckets and not vision_buckets:
             return
         # TODO: remove once vllm-torchtpu-core includes vllm-torchtpu#2823
         # (which moves runtime thread setup into TPUWorker.load_model).
         set_torch_threads_for_runtime()
-        with self._precompile_timed("multimodal audio encoder"):
-            _precompile_audio_encoder(audio_tower, buckets)
+        if audio_buckets:
+            with self._precompile_timed("multimodal audio encoder"):
+                _precompile_audio_encoder(audio_tower, audio_buckets)
+        if vision_buckets:
+            with self._precompile_timed("multimodal vision encoder"):
+                _precompile_vision_encoder(visual, vision_buckets)
+
+    # TODO: retire the row-index proxy (_gather_mm_embeddings / _get_model_inputs /
+    # execute_model cleanup) once core TPUModelRunner.execute_model slices
+    # list[torch.Tensor] per chunk without concatenating via torch.cat.
+    def _gather_mm_embeddings(
+        self,
+        scheduler_output: Any,
+        shift_computed_tokens: int = 0,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Gather multimodal embeddings without concatenating mixed feature widths.
+
+        Upstream: ``GPUModelRunner._gather_mm_embeddings`` (called from
+        ``TPUModelRunner.execute_model``).
+        Stayed the same: delegates encoder lookup, caching, and placeholder
+        masking (``mm_embeds``, ``is_mm_embed``) to ``super()._gather_mm_embeddings``.
+        Adapted for TPU: caches ``mm_embeds`` (which mix DeepStack vision
+        tensors and audio tensors of different widths) in
+        ``self._omni_mm_embeds_list`` and returns a 1D row-index range
+        ``[torch.arange(total_rows)]`` so ``TPUModelRunner.execute_model``'s
+        ``torch.cat`` and per-chunk slicing operate on uniform 1D indices while
+        ``_get_model_inputs`` reconstructs each item with its ``.modality`` tag.
+        """
+        mm_embeds, is_mm_embed = super()._gather_mm_embeddings(
+            scheduler_output, shift_computed_tokens
+        )
+        if not mm_embeds:
+            self._omni_mm_embeds_list = None
+            return [], is_mm_embed
+        self._omni_mm_embeds_list = list(mm_embeds)
+        total_rows = sum(int(e.shape[0]) for e in mm_embeds)
+        return [torch.arange(total_rows, dtype=torch.long)], is_mm_embed
 
     def _get_model_inputs(
         self,
         input_ids: torch.Tensor,
         mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Run base multimodal input prep plus Talker ``preprocess`` / ``talker_mtp``.
+        """Resolve MM slices, DeepStack guards, and ``preprocess`` / ``talker_mtp``.
 
         Upstream: ``GPUARModelRunner`` per-request ``preprocess`` and
         ``talker_mtp`` execution in ``vllm_omni/worker/gpu_ar_model_runner.py``.
@@ -384,13 +529,46 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
         request, updates ``model_intermediate_buffer``, and on decode steps runs
         ``model.talker_mtp(...)`` to fold residual acoustic embeddings into
         ``inputs_embeds`` and record ``codes["audio"]``.
-        Adapted for TPU: slices/writes ``inputs_embeds[s:e]`` across TPU
-        execution chunks (``_chunk_req_spans``) without CUDAGraph staging
-        buffers, and detaches ``code_predictor_codes`` to CPU.
+        Adapted for TPU: resolves 1D multimodal row-index slices first via
+        ``_slice_mm_embeds_by_row_indices``, clears/flushes DeepStack buffers
+        across steps (handling both standalone and wrapped ``.thinker`` models),
+        slices/writes ``inputs_embeds[s:e]`` across TPU execution chunks
+        (``_chunk_req_spans``) without CUDAGraph staging buffers, and detaches
+        ``code_predictor_codes`` to CPU.
         """
+        if mm_embed_inputs is not None and self._omni_mm_embeds_list is not None:
+            chunk_embeds, is_mm_embed = mm_embed_inputs
+            if len(chunk_embeds) == 1 and chunk_embeds[0].ndim == 1:
+                mm_embed_inputs = (
+                    _slice_mm_embeds_by_row_indices(
+                        self._omni_mm_embeds_list, chunk_embeds[0]
+                    ),
+                    is_mm_embed,
+                )
+
+        ds_model = getattr(self.model, "thinker", None) or self.model
+        use_deepstack = bool(
+            self.supports_mm_inputs
+            and getattr(ds_model, "use_deepstack", False)
+            and getattr(ds_model, "deepstack_input_embeds", None)
+        )
+        cleared_deepstack = (
+            use_deepstack and ds_model.deepstack_input_embeds_num_tokens > 0
+        )
+        if cleared_deepstack:
+            ds_model._clear_deepstack_input_embeds(
+                ds_model.deepstack_input_embeds_num_tokens
+            )
         model_input_ids, inputs_embeds = super()._get_model_inputs(
             input_ids, mm_embed_inputs
         )
+        if (
+            use_deepstack
+            and (cleared_deepstack or ds_model.deepstack_input_embeds_num_tokens > 0)
+            and inputs_embeds is not None
+            and inputs_embeds.device.type == "tpu"
+        ):
+            synchronize_tensors(ds_model.deepstack_input_embeds, wait=False)
         orig_model = _unwrap_model(self.model)
         chunk_spans = self._chunk_req_spans()
         if getattr(orig_model, "has_preprocess", False) and chunk_spans:
@@ -654,6 +832,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             )
         finally:
             self._omni_chunk_req_slice = None
+            self._omni_mm_embeds_list = None
 
     def sample_tokens(
         self, grammar_output: GrammarOutput | None = None

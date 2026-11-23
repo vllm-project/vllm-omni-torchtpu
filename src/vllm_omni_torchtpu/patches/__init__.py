@@ -542,11 +542,18 @@ def apply_omni_ar_model_patches(
     Returns:
         ``True`` if a patch was newly installed, ``False`` otherwise.
     """
+    from vllm_omni_torchtpu.patches.qwen3omni_talker import (
+        maybe_patch_qwen3_omni_talker,
+    )
     from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
         maybe_patch_qwen3_omni_thinker,
     )
 
-    return maybe_patch_qwen3_omni_thinker(architectures, enforce_eager=enforce_eager)
+    thinker_patched = maybe_patch_qwen3_omni_thinker(
+        architectures, enforce_eager=enforce_eager
+    )
+    talker_patched = maybe_patch_qwen3_omni_talker(architectures)
+    return thinker_patched or talker_patched
 
 
 def precompile_omni_ar_encoders(

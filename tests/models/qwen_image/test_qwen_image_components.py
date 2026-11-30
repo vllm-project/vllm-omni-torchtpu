@@ -303,7 +303,8 @@ class TestQwenJointAttention:
         assert tpu_out.shape == (batch_size, seq_len, num_heads, head_size)
         assert torch.all(torch.isfinite(tpu_out_cpu))
 
-        # Measured max abs error: TpuSDPAImpl 0.000482, TpuFlashAttentionImpl 0.000714
+        # Measured on TPU v7x: TpuSDPAImpl max abs 0.001930 (rel L2 5.19e-03),
+        # TpuFlashAttentionImpl max abs 0.000714 (rel L2 2.33e-03)
         assert_parity(
             tpu_out_cpu,
             ref_out,

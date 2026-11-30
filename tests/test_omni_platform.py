@@ -47,10 +47,6 @@ from vllm_omni_torchtpu.attention import (
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
-    _QWEN_ENCODER_MASK_CACHE_MAXSIZE,
-    _QWEN_IMAGE_FORWARD_PARAMS,
-    _QWEN_IMAGE_FORWARD_SOURCE_SHA256,
-    _QWEN_IMAGE_MASK_ONCE_PATCHED,
     _SDPA_FALLBACK_PATCHED,
     _SPLIT_ROPE_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
@@ -58,10 +54,17 @@ from vllm_omni_torchtpu.patches import (
     _patch_diffusion_worker_d2h_stream,
     _patch_ltx2_split_rope,
     _patch_ltx2_vocoder_cpu_init,
-    _patch_qwen_image_mask_once,
     _patch_sdpa_fallback_dispatch,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
+)
+from vllm_omni_torchtpu.patches import qwen_image as qwen_image_patches
+from vllm_omni_torchtpu.patches.qwen_image import (
+    _QWEN_ENCODER_MASK_CACHE_MAXSIZE,
+    _QWEN_IMAGE_FORWARD_PARAMS,
+    _QWEN_IMAGE_FORWARD_SOURCE_SHA256,
+    _QWEN_IMAGE_MASK_ONCE_PATCHED,
+    _patch_qwen_image_mask_once,
 )
 from vllm_omni_torchtpu.platform import OmniTpuPlatform
 from vllm_omni_torchtpu.rope import (
@@ -783,10 +786,10 @@ def test_qwen_image_mask_once_inference_mode_cache_safety(monkeypatch, qwen_mask
         assert any(t is resizable for t in cached_tensors)
         assert resizable.untyped_storage().data_ptr() == 0
 
-        orig_storage_data_ptr = patches._storage_data_ptr
+        orig_storage_data_ptr = qwen_image_patches._storage_data_ptr
         fresh = torch.zeros(2, 4, dtype=torch.bool)
         monkeypatch.setattr(
-            patches,
+            qwen_image_patches,
             "_storage_data_ptr",
             lambda tensor: old_ptr
             if tensor is fresh
@@ -899,7 +902,7 @@ def test_qwen_image_mask_once_drift_guard(monkeypatch):
     cls = qwen_image_transformer.QwenImageTransformer2DModel
     warnings_logged: list[str] = []
     monkeypatch.setattr(
-        "vllm_omni_torchtpu.patches.logger.warning",
+        "vllm_omni_torchtpu.patches.qwen_image.logger.warning",
         lambda msg, *args: warnings_logged.append(msg % args if args else msg),
     )
 

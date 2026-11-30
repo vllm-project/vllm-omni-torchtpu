@@ -45,7 +45,6 @@ import pytest
 
 pytest.importorskip("vllm_omni", reason="vllm_omni is required for LTX-2 tests")
 
-from torch_tpu._internal.utils import hardware
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 
 from tests.conftest import OmniRunner
@@ -189,6 +188,8 @@ LTX2_MULTICHIP_DEGREES = {"cfg_parallel_size": 2, "ulysses_degree": 4}
 )
 def test_ltx2_golden_answer_multichip_ulysses_tpu(omni_runner: OmniRunner) -> None:
     """Compare CFG-parallel 2 x Ulysses 4 video and audio with the TPU fp32 golden."""
+    from torch_tpu._internal.utils import hardware
+
     world_size = DiffusionParallelConfig(**LTX2_MULTICHIP_DEGREES).world_size
     # PCI scan: counts TPU devices without starting the TPU runtime here.
     device_count = hardware.get_tpu_device_count()

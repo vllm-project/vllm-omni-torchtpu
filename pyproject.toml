@@ -153,6 +153,13 @@ include = ["vllm_omni_torchtpu*"]
 [tool.setuptools_scm]
 fallback_version = "0.0.0"
 
+[tool.uv]
+# vllm-omni pulls opencv-python (via cosmos-guardrail, retinaface-py) while vLLM
+# pulls opencv-python-headless. Both install into cv2/, and if the GUI build
+# wins, importing cv2 needs libGL.so.1, which TPU VM images may lack. Keep only
+# the headless build.
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
+
 # Default PyPI serves Linux x86_64 wheels of torch and torchvision built with
 # CUDA, which pulls gigabytes of unnecessary nvidia-* runtime dependencies onto
 # TPU hosts. Pin them to the official PyTorch CPU index while resolving all

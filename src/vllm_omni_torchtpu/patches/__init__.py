@@ -76,6 +76,19 @@ def apply_omni_tpu_patches() -> None:
     _register_hy_nomas_hooks()
     _register_flux3_hooks()
     _register_pan2_hooks()
+    from vllm_omni_torchtpu.minimax_h3 import (
+        patch_minimax_h3_checkpoint_modular,
+        patch_video_vae_device_module,
+        patch_video_vae_tile_gather,
+    )
+    from vllm_omni_torchtpu.quantization import register_omni_tpu_quantization
+
+    register_omni_tpu_quantization()
+    _register_open_h3_regenerate_hooks()
+    patch_minimax_h3_checkpoint_modular(import_if_missing=False)
+    if patch_video_vae_tile_gather(import_if_missing=False):
+        patch_video_vae_device_module()
+    _register_minimax_h3_image_hooks()
 
 
 @run_once
@@ -92,6 +105,9 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
     _patch_ltx2_vocoder_cpu_init()
+    from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+    apply_minimax_h3_patches()
 
 
 def apply_omni_general_plugin_patches() -> None:
@@ -105,6 +121,8 @@ def apply_omni_general_plugin_patches() -> None:
     _register_hy_nomas_hooks()
     _register_flux3_hooks()
     _register_pan2_hooks()
+    _register_open_h3_regenerate_hooks()
+    _register_minimax_h3_image_hooks()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -1341,4 +1359,410 @@ def _register_pan2_hooks() -> None:
     )
     _register_post_import_hook(
         "vllm_omni.diffusion.models.pan2.pan2_transformer", _patch_pan2_transformer
+    )
+
+
+def _patch_open_h3_omni_base(omni_base: Any) -> None:
+    import os
+    from pathlib import Path
+
+    orig_init = omni_base.OmniBase.__init__
+    if getattr(orig_init, "_tpu_open_h3_patched", False):
+        return
+
+    def _open_h3_omni_init(self: Any, model: str, **kwargs: Any) -> None:
+        if kwargs.get("lora_path") is None:
+            resolved = omni_base.omni_snapshot_download(model)
+            cand = Path(resolved)
+            if not cand.is_dir():
+                hf_home = Path(os.environ.get("HF_HOME", "/mnt/workspace/hf_cache"))
+                safe = "models--" + str(model).replace("/", "--")
+                snaps = hf_home / "hub" / safe / "snapshots"
+                if snaps.is_dir():
+                    dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
+                    if dirs:
+                        cand = dirs[-1]
+            if (
+                cand / "lora" / "open_h3_regenerate_2k_lora.safetensors"
+            ).is_file() and (
+                cand / "lora" / "sharp_curve_branches.safetensors"
+            ).is_file():
+                model = "MiniMaxAI/MiniMax-H3"
+                kwargs["lora_path"] = str(cand)
+                kwargs.setdefault("task_type", "fl2va")
+                kwargs["trust_remote_code"] = True
+                kwargs["tensor_parallel_size"] = 2
+                kwargs["ulysses_degree"] = 2
+                kwargs["text_encoder_tp_size"] = 4
+                kwargs["vae_patch_parallel_size"] = 4
+        orig_init(self, model=model, **kwargs)
+
+    _open_h3_omni_init._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+    omni_base.OmniBase.__init__ = _open_h3_omni_init
+
+
+def _patch_open_h3_encoder_processing(enc_mod: Any) -> None:
+    orig_prep = enc_mod.prepare_encoder_inputs
+    if getattr(orig_prep, "_tpu_open_h3_patched", False):
+        return
+    enc_mod.MINIMAX_H3_MIN_OUTPUT_SECONDS = 0.1
+    orig_prep_edit = getattr(enc_mod, "prepare_edit_video", None)
+    orig_load_frames = getattr(enc_mod, "load_video_frames", None)
+
+    def _tpu_prepare_edit_video(
+        value: Any,
+        target_width: int,
+        target_height: int,
+        target_frame_count: int,
+        workdir: str,
+        cover: bool = False,
+    ) -> dict[str, Any]:
+        from pathlib import Path
+
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        source = str(value)
+        cap = cv2.VideoCapture(source)
+        raw_frames: list[np.ndarray] = []
+        try:
+            while True:
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    break
+                raw_frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        finally:
+            cap.release()
+        if not raw_frames and callable(orig_prep_edit):
+            return orig_prep_edit(
+                value,
+                target_width=target_width,
+                target_height=target_height,
+                target_frame_count=target_frame_count,
+                workdir=workdir,
+                cover=cover,
+            )
+        resized: list[np.ndarray] = []
+        for rgb in raw_frames[:target_frame_count]:
+            img = Image.fromarray(rgb)
+            if cover:
+                scale = max(target_width / img.width, target_height / img.height)
+                sw = max(target_width, int(round(img.width * scale)))
+                sh = max(target_height, int(round(img.height * scale)))
+                img = img.resize((sw, sh), Image.Resampling.LANCZOS)
+                left = (sw - target_width) // 2
+                top = (sh - target_height) // 2
+                img = img.crop((left, top, left + target_width, top + target_height))
+            else:
+                img = img.resize(
+                    (target_width, target_height), Image.Resampling.LANCZOS
+                )
+            resized.append(np.asarray(img, dtype=np.uint8))
+        while len(resized) < target_frame_count:
+            resized.append(resized[-1].copy())
+        arr = np.stack(resized[:target_frame_count], axis=0)
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        prepared_path = str(Path(workdir) / "prepared_edit.npy")
+        np.save(prepared_path, arr)
+        return {
+            "original_path": source,
+            "prepared_path": prepared_path,
+            "input_has_audio": False,
+            "width": target_width,
+            "height": target_height,
+            "frame_count": target_frame_count,
+        }
+
+    def _tpu_load_video_frames(path: str) -> Any:
+        import numpy as np
+
+        if str(path).endswith(".npy"):
+            return np.load(path)
+        return orig_load_frames(path) if callable(orig_load_frames) else None
+
+    if orig_prep_edit is not None:
+        enc_mod.prepare_edit_video = _tpu_prepare_edit_video
+    if orig_load_frames is not None:
+        enc_mod.load_video_frames = _tpu_load_video_frames
+
+    def _open_h3_prep(prompt: Any, sampling: Any, *args: Any, **kwargs: Any) -> Any:
+        extra = getattr(sampling, "extra_args", None) or {}
+        if extra.get("regenerate") is True and extra.get("aspect_ratio") is None:
+            extra = dict(extra)
+            extra["aspect_ratio"] = "16:9"
+            sampling.extra_args = extra
+        if extra.get("regenerate") is True and isinstance(prompt, dict):
+            mm = prompt.get("multi_modal_data")
+            if isinstance(mm, dict) and "source_video" not in mm and "video" in mm:
+                new_mm = dict(mm)
+                new_mm["source_video"] = new_mm.pop("video")
+                prompt = {**prompt, "multi_modal_data": new_mm}
+        return orig_prep(prompt, sampling, *args, **kwargs)
+
+    _open_h3_prep._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+    enc_mod.prepare_encoder_inputs = _open_h3_prep
+
+
+def _patch_open_h3_pipeline(pipe_mod: Any) -> None:
+    from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+    apply_minimax_h3_patches()
+    import gc
+
+    from vllm_omni.diffusion.models.minimax_h3 import fasth3
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
+
+    _patch_open_h3_encoder_processing(encoder_processing)
+    orig_fuse = fasth3.MiniMaxH3WeightFusion.fuse
+    if not getattr(orig_fuse, "_tpu_open_h3_patched", False):
+
+        def _tpu_eager_release_fuse(
+            self: Any, name: str, weight: torch.Tensor
+        ) -> torch.Tensor:
+            out = orig_fuse(self, name, weight)
+            patch = self._patches.get(name)
+            if patch is not None:
+                patch.low_rank.clear()
+                patch.diff = None
+            return out
+
+        _tpu_eager_release_fuse._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+        fasth3.MiniMaxH3WeightFusion.fuse = _tpu_eager_release_fuse
+
+    orig_apply = fasth3.MiniMaxH3WeightFusion.apply
+    if not getattr(orig_apply, "_tpu_open_h3_patched", False):
+
+        def _tpu_eager_gc_apply(self: Any, weights: Any) -> Any:
+            try:
+                yield from orig_apply(self, weights)
+            finally:
+                gc.collect()
+
+        _tpu_eager_gc_apply._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+        fasth3.MiniMaxH3WeightFusion.apply = _tpu_eager_gc_apply
+    if hasattr(pipe_mod, "prepare_encoder_inputs"):
+        pipe_mod.prepare_encoder_inputs = encoder_processing.prepare_encoder_inputs
+
+    cls = pipe_mod.MiniMaxH3Pipeline
+    orig_regen = cls._prepare_regenerate_inputs
+    if getattr(orig_regen, "_tpu_open_h3_patched", False):
+        return
+    orig_init = cls.__init__
+    if not getattr(orig_init, "_tpu_open_h3_init_patched", False):
+
+        def _tpu_open_h3_init(self: Any, *, od_config: Any, prefix: str = "") -> None:
+            od_config.trust_remote_code = True
+            par = getattr(od_config, "parallel_config", None)
+            if par is not None and getattr(par, "text_encoder_tp_size", 1) == 1:
+                try:
+                    _, _, dit_world = pipe_mod._dit_rank_world()
+                    if dit_world in (2, 4, 8):
+                        par.text_encoder_tp_size = dit_world
+                except Exception as exc:
+                    logger.debug("Skipping text_encoder_tp_size auto-tune: %s", exc)
+            orig_init(self, od_config=od_config, prefix=prefix)
+            if getattr(self, "_regenerate", None) is not None:
+                od_config.lora_path = None
+
+        _tpu_open_h3_init._tpu_open_h3_init_patched = True  # type: ignore[attr-defined]
+        cls.__init__ = _tpu_open_h3_init
+
+    def _tpu_prepare_regenerate_inputs(
+        self: Any, conditioning: Any, sampling: Any
+    ) -> dict[str, Any]:
+        req_f = int(getattr(sampling, "num_frames", 0) or 0)
+        self._tpu_regenerate_requested_frames = req_f
+        extra = dict(getattr(sampling, "extra_args", None) or {})
+        w = getattr(sampling, "width", None)
+        h = getattr(sampling, "height", None)
+        if (
+            extra.get("latent_upscale") is None
+            and w
+            and h
+            and not getattr(sampling, "width_not_provided", False)
+            and not getattr(sampling, "height_not_provided", False)
+        ):
+            extra["latent_upscale"] = {"width": int(w), "height": int(h), "align": 32}
+            sampling.extra_args = extra
+        return orig_regen(self, conditioning, sampling)
+
+    orig_decode = getattr(cls, "decode", None)
+    if callable(orig_decode) and not getattr(
+        orig_decode, "_tpu_open_h3_patched", False
+    ):
+
+        def _tpu_decode(
+            self: Any,
+            video_latent: torch.Tensor,
+            audio_latent: torch.Tensor,
+            *,
+            height: int,
+            width: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            video, audio = orig_decode(
+                self, video_latent, audio_latent, height=height, width=width
+            )
+            req_f = int(getattr(self, "_tpu_regenerate_requested_frames", 0) or 0)
+            if (
+                req_f > 1
+                and isinstance(video, torch.Tensor)
+                and video.ndim == 5
+                and video.shape[2] > req_f
+            ):
+                video = video[:, :, :req_f].contiguous()
+            return video, audio
+
+        _tpu_decode._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+        cls.decode = _tpu_decode
+
+    _tpu_prepare_regenerate_inputs._tpu_open_h3_patched = True  # type: ignore[attr-defined]
+    cls._prepare_regenerate_inputs = _tpu_prepare_regenerate_inputs
+    logger.info(
+        "Applied TPU patch: Open-H3-Regenerate bundle resolution and v2v input mapping."
+    )
+
+
+@run_once
+def _register_open_h3_regenerate_hooks() -> None:
+    _register_post_import_hook(
+        "vllm_omni.entrypoints.omni_base", _patch_open_h3_omni_base
+    )
+    _register_post_import_hook(
+        "vllm_omni.model_executor.models.minimax_h3.encoder_processing",
+        _patch_open_h3_encoder_processing,
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3",
+        _patch_open_h3_pipeline,
+    )
+
+
+def _patch_minimax_h3_image_vae(vae_mod: Any) -> None:
+    import torch.distributed as dist
+
+    cls = vae_mod.MiniMaxH3ImageVAE
+    orig_decode = cls.decode_latent
+    if getattr(orig_decode, "_tpu_h3_img_patched", False):
+        return
+    orig_run_tiles = vae_mod._run_tiles
+
+    def _tpu_run_tiles(
+        tiles: list[torch.Tensor], fn: Any, group: Any
+    ) -> list[torch.Tensor]:
+        world, rank = vae_mod._group_world(group)
+        if (
+            world <= 1
+            or len(tiles) < world
+            or not tiles
+            or getattr(tiles[0].device, "type", None) != "tpu"
+        ):
+            return orig_run_tiles(tiles, fn, group)
+        padded = list(tiles) + [tiles[-1]] * ((-len(tiles)) % world)
+        mine = [
+            fn(tile).detach().to(device="cpu", dtype=torch.float32).contiguous()
+            for tile in padded[rank::world]
+        ]
+        torch.accelerator.synchronize()
+        local = torch.stack(mine)
+        cpu_group = None
+        try:
+            from vllm_omni.diffusion.distributed.parallel_state import (
+                get_world_group,
+            )
+
+            wg = get_world_group()
+            if getattr(wg, "world_size", 0) == world:
+                cpu_group = wg.cpu_group
+        except Exception:
+            cpu_group = None
+        if cpu_group is not None:
+            gathered = [torch.empty_like(local) for _ in range(world)]
+            dist.all_gather(gathered, local, group=cpu_group)
+        else:
+            local_dev = local.to(device=tiles[0].device)
+            gathered_dev = [torch.empty_like(local_dev) for _ in range(world)]
+            torch.accelerator.synchronize()
+            dist.all_gather(gathered_dev, local_dev, group=group)
+            torch.accelerator.synchronize()
+            gathered = [g.cpu() for g in gathered_dev]
+        interleaved = torch.stack(gathered, dim=1).flatten(0, 1)
+        return list(interleaved[: len(tiles)].unbind(0))
+
+    def _tpu_decode_latent(
+        self: Any,
+        latent: torch.Tensor,
+        *,
+        group: Any = None,
+        use_cuda_graph: bool = False,
+    ) -> torch.Tensor:
+        if getattr(self.device, "type", None) != "tpu":
+            return orig_decode(self, latent, group=group, use_cuda_graph=use_cuda_graph)
+        world = vae_mod._group_world(group)[0]
+        if world <= 1:
+            return orig_decode(self, latent, group=group, use_cuda_graph=False)
+        raw = latent.to(device=self.device, dtype=torch.float32).contiguous()
+        raw = raw * self.latents_std.to(raw.device) + self.latents_mean.to(raw.device)
+        self.prepare_decoder_weights(torch.bfloat16)
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16),
+        ):
+            if self.decoder_tiling:
+                decoded = self._tiled(
+                    raw, self._decode_tile, latent_in=True, group=group
+                )
+            else:
+                decoded = self._decode_tile(raw)
+            decoded = decoded.squeeze(2)
+            dev = decoded.device
+            pixels = decoded * self.pixel_std.to(
+                device=dev, dtype=decoded.dtype
+            ) + self.pixel_mean.to(device=dev, dtype=decoded.dtype)
+        return pixels.float().clamp_(0, 1)
+
+    _tpu_run_tiles._tpu_h3_img_patched = True  # type: ignore[attr-defined]
+    vae_mod._run_tiles = _tpu_run_tiles
+    _tpu_decode_latent._tpu_h3_img_patched = True  # type: ignore[attr-defined]
+    cls.decode_latent = _tpu_decode_latent
+
+
+def _patch_minimax_h3_image_pipeline(mod: Any) -> None:
+    from vllm_omni.diffusion.models.minimax_h3 import image_vae, pipeline_minimax_h3
+
+    from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+    apply_minimax_h3_patches()
+    _patch_minimax_h3_image_vae(image_vae)
+    mod._broadcast_tensor = pipeline_minimax_h3._broadcast_tensor
+    cls = mod.MiniMaxH3ImagePipeline
+    orig_init = cls.__init__
+    if not getattr(orig_init, "_tpu_h3_img_init_patched", False):
+
+        def _tpu_h3_img_init(self: Any, *, od_config: Any, prefix: str = "") -> None:
+            od_config.trust_remote_code = True
+            par = getattr(od_config, "parallel_config", None)
+            if par is not None and getattr(par, "text_encoder_tp_size", 1) == 1:
+                try:
+                    _, _, dit_world = mod._dit_rank_world()
+                    if dit_world in (2, 4, 8):
+                        par.text_encoder_tp_size = dit_world
+                except Exception as exc:
+                    logger.debug("Skipping text_encoder_tp_size auto-tune: %s", exc)
+            orig_init(self, od_config=od_config, prefix=prefix)
+
+        _tpu_h3_img_init._tpu_h3_img_init_patched = True  # type: ignore[attr-defined]
+        cls.__init__ = _tpu_h3_img_init
+    logger.info("Applied TPU patch: MiniMax-H3-Image TPU broadcasts and ImageVAE sync.")
+
+
+@run_once
+def _register_minimax_h3_image_hooks() -> None:
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.minimax_h3.image_vae",
+        _patch_minimax_h3_image_vae,
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image",
+        _patch_minimax_h3_image_pipeline,
     )

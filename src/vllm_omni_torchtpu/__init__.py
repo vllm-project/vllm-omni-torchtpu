@@ -20,6 +20,9 @@ def register_omni_tpu_platform() -> str | None:
     """Plugin entry point for vllm_omni.platform_plugins."""
     if get_num_chips() <= 0:
         return None
+    from vllm_omni_torchtpu.patches import _register_causvid_wan_hooks
+
+    _register_causvid_wan_hooks()
     return "vllm_omni_torchtpu.platform.OmniTpuPlatform"
 
 

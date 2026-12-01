@@ -7,6 +7,14 @@ through the `vllm_omni.platform_plugins` entry point `torchtpu_omni`
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when TPU chips are present.
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
+## Environment variables
+
+- `VLLM_OMNI_CAUSVID_REPO`: Optional Hugging Face repository ID
+  (for example, `gdhe17/Self-Forcing` or `tianweiy/CausVid`) selecting which
+  cached CausVid student checkpoint to resolve on TPU when running
+  `CausVidWanPipeline`. Automatically set from the requested model when
+  loading a CausVid or Self-Forcing checkpoint.
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).

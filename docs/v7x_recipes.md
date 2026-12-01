@@ -5,7 +5,7 @@ Image and video generation models are served through
 `vllm serve <model> --omni`. Follow [installation.md](installation.md) for a
 local Python 3.12 install, or build
 [`docker/Dockerfile`](../docker/Dockerfile) from the repository root with
-`DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile -t vllm-omni-torchtpu:dev .`
+`DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --target omni -t vllm-omni-torchtpu:dev .`
 (which sets
 `ENV VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models`).
 When `VLLM_PLUGINS` selects `torchtpu_omni`, the `vllm_omni.platform_plugins`

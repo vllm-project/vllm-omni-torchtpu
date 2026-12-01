@@ -71,6 +71,9 @@ def apply_omni_tpu_patches() -> None:
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
+    _patch_tpu_platform_validate_request()
+    _patch_glm_image_ar_stage_enforce_eager()
+    _patch_glm_image_t2i_prompt_scaffold()
 
 
 @run_once
@@ -687,3 +690,168 @@ def _patch_group_norm_contiguous() -> None:
     setattr(_contiguous_group_norm, _GROUP_NORM_CONTIGUOUS_PATCHED, True)
     torch.group_norm = _contiguous_group_norm
     logger.info("Applied TPU patch: contiguous input guard for torch.group_norm.")
+
+
+_VALIDATE_REQUEST_PATCHED = "_tpu_omni_validate_request_patched"
+
+
+def _patch_tpu_platform_validate_request() -> None:
+    """Route ``TpuPlatform.validate_request`` through ``OmniTpuPlatform``.
+
+    vLLM's ``InputProcessor.process_inputs`` runs in ``MainProcess`` (and in
+    stage engines) and calls ``vllm.platforms.current_platform.validate_request``.
+    In vLLM-Omni processes ``current_platform`` is an instance of
+    ``TpuPlatform`` while ``current_omni_platform`` is ``OmniTpuPlatform``, so
+    patching ``TpuPlatform.validate_request`` when the Omni TPU plugin is active
+    lets ``InputProcessor`` accept per-request seeds while keeping plain
+    (non-Omni) ``TpuPlatform`` behaviour unchanged.
+    """
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    from vllm_omni_torchtpu.platform import OmniTpuPlatform
+
+    current_fn = TpuPlatform.validate_request.__func__
+    if getattr(current_fn, _VALIDATE_REQUEST_PATCHED, False):
+        return
+
+    omni_fn = OmniTpuPlatform.validate_request.__func__
+
+    def _validate_request(cls: Any, processed_inputs: Any, params: Any) -> None:
+        return omni_fn(cls, processed_inputs, params)
+
+    setattr(_validate_request, _VALIDATE_REQUEST_PATCHED, True)
+    TpuPlatform.validate_request = classmethod(_validate_request)
+    logger.info(
+        "Applied TPU patch: TpuPlatform.validate_request accepts Omni RANDOM_SEED."
+    )
+
+
+_GLM_IMAGE_EAGER_PATCHED = "_tpu_glm_image_ar_eager_patched"
+
+
+def _patch_glm_image_ar_stage_enforce_eager() -> None:
+    """Force ``enforce_eager=True`` on GLM-Image AR stage 0 on TPU.
+
+    ``vllm_omni/deploy/glm_image.yaml`` sets ``enforce_eager: false`` on
+    stage 0 (``GlmImageForConditionalGeneration``), which does not declare
+    ``@support_torch_compile``. Setting ``enforce_eager=True`` in the resolved
+    deploy dict keeps stage 0 on ``CompilationMode.NONE`` unless a TPU platform
+    overlay or runtime CLI override explicitly overrides it.
+    """
+    from pathlib import Path
+
+    from vllm_omni.config import stage_config
+
+    current_fn = stage_config.resolve_deploy_yaml
+    if getattr(current_fn, _GLM_IMAGE_EAGER_PATCHED, False):
+        return
+
+    def _resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
+        raw = current_fn(path)
+        if Path(path).name == "glm_image.yaml":
+            for stage in raw.get("stages") or ():
+                if isinstance(stage, dict) and stage.get("stage_id") == 0:
+                    stage["enforce_eager"] = True
+        return raw
+
+    setattr(_resolve_deploy_yaml, _GLM_IMAGE_EAGER_PATCHED, True)
+    stage_config.resolve_deploy_yaml = _resolve_deploy_yaml
+    logger.info("Applied TPU patch: force enforce_eager=True for GLM-Image AR stage 0.")
+
+
+_GLM_IMAGE_SCAFFOLD_PATCHED = "_tpu_glm_image_t2i_scaffold_patched"
+
+
+def _build_glm_image_text_to_image_prompt(
+    prompt: str,
+    negative_prompt: str | None,
+    height: int | None = None,
+    width: int | None = None,
+) -> dict[str, Any]:
+    mm_kwargs: dict[str, Any] = {"modalities": ["image"]}
+    if height is not None:
+        mm_kwargs["target_h"] = height
+    if width is not None:
+        mm_kwargs["target_w"] = width
+    text_prompt: dict[str, Any] = {
+        "prompt": prompt,
+        "modalities": ["image"],
+        "mm_processor_kwargs": mm_kwargs,
+    }
+    if negative_prompt is not None:
+        text_prompt["negative_prompt"] = negative_prompt
+    return text_prompt
+
+
+def _needs_glm_image_default_mm_kwargs(renderer: Any, prompt: Any) -> bool:
+    from collections.abc import Mapping
+
+    if not isinstance(prompt, Mapping):
+        return False
+    if (
+        "prompt_embeds" in prompt
+        or "mm_processor_kwargs" in prompt
+        or prompt.get("multi_modal_data")
+    ):
+        return False
+    hf_config = getattr(getattr(renderer, "model_config", None), "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "glm_image"
+
+
+def _patch_glm_image_t2i_prompt_scaffold() -> None:
+    """Ensure offline GLM-Image T2I prompts run ``GlmImageMultiModalProcessor``.
+
+    OpenAI ``serving_chat.py`` attaches ``mm_processor_kwargs`` (``target_h``,
+    ``target_w``, ``modalities``) so ``OmniRenderer`` routes media-free T2I
+    prompts through ``GlmImageMultiModalProcessor.apply``, which appends the
+    ``<sop>H W<eop><sop>h w<eop><|dit_token_16384|>`` target-shape scaffold.
+    Offline callers using ``build_text_to_image_prompt`` or bare text prompts
+    lack a ``model_extras`` entry for ``GlmImagePipeline`` and omit
+    ``mm_processor_kwargs``, causing Stage 0 AR to emit unconditioned text
+    tokens up to ``max_tokens=4353`` without hitting EOS ``16385``.
+    """
+    from vllm_omni.inputs.preprocess import OmniRenderer
+    from vllm_omni.model_extras import registry as model_extras_registry
+
+    spec = model_extras_registry._EXTRA_SPECS.setdefault(
+        "GlmImagePipeline",
+        {
+            "init_extra_args_for_non_diffusion_stages": True,
+            "text_to_image_prompt_builder": _build_glm_image_text_to_image_prompt,
+        },
+    )
+    model_extras_registry._EXTRA_SPECS.setdefault(
+        "GlmImageForConditionalGeneration", spec
+    )
+
+    orig_sync = OmniRenderer._process_singleton
+    if getattr(orig_sync, _GLM_IMAGE_SCAFFOLD_PATCHED, False):
+        return
+    orig_async = OmniRenderer._process_singleton_async
+
+    def _process_singleton(
+        self: Any, prompt: Any, *, skip_mm_cache: bool = False, tok_params: Any = None
+    ) -> Any:
+        if _needs_glm_image_default_mm_kwargs(self, prompt):
+            prompt = {**prompt, "mm_processor_kwargs": {}}
+        return orig_sync(
+            self, prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    async def _process_singleton_async(
+        self: Any, prompt: Any, *, skip_mm_cache: bool = False, tok_params: Any = None
+    ) -> Any:
+        if _needs_glm_image_default_mm_kwargs(self, prompt):
+            prompt = {**prompt, "mm_processor_kwargs": {}}
+        return await orig_async(
+            self, prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    setattr(_process_singleton, _GLM_IMAGE_SCAFFOLD_PATCHED, True)
+    setattr(_process_singleton_async, _GLM_IMAGE_SCAFFOLD_PATCHED, True)
+    OmniRenderer._process_singleton = _process_singleton
+    OmniRenderer._process_singleton_async = _process_singleton_async
+    logger.info(
+        "Applied TPU patch: route offline GLM-Image T2I prompts "
+        "through multimodal scaffold."
+    )

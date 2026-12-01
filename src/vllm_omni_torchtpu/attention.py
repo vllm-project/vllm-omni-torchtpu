@@ -30,7 +30,10 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch_tpu._internal import pallas
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
-from vllm_torchtpu.kernels.diffusion_attention.kernel import flash_attention_bshd
+from vllm_torchtpu.kernels.diffusion_attention.kernel import (
+    NUM_SUBLANES,
+    flash_attention_bshd,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -120,17 +123,32 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         attn_metadata: Any | None,
+        value: torch.Tensor | None = None,
     ) -> bool:
         attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
+        head_dim_v = value.shape[-1] if value is not None else query.shape[-1]
         # TODO: Revisit this fallback once torch_tpu SDPA lets callers select its
         # flash kernel and supports masks; until then masked, causal and non-bf16
-        # calls take PyTorch SDPA.
+        # calls take PyTorch SDPA. _flash_attention_kernel (kernel.py:221-225)
+        # requires head_dim_v % NUM_SUBLANES == 0 (8); multiples of 8 that are
+        # not lane-aligned (e.g. 40, 64, 120) use the (B, H, S, D) layout
+        # (kernel.py:442-446, 604-614).
         if self.causal:
             reason = "causal=True"
         elif attn_mask is not None:
             reason = "attn_mask is not None"
         elif query.dtype != torch.bfloat16:
             reason = f"query.dtype={query.dtype} (requires torch.bfloat16)"
+        elif query.shape[-1] != key.shape[-1]:
+            reason = (
+                f"head_dim={query.shape[-1]}!={key.shape[-1]} "
+                "unsupported by flash kernel"
+            )
+        elif head_dim_v % NUM_SUBLANES != 0:
+            reason = (
+                f"head_dim={head_dim_v} unsupported by flash kernel "
+                f"(requires multiple of {NUM_SUBLANES})"
+            )
         else:
             return False
         logger.warning_once(
@@ -152,7 +170,7 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
                 f"num_heads ({query.shape[2]}) must be a multiple of "
                 f"num_kv_heads ({key.shape[2]})"
             )
-        if self._needs_sdpa_fallback(query, key, attn_metadata):
+        if self._needs_sdpa_fallback(query, key, attn_metadata, value):
             return super().forward(query, key, value, attn_metadata)
         return self._op(query, key, value, self.softmax_scale)
 

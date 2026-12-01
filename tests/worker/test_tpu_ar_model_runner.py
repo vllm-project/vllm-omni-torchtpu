@@ -68,7 +68,7 @@ def tpu_ar_model_runner(request: pytest.FixtureRequest) -> TPUARModelRunner:
     )
     return TPUARModelRunner(
         vllm_config,
-        torch.device("tpu"),
+        torch.device("cpu"),
         profiler_rank=0,
         profiler_world_size=1,
     )
@@ -144,7 +144,7 @@ def test_tpu_ar_model_runner_init_rejects_unsupported_config(
     with pytest.raises(NotImplementedError, match=match):
         TPUARModelRunner(
             vllm_config,
-            torch.device("tpu"),
+            torch.device("cpu"),
             profiler_rank=0,
             profiler_world_size=1,
         )

@@ -329,10 +329,13 @@ def test_dist_backend_after_world_size_pop(monkeypatch):
     assert OmniTpuPlatform().dist_backend == "tpu_dist"
 
 
-@pytest.mark.parametrize("chips, warns", [(None, False), ("0,1", False), ("1,2", True)])
-def test_set_device_warns_on_pinned_multi_rank_stage(monkeypatch, chips, warns):
+@pytest.mark.parametrize(
+    "chips, raises", [(None, False), ("0,1", False), ("1,2", True)]
+)
+def test_set_device_raises_on_pinned_multi_rank_stage(monkeypatch, chips, raises):
     # Ranks bind chips 0..N-1 by local rank, so a stage pinned to other chips
-    # (e.g. a diffusion stage in a multi-stage pipeline) is flagged.
+    # (e.g. a diffusion stage in a multi-stage pipeline) would land on chips
+    # another stage may own.
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("MASTER_PORT", "29500")
     monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:1")
@@ -347,13 +350,12 @@ def test_set_device_warns_on_pinned_multi_rank_stage(monkeypatch, chips, warns):
         staticmethod(lambda world_size: None),
     )
     monkeypatch.setattr(torch, "accelerator", MagicMock(), raising=False)
-    with (
-        patch("vllm_omni_torchtpu.platform.logger.warning") as mock_warning,
-        patch("torch.empty"),
-        patch("torch.device"),
-    ):
-        OmniTpuPlatform.set_device(None)
-    assert mock_warning.called == warns
+    with patch("torch.empty"), patch("torch.device"):
+        if raises:
+            with pytest.raises(ValueError, match="not supported on TPU yet"):
+                OmniTpuPlatform.set_device(None)
+        else:
+            OmniTpuPlatform.set_device(None)
 
 
 def test_memory_methods(monkeypatch):
@@ -1010,3 +1012,617 @@ def test_ltx2_split_rope_tables_reused_for_coords_views(ltx2, table_syncs, infer
 def test_supports_talker_mtp_graph_capture_disabled():
     assert OmniTpuPlatform.supports_talker_mtp_graph_capture() is False
     assert OmniTpuPlatform().supports_talker_mtp_graph_capture() is False
+
+
+def test_set_and_unset_device_control_env_var_single_chip(monkeypatch):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("TPU_RUNTIME_METRICS_PORTS", "8431,8432")
+    monkeypatch.setenv("ALLOW_MULTIPLE_LIBTPU_LOAD", "0")
+    monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", "4")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:29501")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2x1x1")
+    monkeypatch.setenv("TORCH_TPU_XPROF_SESSION_ID", "session-parent")
+
+    OmniTpuPlatform.set_device_control_env_var("2")
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "2"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "2"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8433"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    for cleared in (
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+        "WORLD_SIZE",
+        "RANK",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+    ):
+        assert cleared not in os.environ
+
+    # Integer chip IDs work identically without overwriting _saved_spawn_env.
+    OmniTpuPlatform.set_device_control_env_var(3)
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "3"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "3"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8434"
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431,8432"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "0"
+    assert os.environ["DEBUG_TPU_LOCAL_RANK_OFFSET"] == "4"
+    assert os.environ["WORLD_SIZE"] == "2"
+    assert os.environ["RANK"] == "1"
+    assert os.environ["LOCAL_RANK"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "2"
+    assert os.environ["MASTER_ADDR"] == "127.0.0.1"
+    assert os.environ["MASTER_PORT"] == "29500"
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:29501"
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "2x1x1"
+    assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session-parent"
+
+    # A second unset call is idempotent and preserves restored outer env vars.
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431,8432"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "0"
+
+
+def test_set_device_control_env_var_multi_chip_and_empty(monkeypatch):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    for key in (
+        "TPU_VISIBLE_CHIPS",
+        "TPU_VISIBLE_DEVICES",
+        "TPU_RUNTIME_METRICS_PORTS",
+        "ALLOW_MULTIPLE_LIBTPU_LOAD",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+        "WORLD_SIZE",
+        "RANK",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+        "TORCH_TPU_XPROF_SESSION_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+
+    # Contiguous multi-chip slice uses DEBUG_TPU_LOCAL_RANK_OFFSET and never
+    # sets TPU_VISIBLE_DEVICES to a comma-separated list.
+    OmniTpuPlatform.set_device_control_env_var("4, 5, 6, 7")
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "4,5,6,7"
+    assert "TPU_VISIBLE_DEVICES" not in os.environ
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8435,8436,8437,8438"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert os.environ["DEBUG_TPU_LOCAL_RANK_OFFSET"] == "4"
+    assert prepared_world_sizes == [4]
+
+    # Empty / None clears active chips and any inherited distributed bootstrap
+    # vars without running multi-host bootstrap.
+    os.environ["WORLD_SIZE"] = "4"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = "localhost:29501"
+    os.environ["TORCH_TPU_TOPOLOGY"] = "2x2x1"
+    for empty_val in ("", "   ", None):
+        OmniTpuPlatform.set_device_control_env_var(empty_val)
+        assert os.environ["TPU_VISIBLE_CHIPS"] == ""
+        assert os.environ["TPU_VISIBLE_DEVICES"] == ""
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == ""
+        assert "DEBUG_TPU_LOCAL_RANK_OFFSET" not in os.environ
+        assert "WORLD_SIZE" not in os.environ
+        assert "MASTER_ADDR" not in os.environ
+        assert "MASTER_PORT" not in os.environ
+        assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+        assert "TORCH_TPU_TOPOLOGY" not in os.environ
+    assert prepared_world_sizes == [4]
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    for key in (
+        "TPU_VISIBLE_CHIPS",
+        "TPU_VISIBLE_DEVICES",
+        "TPU_RUNTIME_METRICS_PORTS",
+        "ALLOW_MULTIPLE_LIBTPU_LOAD",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+    ):
+        assert key not in os.environ
+
+
+@pytest.mark.parametrize(
+    "bad_devices",
+    ["abc", "-1", "0,", ",1", "1,,2", "1,1", "0,2", "3,2", True, False],
+)
+def test_set_device_control_env_var_invalid_inputs_atomic(monkeypatch, bad_devices):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    with pytest.raises(ValueError, match="Invalid TPU visible devices specification"):
+        OmniTpuPlatform.set_device_control_env_var(bad_devices)
+
+    assert OmniTpuPlatform._saved_spawn_env is None
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+
+def test_scoped_spawn_device_env_roundtrip(monkeypatch):
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
+    monkeypatch.setenv("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+
+    lock = threading.Lock()
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", lock, stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8432"
+        assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    # Also check restoration when TPU_VISIBLE_CHIPS was pre-set in parent
+    # (both multi-chip and same-chip cases): scoped_spawn_device_env's finally
+    # calls set_device_control_env_var(previous_visible_devices), which must
+    # restore the exact pre-spawn parent state without running multi-chip PjRt
+    # bootstrap in the parent orchestrator or leaving _saved_spawn_env dirty.
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,1")
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", lock, stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8432"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0,1"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert "DEBUG_TPU_LOCAL_RANK_OFFSET" not in os.environ
+    assert prepared_world_sizes == []
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    # Same-chip case: parent TPU_VISIBLE_CHIPS="0" and stage_visible_devices="0".
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0")
+    with stage_engine_startup.scoped_spawn_device_env(
+        "0", lock, stage_id=0, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "0"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431"
+        assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_scoped_spawn_device_env_restores_parent_value_that_fails_validation(
+    monkeypatch,
+):
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    # A non-contiguous parent value is legal for the user to set, but a stage
+    # spec like this is rejected by _parse_visible_chip_ids.
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,2")
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", threading.Lock(), stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0,2"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_multi_chip_pin_runs_bootstrap_without_visible_chips(monkeypatch):
+    # With no chips, the bootstrap must run (and fail loudly in
+    # _get_tpu_topology) instead of spawning a stage with no MASTER_PORT.
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 0))
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+    try:
+        OmniTpuPlatform.set_device_control_env_var("2,3")
+        assert prepared_world_sizes == [2]
+    finally:
+        OmniTpuPlatform.unset_device_control_env_var()
+
+
+def _find_free_tpu_chips(num_chips: int, needed: int = 2) -> list[str]:
+    """Return unheld TPU chip IDs, preferring non-zero chips first."""
+    from tests.tpu_release import tpu_device_owners
+
+    owners = tpu_device_owners()
+    candidates = [*range(1, num_chips), 0]
+    free: list[str] = []
+    for chip_id in candidates:
+        vfio_path = f"/dev/vfio/{chip_id}"
+        accel_path = f"/dev/accel{chip_id}"
+        if os.path.exists(vfio_path):
+            try:
+                fd = os.open(vfio_path, os.O_RDWR)
+            except OSError:
+                continue
+            os.close(fd)
+        elif accel_path in owners:
+            continue
+        free.append(str(chip_id))
+        if len(free) == needed:
+            break
+    return free
+
+
+def _tpu_stage_probe_worker(barrier, result_queue, stage_id: int) -> None:
+    import os
+
+    import torch
+    import torch_tpu  # noqa: F401
+
+    if barrier is not None:
+        barrier.wait(timeout=60)
+    x = torch.full((4,), float(stage_id + 1), device=torch.device("tpu"))
+    y = (x * 2.0).cpu().tolist()
+    torch.accelerator.synchronize()
+    if barrier is not None:
+        barrier.wait(timeout=60)
+    result_queue.put(
+        (
+            stage_id,
+            os.environ.get("TPU_VISIBLE_CHIPS"),
+            os.environ.get("TPU_VISIBLE_DEVICES"),
+            os.environ.get("TPU_RUNTIME_METRICS_PORTS"),
+            os.environ.get("ALLOW_MULTIPLE_LIBTPU_LOAD"),
+            y,
+        )
+    )
+
+
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.tpu_test
+def test_tpu_single_stage_subprocess_chip_pinning(monkeypatch):
+    import multiprocessing as mp
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    num_chips = OmniTpuPlatform.device_count()
+    if num_chips < 1:
+        pytest.fail("tpu_test lane has no TPU chip")
+
+    free_chips = _find_free_tpu_chips(num_chips, needed=1)
+    if not free_chips:
+        pytest.fail(f"No free TPU chip on {num_chips}-chip tpu_test host")
+    chip_0 = free_chips[0]
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    lock = threading.Lock()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_0, lock, stage_id=0, replica_id=0
+    ):
+        proc = ctx.Process(target=_tpu_stage_probe_worker, args=(None, result_queue, 0))
+        proc.start()
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    proc.join(timeout=120)
+    assert proc.exitcode == 0, f"Stage child failed with exitcode {proc.exitcode}"
+
+    stage_id, chips, vis_dev, metrics_ports, multi_load, vals = result_queue.get(
+        timeout=10
+    )
+    assert (stage_id, chips, vis_dev, metrics_ports, multi_load, vals) == (
+        0,
+        chip_0,
+        chip_0,
+        str(8431 + int(chip_0)),
+        "1",
+        [2.0, 2.0, 2.0, 2.0],
+    )
+
+
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.tpu_test
+def test_tpu_two_stage_concurrent_subprocess_chip_isolation(monkeypatch):
+    import multiprocessing as mp
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    num_chips = OmniTpuPlatform.device_count()
+    if num_chips < 2:
+        pytest.fail(f"multichip lane has {num_chips} TPU chip(s), needs 2")
+
+    free_chips = _find_free_tpu_chips(num_chips, needed=2)
+    if len(free_chips) < 2:
+        pytest.fail(
+            f"Needs 2 free TPU chips on {num_chips}-chip host, found {free_chips}"
+        )
+    chip_a, chip_b = free_chips[0], free_chips[1]
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    result_queue = ctx.Queue()
+    lock = threading.Lock()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_a, lock, stage_id=0, replica_id=0
+    ):
+        proc_a = ctx.Process(
+            target=_tpu_stage_probe_worker, args=(barrier, result_queue, 0)
+        )
+        proc_a.start()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_b, lock, stage_id=1, replica_id=0
+    ):
+        proc_b = ctx.Process(
+            target=_tpu_stage_probe_worker, args=(barrier, result_queue, 1)
+        )
+        proc_b.start()
+
+    proc_a.join(timeout=120)
+    proc_b.join(timeout=120)
+    assert proc_a.exitcode == 0, f"Stage 0 child failed with exitcode {proc_a.exitcode}"
+    assert proc_b.exitcode == 0, f"Stage 1 child failed with exitcode {proc_b.exitcode}"
+
+    results = {
+        stage_id: (chips, vis_dev, metrics_ports, multi_load, vals)
+        for stage_id, chips, vis_dev, metrics_ports, multi_load, vals in (
+            result_queue.get(timeout=10),
+            result_queue.get(timeout=10),
+        )
+    }
+    assert results[0] == (
+        chip_a,
+        chip_a,
+        str(8431 + int(chip_a)),
+        "1",
+        [2.0, 2.0, 2.0, 2.0],
+    )
+    assert results[1] == (
+        chip_b,
+        chip_b,
+        str(8431 + int(chip_b)),
+        "1",
+        [4.0, 4.0, 4.0, 4.0],
+    )
+
+
+def test_glm_image_ar_stage_enforce_eager_patch(monkeypatch, tmp_path):
+    from vllm_omni.config import stage_config
+
+    from vllm_omni_torchtpu.patches import _patch_glm_image_ar_stage_enforce_eager
+
+    monkeypatch.setattr(
+        stage_config, "resolve_deploy_yaml", stage_config.resolve_deploy_yaml
+    )
+    _patch_glm_image_ar_stage_enforce_eager()
+    wrapped = stage_config.resolve_deploy_yaml
+    # Calling a second time is idempotent.
+    _patch_glm_image_ar_stage_enforce_eager()
+    assert stage_config.resolve_deploy_yaml is wrapped
+
+    deploy_path = stage_config._DEPLOY_DIR / "glm_image.yaml"
+    deploy = stage_config.load_deploy_config(deploy_path)
+    by_id = {s.stage_id: s for s in deploy.stages}
+    assert by_id[0].enforce_eager is True
+    assert by_id[1].enforce_eager is True
+
+    # Non-GLM deploy YAMLs keep their configured enforce_eager value.
+    other_yaml = tmp_path / "other_model.yaml"
+    other_yaml.write_text(
+        "async_chunk: false\nstages:\n  - stage_id: 0\n    enforce_eager: false\n",
+        encoding="utf-8",
+    )
+    other = stage_config.load_deploy_config(other_yaml)
+    assert other.stages[0].enforce_eager is False
+
+
+def test_tpu_flash_attention_head_dim_guard(monkeypatch):
+    mock_op = MagicMock(
+        side_effect=lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1]))
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._flash_attention_op", lambda: mock_op
+    )
+    mock_warn = MagicMock()
+    monkeypatch.setattr("vllm_omni_torchtpu.attention.logger.warning_once", mock_warn)
+
+    # Head sizes 40 (GLM-Image), 64, and 128 are multiples of NUM_SUBLANES=8
+    # and keep using the Pallas flash kernel.
+    for hd in (40, 64, 128):
+        mock_op.reset_mock()
+        impl = TpuFlashAttentionImpl(num_heads=4, head_size=hd, softmax_scale=hd**-0.5)
+        q = torch.randn(1, 16, 4, hd, dtype=torch.bfloat16)
+        assert impl._needs_sdpa_fallback(q, q, None, q) is False
+        out = impl.forward(q, q, q)
+        assert out.shape == (1, 16, 4, hd)
+        mock_op.assert_called_once()
+        mock_warn.assert_not_called()
+
+    # Non-multiple of NUM_SUBLANES (e.g. 36) falls back to PyTorch SDPA.
+    mock_op.reset_mock()
+    impl_36 = TpuFlashAttentionImpl(num_heads=4, head_size=36, softmax_scale=36**-0.5)
+    q36 = torch.randn(1, 16, 4, 36, dtype=torch.bfloat16)
+    assert impl_36._needs_sdpa_fallback(q36, q36, None, q36) is True
+    mock_warn.reset_mock()
+    out36 = impl_36.forward(q36, q36, q36)
+    assert out36.shape == (1, 16, 4, 36)
+    mock_op.assert_not_called()
+    mock_warn.assert_called_once_with(
+        "TpuFlashAttentionImpl falling back to PyTorch SDPA (%s).",
+        "head_dim=36 unsupported by flash kernel (requires multiple of 8)",
+    )
+
+
+def test_glm_image_t2i_prompt_scaffold_patch(monkeypatch):
+    import asyncio
+
+    from vllm.renderers import BaseRenderer
+    from vllm_omni.inputs.preprocess import OmniRenderer, omni_renderer_cls
+    from vllm_omni.model_extras import (
+        build_text_to_image_prompt,
+        should_init_extra_args_for_non_diffusion_stages,
+    )
+    from vllm_omni.model_extras import registry as model_extras_registry
+
+    from vllm_omni_torchtpu.patches import _patch_glm_image_t2i_prompt_scaffold
+
+    saved_specs = dict(model_extras_registry._EXTRA_SPECS)
+    monkeypatch.setattr(model_extras_registry, "_EXTRA_SPECS", saved_specs)
+    saved_specs.pop("GlmImagePipeline", None)
+    saved_specs.pop("GlmImageForConditionalGeneration", None)
+    monkeypatch.setattr(
+        OmniRenderer, "_process_singleton", OmniRenderer._process_singleton
+    )
+    monkeypatch.setattr(
+        OmniRenderer, "_process_singleton_async", OmniRenderer._process_singleton_async
+    )
+
+    _patch_glm_image_t2i_prompt_scaffold()
+    wrapped_sync = OmniRenderer._process_singleton
+    _patch_glm_image_t2i_prompt_scaffold()
+    assert OmniRenderer._process_singleton is wrapped_sync
+
+    for cls_name in ("GlmImagePipeline", "GlmImageForConditionalGeneration"):
+        assert should_init_extra_args_for_non_diffusion_stages(cls_name) is True
+        built = build_text_to_image_prompt(
+            model_class_name=cls_name,
+            prompt={"prompt": "a ceramic cup", "modalities": ["image"]},
+            height=1024,
+            width=768,
+        )
+        assert built == {
+            "prompt": "a ceramic cup",
+            "modalities": ["image"],
+            "mm_processor_kwargs": {
+                "target_h": 1024,
+                "target_w": 768,
+                "modalities": ["image"],
+            },
+        }
+
+    class _DummyBaseRenderer(BaseRenderer):
+        def __init__(self, model_type: str):
+            self.model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=model_type)
+            )
+            self.mm_calls = []
+            self.base_calls = []
+
+        def render_messages(self, messages, params):
+            raise NotImplementedError
+
+        def _process_multimodal(self, token_ids, mm_data, **kwargs):
+            self.mm_calls.append((list(token_ids), dict(mm_data), kwargs))
+            return {"type": "token", "prompt_token_ids": [*token_ids, 16384]}
+
+        async def _process_multimodal_async(self, token_ids, mm_data, **kwargs):
+            self.mm_calls.append((list(token_ids), dict(mm_data), kwargs))
+            return {"type": "token", "prompt_token_ids": [*token_ids, 16384]}
+
+        def _truncate_expanded_prompt(self, inputs, tok_params):
+            return None
+
+        def _process_singleton(self, prompt, *, skip_mm_cache=False, tok_params=None):
+            self.base_calls.append(dict(prompt))
+            return {
+                "type": "token",
+                "prompt_token_ids": list(prompt["prompt_token_ids"]),
+            }
+
+        async def _process_singleton_async(
+            self, prompt, *, skip_mm_cache=False, tok_params=None
+        ):
+            self.base_calls.append(dict(prompt))
+            return {
+                "type": "token",
+                "prompt_token_ids": list(prompt["prompt_token_ids"]),
+            }
+
+    omni_cls = omni_renderer_cls(_DummyBaseRenderer)
+
+    glm_renderer = omni_cls("glm_image")
+    out_sync = glm_renderer._process_singleton({"prompt_token_ids": [10, 20]})
+    assert out_sync["prompt_token_ids"] == [10, 20, 16384]
+    assert len(glm_renderer.mm_calls) == 1
+    assert glm_renderer.mm_calls[0][2]["mm_processor_kwargs"] == {}
+    assert glm_renderer.base_calls == []
+
+    out_async = asyncio.run(
+        glm_renderer._process_singleton_async({"prompt_token_ids": [30, 40]})
+    )
+    assert out_async["prompt_token_ids"] == [30, 40, 16384]
+    assert len(glm_renderer.mm_calls) == 2
+
+    other_renderer = omni_cls("qwen2_5_vl")
+    out_other = other_renderer._process_singleton({"prompt_token_ids": [10, 20]})
+    assert out_other["prompt_token_ids"] == [10, 20]
+    assert other_renderer.mm_calls == []
+    assert len(other_renderer.base_calls) == 1

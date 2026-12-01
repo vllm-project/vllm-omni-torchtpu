@@ -20,6 +20,15 @@ def register_omni_tpu_platform() -> str | None:
     """Plugin entry point for vllm_omni.platform_plugins."""
     if get_num_chips() <= 0:
         return None
+    from vllm_omni_torchtpu.patches import (
+        _patch_glm_image_ar_stage_enforce_eager,
+        _patch_glm_image_t2i_prompt_scaffold,
+        _patch_tpu_platform_validate_request,
+    )
+
+    _patch_tpu_platform_validate_request()
+    _patch_glm_image_ar_stage_enforce_eager()
+    _patch_glm_image_t2i_prompt_scaffold()
     return "vllm_omni_torchtpu.platform.OmniTpuPlatform"
 
 

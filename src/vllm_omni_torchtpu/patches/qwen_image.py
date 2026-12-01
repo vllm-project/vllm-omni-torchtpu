@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU patch for Qwen-Image prompt and SP padding mask resolution."""
+"""TPU patch for Qwen-Image one-shot prompt mask resolution."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ logger = init_logger(__name__)
 
 _QWEN_IMAGE_MASK_ONCE_PATCHED = "_tpu_qwen_image_mask_once_patched"
 _QWEN_INPUT_BATCH_REFRESH_PATCHED = "_tpu_qwen_input_batch_refresh_patched"
+_STEP_ENTRY_FLUSH_HOOK_REGISTERED = "_tpu_step_entry_flush_hook_registered"
 _QWEN_ENCODER_MASK_CACHE_MAXSIZE = 8
 _QWEN_MASK_EPOCH = 0
 _QWEN_IMAGE_FORWARD_PARAMS = (
@@ -38,9 +39,6 @@ _QWEN_IMAGE_FORWARD_PARAMS = (
     "attention_kwargs",
     "additional_t_cond",
     "return_dict",
-)
-_QWEN_IMAGE_FORWARD_SOURCE_SHA256 = (
-    "43b6ce6ba027f9cf7f1439ebf18f35d97b95f8734df6dd80f5cfa747d1cb4027"
 )
 
 
@@ -119,10 +117,55 @@ def _patch_input_batch_refresh() -> None:
     InputBatch._refresh_static_fields = _refresh_static_fields
 
 
+def _is_tpu_tensor(value: Any) -> bool:
+    return isinstance(value, torch.Tensor) and value.device.type == "tpu"
+
+
+def _step_entry_flush_pre_hook(
+    _module: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    hidden_states = kwargs.get("hidden_states")
+    if hidden_states is None and args:
+        hidden_states = args[0]
+    if not _is_tpu_tensor(hidden_states):
+        return
+
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    rotary = kwargs.get("image_rotary_emb")
+    if isinstance(rotary, (tuple, list)):
+        rotary_items: tuple[Any, ...] = tuple(rotary)
+    else:
+        rotary_items = (rotary,)
+
+    candidates = (
+        hidden_states,
+        kwargs.get("encoder_hidden_states"),
+        kwargs.get("temb"),
+        *rotary_items,
+        kwargs.get("modulate_index"),
+        kwargs.get("hidden_states_mask"),
+    )
+    sync_tensors = [t for t in candidates if _is_tpu_tensor(t)]
+    if sync_tensors:
+        synchronize_tensors(sync_tensors, wait=False)
+
+
+def _ensure_block0_step_entry_flush_hook(model: Any) -> None:
+    blocks = getattr(model, "transformer_blocks", None)
+    if not blocks:
+        return
+    block0 = blocks[0]
+    if getattr(block0, _STEP_ENTRY_FLUSH_HOOK_REGISTERED, False):
+        return
+    block0.register_forward_pre_hook(_step_entry_flush_pre_hook, with_kwargs=True)
+    setattr(block0, _STEP_ENTRY_FLUSH_HOOK_REGISTERED, True)
+
+
 def _patch_qwen_image_mask_once() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni resolves Qwen-Image prompt and SP padding
-    # masks without per-step .all() device-to-host synchronizations (mirrors
+    # TODO: Remove once vLLM-Omni resolves the Qwen-Image prompt mask without
+    # a per-step .all() device-to-host synchronization (wraps
     # QwenImageTransformer2DModel.forward from vllm-omni 0.32.0rc1 across
     # QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline, and
     # QwenImageLayeredPipeline).
@@ -133,22 +176,23 @@ def _patch_qwen_image_mask_once() -> None:
     #   image/text input projections and timestep embeddings, forcing a
     #   mid-step TPU device-to-host sync across all steps even though
     #   cfg_parallel and the pipeline pass the same prompt mask tensor each
-    #   step. In addition, when sequence-parallel padding is active
-    #   (ctx.sp_padding_size > 0), forward sets
-    #   hidden_states_mask[:, ctx.sp_original_seq_len:] = False and then calls
-    #   hidden_states_mask.all(), which is provably False for non-empty batches
-    #   yet triggers another device-to-host sync every step.
-    # Fix: Resolve encoder_hidden_states_mask once per tensor storage/version/
-    #   layout/epoch at the start of forward (holding the tensor reference in a
-    #   bounded LRU cache so freed addresses are never falsely matched under
-    #   torch.inference_mode(), and bumping the epoch whenever
-    #   InputBatch._refresh_static_fields refills static mask buffers in
-    #   place), construct/cache the SP padding mask without calling .all(), and
-    #   issue a non-blocking step-entry flush with
-    #   synchronize_tensors(..., wait=False) to keep the step-entry graph
-    #   boundary where the blocking .all() previously cut the lazy graph.
+    #   step.
+    # Fix: Wrap QwenImageTransformer2DModel.forward to resolve
+    #   encoder_hidden_states_mask once per tensor storage/version/layout/epoch
+    #   (holding the tensor reference in a bounded LRU cache so freed addresses
+    #   are never falsely matched under torch.inference_mode(), and bumping the
+    #   epoch whenever InputBatch._refresh_static_fields refills static mask
+    #   buffers in place), passing None upstream when the mask is all-True and
+    #   leaving the mask unchanged otherwise. Register a one-time forward
+    #   pre-hook on transformer_blocks[0] to issue a non-blocking step-entry
+    #   flush with synchronize_tensors(..., wait=False); without this flush,
+    #   removing the blocking .all() merges all denoising steps into one lazy
+    #   graph.
+    # Limitation: Because this patch wraps upstream forward rather than copying
+    #   it, the sequence-parallel padding hidden_states_mask.all() sync
+    #   (ctx.sp_padding_size > 0) is no longer removed (the wrapper cannot
+    #   reach it).
     # -------------------------------------------------------------------------
-    import hashlib
     import inspect
 
     from vllm_omni.diffusion.models.qwen_image import (
@@ -162,10 +206,7 @@ def _patch_qwen_image_mask_once() -> None:
 
     try:
         params = tuple(inspect.signature(cls.forward).parameters)
-        source_sha256 = hashlib.sha256(
-            inspect.getsource(cls.forward).encode("utf-8")
-        ).hexdigest()
-    except (OSError, TypeError, ValueError) as exc:
+    except (TypeError, ValueError) as exc:
         logger.warning(
             "Skipping TPU patch _patch_qwen_image_mask_once: could not inspect "
             "QwenImageTransformer2DModel.forward (%s).",
@@ -173,20 +214,17 @@ def _patch_qwen_image_mask_once() -> None:
         )
         return
 
-    if (
-        params != _QWEN_IMAGE_FORWARD_PARAMS
-        or source_sha256 != _QWEN_IMAGE_FORWARD_SOURCE_SHA256
-    ):
+    if params != _QWEN_IMAGE_FORWARD_PARAMS:
         logger.warning(
             "Skipping TPU patch _patch_qwen_image_mask_once: "
-            "QwenImageTransformer2DModel.forward drifted from vllm-omni "
-            "0.32.0rc1 (params=%s, expected=%s; sha256=%s, expected=%s).",
+            "QwenImageTransformer2DModel.forward signature drifted "
+            "(params=%s, expected=%s).",
             params,
             _QWEN_IMAGE_FORWARD_PARAMS,
-            source_sha256,
-            _QWEN_IMAGE_FORWARD_SOURCE_SHA256,
         )
         return
+
+    orig_forward = cls.forward
 
     def _forward(
         self: Any,
@@ -201,136 +239,26 @@ def _patch_qwen_image_mask_once() -> None:
         additional_t_cond: Any = None,
         return_dict: bool = True,
     ) -> Any:
+        _ensure_block0_step_entry_flush_hook(self)
         encoder_hidden_states_mask = _resolve_qwen_encoder_mask(
             self, encoder_hidden_states_mask
         )
-
-        if (
-            self.parallel_config is not None
-            and self.parallel_config.sequence_parallel_size > 1
-        ):
-            qwen_mod.get_forward_context().split_text_embed_in_sp = False
-
-        hidden_states, vid_freqs, txt_freqs = self.image_rope_prepare(
-            hidden_states, img_shapes, txt_seq_lens
+        return orig_forward(
+            self,
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_hidden_states_mask=encoder_hidden_states_mask,
+            timestep=timestep,
+            img_shapes=img_shapes,
+            txt_seq_lens=txt_seq_lens,
+            guidance=guidance,
+            attention_kwargs=attention_kwargs,
+            additional_t_cond=additional_t_cond,
+            return_dict=return_dict,
         )
-        image_rotary_emb = (vid_freqs, txt_freqs)
-
-        assert timestep is not None
-        timestep = timestep.to(device=hidden_states.device, dtype=hidden_states.dtype)
-
-        timestep, modulate_index = self.modulate_index_prepare(timestep, img_shapes)
-
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
-
-        if guidance is not None:
-            guidance = guidance.to(hidden_states.dtype) * 1000
-
-        temb = (
-            self.time_text_embed(timestep, hidden_states, additional_t_cond)
-            if guidance is None
-            else self.time_text_embed(
-                timestep, guidance, hidden_states, additional_t_cond
-            )
-        )
-
-        hidden_states_mask = None
-        ctx = qwen_mod.get_forward_context()
-        if (
-            self.parallel_config is not None
-            and self.parallel_config.sequence_parallel_size > 1
-            and self.parallel_config.mask_sp_padding
-            and ctx.sp_original_seq_len is not None
-            and ctx.sp_padding_size > 0
-        ):
-            batch_size = hidden_states.shape[0]
-            if batch_size > 0:
-                sp_key = (
-                    batch_size,
-                    ctx.sp_original_seq_len,
-                    ctx.sp_padding_size,
-                    hidden_states.device,
-                    torch.is_inference_mode_enabled(),
-                )
-                sp_cache = self._tpu_sp_padding_mask_cache
-                if sp_cache is None or sp_cache[0] != sp_key:
-                    padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
-                    hidden_states_mask = torch.ones(
-                        batch_size,
-                        padded_seq_len,
-                        dtype=torch.bool,
-                        device=hidden_states.device,
-                    )
-                    hidden_states_mask[:, ctx.sp_original_seq_len :] = False
-                    self._tpu_sp_padding_mask_cache = (
-                        sp_key,
-                        hidden_states_mask,
-                    )
-                else:
-                    hidden_states_mask = sp_cache[1]
-        elif (
-            self.parallel_config is not None
-            and self.parallel_config.sequence_parallel_size > 1
-            and not self.parallel_config.mask_sp_padding
-            and ctx.sp_original_seq_len is not None
-            and ctx.sp_padding_size > 0
-        ):
-            qwen_mod.logger.warning_once(
-                "SP auto-padding applied %d token(s) (seq_len=%d, "
-                "ulysses_degree=%d). Padding tokens are not masked from "
-                "attention (mask_sp_padding=False), which avoids the varlen "
-                "attention path but may produce minor numerical differences. "
-                "Set parallel_config.mask_sp_padding=True to restore strict "
-                "masking.",
-                ctx.sp_padding_size,
-                ctx.sp_original_seq_len,
-                self.parallel_config.sequence_parallel_size,
-            )
-
-        if hidden_states.device.type == "tpu":
-            from vllm_torchtpu.utils import synchronize_tensors
-
-            sync_tensors = [
-                t
-                for t in (
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb,
-                    vid_freqs,
-                    txt_freqs,
-                    modulate_index,
-                    hidden_states_mask,
-                )
-                if t is not None
-                and isinstance(t, torch.Tensor)
-                and t.device.type == "tpu"
-            ]
-            if sync_tensors:
-                synchronize_tensors(sync_tensors, wait=False)
-
-        for block in self.transformer_blocks:
-            encoder_hidden_states, hidden_states = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                encoder_hidden_states_mask=encoder_hidden_states_mask,
-                temb=temb,
-                image_rotary_emb=image_rotary_emb,
-                joint_attention_kwargs=attention_kwargs,
-                modulate_index=modulate_index,
-                hidden_states_mask=hidden_states_mask,
-            )
-
-        if self.zero_cond_t:
-            temb = temb.chunk(2, dim=0)[0]
-        hidden_states = self.norm_out(hidden_states, temb)
-        output = self.proj_out(hidden_states)
-
-        return qwen_mod.Transformer2DModelOutput(sample=output)
 
     _patch_input_batch_refresh()
     cls._tpu_encoder_mask_cache = None
-    cls._tpu_sp_padding_mask_cache = None
     setattr(_forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, True)
     cls.forward = _forward
     logger.info("Applied TPU patch: Qwen-Image one-shot mask resolution.")

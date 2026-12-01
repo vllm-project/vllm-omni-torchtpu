@@ -87,6 +87,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
     _patch_ltx2_vocoder_cpu_init()
+    _patch_group_norm_contiguous()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -648,3 +649,41 @@ def _patch_ltx2_split_rope() -> None:
     rope_cls.forward = _cached_rope_forward
     ltx2_transformer.apply_split_rotary_emb = _apply_split_rotary_emb
     logger.info("Applied TPU patch: cached LTX-2 split RoPE on the q/k layout.")
+
+
+_GROUP_NORM_CONTIGUOUS_PATCHED = "_tpu_group_norm_contiguous_patched"
+
+
+def _patch_group_norm_contiguous() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Remove once torch_tpu lowers aten::native_group_norm on
+    # non-contiguous inputs using reshape() instead of view().
+    #
+    # Problem: UNet spatial-transformer blocks (e.g. SDXL Transformer2DModel)
+    #   return channel-permuted tensors ``x.reshape(B, H, W, C).permute(0, 3, 1, 2)``
+    #   with channels-last strides ``[H*W*C, 1, W*C, C]``. Subsequent
+    #   ResnetBlock2D ``nn.GroupNorm`` calls ``torch.group_norm``, whose
+    #   torch_tpu lowering calls ``input.view(N, num_groups, -1)`` and raises
+    #   ``RuntimeError: view(): cannot create a view ... from the input tensor``.
+    # Fix: Wrap ``torch.group_norm`` so non-contiguous TPU tensors are made
+    #   contiguous prior to group normalization.
+    # -------------------------------------------------------------------------
+    orig_group_norm = torch.group_norm
+    if getattr(orig_group_norm, _GROUP_NORM_CONTIGUOUS_PATCHED, False):
+        return
+
+    def _contiguous_group_norm(
+        input: torch.Tensor,
+        num_groups: int,
+        weight: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        eps: float = 1e-5,
+        cudnn_enabled: bool = True,
+    ) -> torch.Tensor:
+        if input.device.type == "tpu" and not input.is_contiguous():
+            input = input.contiguous()
+        return orig_group_norm(input, num_groups, weight, bias, eps, cudnn_enabled)
+
+    setattr(_contiguous_group_norm, _GROUP_NORM_CONTIGUOUS_PATCHED, True)
+    torch.group_norm = _contiguous_group_norm
+    logger.info("Applied TPU patch: contiguous input guard for torch.group_norm.")

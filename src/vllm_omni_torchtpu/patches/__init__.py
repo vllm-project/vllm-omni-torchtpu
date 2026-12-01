@@ -73,6 +73,9 @@ def apply_omni_tpu_patches() -> None:
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
+    _register_hy_nomas_hooks()
+    _register_flux3_hooks()
+    _register_pan2_hooks()
 
 
 @run_once
@@ -99,6 +102,9 @@ def apply_omni_general_plugin_patches() -> None:
     apply_omni_model_specific_patches() applies them again.
     """
     _patch_diffusion_startup_warmup_sync()
+    _register_hy_nomas_hooks()
+    _register_flux3_hooks()
+    _register_pan2_hooks()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -666,3 +672,673 @@ def _patch_ltx2_split_rope() -> None:
     rope_cls.forward = _cached_rope_forward
     ltx2_transformer.apply_split_rotary_emb = _apply_split_rotary_emb
     logger.info("Applied TPU patch: cached LTX-2 split RoPE on the q/k layout.")
+
+
+class _PostImportLoader:
+    def __init__(self, orig_loader: Any, finder: Any, fullname: str) -> None:
+        self._orig = orig_loader
+        self._finder = finder
+        self._fullname = fullname
+
+    def create_module(self, spec: Any) -> Any:
+        cm = getattr(self._orig, "create_module", None)
+        return cm(spec) if cm is not None else None
+
+    def exec_module(self, module: Any) -> None:
+        module.__loader__ = self._orig
+        if module.__spec__ is not None:
+            module.__spec__.loader = self._orig
+        self._orig.exec_module(module)
+        self._finder._run_hooks(self._fullname, module)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._orig, attr)
+
+
+class _OmniPostImportFinder:
+    """Run module patch callbacks immediately after target module execution."""
+
+    def __init__(self) -> None:
+        self.hooks: dict[str, list[Any]] = {}
+        self._applied: set[tuple[str, int]] = set()
+        self._active: set[str] = set()
+
+    def register(self, fullname: str, hook: Any) -> None:
+        import sys
+
+        self.hooks.setdefault(fullname, []).append(hook)
+        mod = sys.modules.get(fullname)
+        spec = getattr(mod, "__spec__", None) if mod is not None else None
+        if mod is not None and not getattr(spec, "_initializing", False):
+            self._run_hooks(fullname, mod)
+
+    def _run_hooks(self, fullname: str, mod: Any) -> None:
+        for hook in list(self.hooks.get(fullname, ())):
+            key = (fullname, id(hook))
+            if key not in self._applied:
+                self._applied.add(key)
+                hook(mod)
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        import sys
+
+        if fullname not in self.hooks or fullname in self._active:
+            return None
+        self._active.add(fullname)
+        try:
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                find = getattr(finder, "find_spec", None)
+                if find is None:
+                    continue
+                spec = find(fullname, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _PostImportLoader(  # type: ignore[assignment]
+                        spec.loader, self, fullname
+                    )
+                    return spec
+            return None
+        finally:
+            self._active.discard(fullname)
+
+
+@run_once
+def _omni_post_import_finder() -> _OmniPostImportFinder:
+    import sys
+
+    finder = _OmniPostImportFinder()
+    sys.meta_path.insert(0, finder)
+    return finder
+
+
+def _register_post_import_hook(fullname: str, hook: Any) -> None:
+    _omni_post_import_finder().register(fullname, hook)
+
+
+class _TpuTileLayout:
+    def __init__(
+        self,
+        center_h: torch.Tensor,
+        tile_h: torch.Tensor,
+        center_w: torch.Tensor,
+        tile_w: torch.Tensor,
+    ) -> None:
+        self.center_h = center_h
+        self.tile_h = tile_h
+        self.center_w = center_w
+        self.tile_w = tile_w
+
+
+class _OneShotCudaDeviceProxy:
+    def __init__(self, real_device: torch.device) -> None:
+        self._real = real_device
+        self._first = True
+
+    @property
+    def type(self) -> str:
+        if self._first:
+            self._first = False
+            return "cuda"
+        return self._real.type
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _hy_nomas_sdpa_range_forward(
+    attn_mod: Any,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    ranges: Any = None,
+    query_mask: torch.Tensor | None = None,
+    key_mask: torch.Tensor | None = None,
+    block_mask: Any = None,
+) -> torch.Tensor:
+    import numpy as np
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    q_t = q.transpose(1, 2)
+    k_t = k.transpose(1, 2)
+    v_t = v.transpose(1, 2)
+    if q_t.shape[1] != k_t.shape[1]:
+        rep = q_t.shape[1] // k_t.shape[1]
+        k_t = k_t.repeat_interleave(rep, dim=1)
+        v_t = v_t.repeat_interleave(rep, dim=1)
+
+    q_len = q.shape[1]
+    k_len = k.shape[1]
+    chunk = 1024
+
+    if isinstance(block_mask, _TpuTileLayout):
+        out_parts = []
+        with sdpa_kernel(SDPBackend.MATH):
+            for q0 in range(0, q_len, chunk):
+                q1 = min(q_len, q0 + chunk)
+                mask = (
+                    (
+                        block_mask.center_h[q0:q1, None] - block_mask.tile_h[None, :]
+                    ).abs()
+                    <= 1
+                ) & (
+                    (
+                        block_mask.center_w[q0:q1, None] - block_mask.tile_w[None, :]
+                    ).abs()
+                    <= 1
+                )
+                has_k = mask.any(dim=-1, keepdim=True)
+                safe = (mask | (~has_k)).unsqueeze(0).unsqueeze(0)
+                part = torch.nn.functional.scaled_dot_product_attention(
+                    q_t[:, :, q0:q1, :],
+                    k_t,
+                    v_t,
+                    attn_mask=safe,
+                    scale=attn_mod.softmax_scale,
+                )
+                out_parts.append(part * has_k.unsqueeze(0).unsqueeze(0).to(part.dtype))
+        return torch.cat(out_parts, dim=2).transpose(1, 2).contiguous()
+
+    output = torch.empty_like(q)
+    with sdpa_kernel(SDPBackend.MATH):
+        for batch in range(q.shape[0]):
+            if not q_len or not k_len:
+                output[batch].zero_()
+                continue
+            qr = (
+                np.ones(q_len, dtype=bool)
+                if query_mask is None
+                else query_mask[batch].detach().cpu().numpy()
+            )
+            kr = (
+                np.ones(k_len, dtype=bool)
+                if key_mask is None
+                else key_mask[batch].detach().cpu().numpy()
+            )
+            rects = [(0, q_len, 0, k_len)] if ranges is None else ranges[batch]
+            rect_np = np.zeros((q_len, k_len), dtype=bool)
+            for qs, qe, ks, ke in rects:
+                if qs < qe and ks < ke:
+                    rect_np[int(qs) : int(qe), int(ks) : int(ke)] = True
+            rect_np &= qr[:, None] & kr[None, :]
+            full_mask = torch.from_numpy(rect_np).to(device=q.device)
+            parts = []
+            for q0 in range(0, q_len, chunk):
+                q1 = min(q_len, q0 + chunk)
+                m = full_mask[q0:q1]
+                has_k = m.any(dim=-1, keepdim=True)
+                safe = (m | (~has_k)).unsqueeze(0).unsqueeze(0)
+                part = torch.nn.functional.scaled_dot_product_attention(
+                    q_t[batch : batch + 1, :, q0:q1, :],
+                    k_t[batch : batch + 1],
+                    v_t[batch : batch + 1],
+                    attn_mask=safe,
+                    scale=attn_mod.softmax_scale,
+                )
+                parts.append(part * has_k.unsqueeze(0).unsqueeze(0).to(part.dtype))
+            output[batch].copy_(torch.cat(parts, dim=2)[0].transpose(0, 1))
+    return output
+
+
+def _patch_hy_nomas_sdpa_mod(sdpa_mod: Any) -> None:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    orig = sdpa_mod._sdpa_attention
+    if getattr(orig, "_tpu_hy_nomas_patched", False):
+        return
+
+    def _tpu_sdpa_attention(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        causal: bool,
+        scale: float,
+    ) -> torch.Tensor:
+        if query.device.type == "tpu" and attention_mask is not None:
+            with sdpa_kernel(SDPBackend.MATH):
+                return orig(query, key, value, attention_mask, causal, scale)
+        return orig(query, key, value, attention_mask, causal, scale)
+
+    _tpu_sdpa_attention._tpu_hy_nomas_patched = True  # type: ignore[attr-defined]
+    sdpa_mod._sdpa_attention = _tpu_sdpa_attention
+
+
+def _patch_hy_nomas_pixelumm(mod: Any) -> None:
+    orig_layout = mod.local_attention_layout
+    if getattr(orig_layout, "_tpu_hy_nomas_patched", False):
+        return
+
+    def _tpu_local_attention_layout(
+        grid: tuple[int, int, int], tile: int, device: Any
+    ) -> Any:
+        dev = torch.device(device)
+        if dev.type != "tpu":
+            return orig_layout(grid, tile, device)
+        frames, height, width = grid
+        tiles_h, tiles_w = -(-height // tile), -(-width // tile)
+        if tiles_h <= 3 and tiles_w <= 3:
+            return None
+        key = ("tpu", grid, tile, str(dev))
+        if key not in mod._LOCAL_LAYOUTS:
+            t, h, w = torch.meshgrid(
+                *(torch.arange(n, device=dev) for n in grid), indexing="ij"
+            )
+            tile_h, tile_w = (h // tile).flatten(), (w // tile).flatten()
+            order = (
+                ((tile_h * tiles_w + tile_w) * frames + t.flatten()) * tile
+                + (h % tile).flatten()
+            ) * tile
+            perm = torch.argsort(order + (w % tile).flatten())
+            th_p, tw_p = tile_h[perm], tile_w[perm]
+            ch = th_p.clamp(1, max(tiles_h - 2, 1))
+            cw = tw_p.clamp(1, max(tiles_w - 2, 1))
+            mod._LOCAL_LAYOUTS[key] = (
+                perm,
+                torch.argsort(perm),
+                _TpuTileLayout(ch, th_p, cw, tw_p),
+            )
+            while len(mod._LOCAL_LAYOUTS) > 32:
+                mod._LOCAL_LAYOUTS.popitem(last=False)
+        mod._LOCAL_LAYOUTS.move_to_end(key)
+        return mod._LOCAL_LAYOUTS[key]
+
+    _tpu_local_attention_layout._tpu_hy_nomas_patched = True  # type: ignore[attr-defined]
+    mod.local_attention_layout = _tpu_local_attention_layout
+
+
+def _patch_hy_nomas_attention(mod: Any) -> None:
+    orig_fwd = mod.RangeAttention.forward
+    if getattr(orig_fwd, "_tpu_hy_nomas_patched", False):
+        return
+
+    def _tpu_range_fwd(
+        self: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        ranges: Any = None,
+        query_mask: torch.Tensor | None = None,
+        key_mask: torch.Tensor | None = None,
+        block_mask: Any = None,
+    ) -> torch.Tensor:
+        if q.device.type != "tpu" and not isinstance(block_mask, _TpuTileLayout):
+            return orig_fwd(
+                self,
+                q,
+                k,
+                v,
+                ranges=ranges,
+                query_mask=query_mask,
+                key_mask=key_mask,
+                block_mask=block_mask,
+            )
+        return _hy_nomas_sdpa_range_forward(
+            self,
+            q,
+            k,
+            v,
+            ranges=ranges,
+            query_mask=query_mask,
+            key_mask=key_mask,
+            block_mask=block_mask,
+        )
+
+    _tpu_range_fwd._tpu_hy_nomas_patched = True  # type: ignore[attr-defined]
+    mod.RangeAttention.forward = _tpu_range_fwd
+
+
+def _patch_hy_nomas_pipeline(mod: Any) -> None:
+    cls = mod.HyNomasPipeline
+    orig_init = cls.__init__
+    if getattr(orig_init, "_tpu_hy_nomas_patched", False):
+        return
+    orig_init_ar = cls.initialize_ar
+
+    def _tpu_initialize_ar(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(getattr(self, "device", None), _OneShotCudaDeviceProxy):
+            self.device = self.device._real
+        return orig_init_ar(self, *args, **kwargs)
+
+    def _tpu_hy_nomas_init(self: Any, *, od_config: Any, prefix: str = "") -> None:
+        orig_get_dev = mod.get_local_device
+        real_dev = orig_get_dev()
+        if getattr(real_dev, "type", None) == "tpu":
+            mod.get_local_device = lambda: _OneShotCudaDeviceProxy(real_dev)
+        try:
+            orig_init(self, od_config=od_config, prefix=prefix)
+        finally:
+            mod.get_local_device = orig_get_dev
+            if isinstance(getattr(self, "device", None), _OneShotCudaDeviceProxy):
+                self.device = real_dev
+
+    _tpu_hy_nomas_init._tpu_hy_nomas_patched = True  # type: ignore[attr-defined]
+    cls.initialize_ar = _tpu_initialize_ar
+    cls.__init__ = _tpu_hy_nomas_init
+    logger.info("Applied TPU patch: Hy-Nomas SDPA RangeAttention and TPU init.")
+
+
+@run_once
+def _register_hy_nomas_hooks() -> None:
+    _register_post_import_hook(
+        "vllm_omni.diffusion.attention.backends.sdpa", _patch_hy_nomas_sdpa_mod
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.hy_nomas.attention", _patch_hy_nomas_attention
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.hy_nomas.pixelumm_model", _patch_hy_nomas_pixelumm
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.hy_nomas.pipeline_hy_nomas",
+        _patch_hy_nomas_pipeline,
+    )
+
+
+def _tpu_flux3_rope(
+    pos: torch.Tensor, dim: int, theta: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert dim % 2 == 0
+    scale = torch.arange(0, dim, 2, dtype=torch.float64, device="cpu") / dim
+    omega = (1.0 / (theta**scale)).to(device=pos.device, dtype=torch.float32)
+    out = torch.einsum("...n,d->...nd", pos.float(), omega)
+    return torch.cos(out).float(), torch.sin(out).float()
+
+
+def _wrap_flux3_fresh_timestep(cls: type) -> None:
+    if getattr(cls.forward, _FRESH_TIMESTEP_PATCHED, False):
+        return
+    orig_fwd = cls.forward
+
+    def _flux3_fresh_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        for k, v in list(kwargs.items()):
+            if "timestep" in k and isinstance(v, torch.Tensor):
+                v_clone = v.clone()
+                if v_clone.device.type == "tpu":
+                    synchronize_tensors(v_clone, wait=False)
+                kwargs[k] = v_clone
+        return orig_fwd(self, *args, **kwargs)
+
+    setattr(_flux3_fresh_forward, _FRESH_TIMESTEP_PATCHED, True)
+    cls.forward = _flux3_fresh_forward
+
+
+def _patch_flux3_transformer(mod: Any) -> None:
+    if getattr(mod._rope, "_tpu_flux3_patched", False):
+        return
+    _tpu_flux3_rope._tpu_flux3_patched = True  # type: ignore[attr-defined]
+    mod._rope = _tpu_flux3_rope
+    for cls_name in ("Flux3Transformer2DModel", "Flux3Transformer"):
+        cls = getattr(mod, cls_name, None)
+        if isinstance(cls, type):
+            _wrap_flux3_fresh_timestep(cls)
+    logger.info("Applied TPU patch: CPU-staged float64 RoPE for FLUX 3.")
+
+
+@run_once
+def _register_flux3_hooks() -> None:
+    if not torch.cuda.is_available():
+        torch.cuda.nvtx.range_push = lambda *_a, **_kw: 0
+        torch.cuda.nvtx.range_pop = lambda *_a, **_kw: 0
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.flux3.flux3_transformer",
+        _patch_flux3_transformer,
+    )
+
+
+def _pan2_cpu_staged_rope(
+    rope_mod: Any, hidden_states: torch.Tensor, get_1d_fn: Any
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _, _, num_frames, height, width = hidden_states.shape
+    rope_sizes = [
+        num_frames // rope_mod.patch_size_t,
+        height // rope_mod.patch_size,
+        width // rope_mod.patch_size,
+    ]
+    axes_grids = [
+        torch.arange(0, size, device="cpu", dtype=torch.float32) for size in rope_sizes
+    ]
+    grid = torch.stack(torch.meshgrid(*axes_grids, indexing="ij"), dim=0)
+    grid[0] = grid[0] * rope_mod.temporal_scale
+
+    freqs_r = []
+    freqs_i = []
+    for i in range(3):
+        freqs_cis = get_1d_fn(
+            rope_mod.rope_dim[i], grid[i].reshape(-1), rope_mod.theta, use_real=False
+        )
+        freqs_r.append(freqs_cis.real)
+        freqs_i.append(freqs_cis.imag)
+    freqs_cos = torch.cat(freqs_r, dim=1).to(
+        device=hidden_states.device, dtype=torch.float32
+    )
+    freqs_sin = torch.cat(freqs_i, dim=1).to(
+        device=hidden_states.device, dtype=torch.float32
+    )
+    return freqs_cos, freqs_sin
+
+
+def _patch_guardrail_utils(mod: Any) -> None:
+    import importlib.util
+
+    orig = mod.is_guardrails_enabled
+    if getattr(orig, "_tpu_pan2_patched", False):
+        return
+
+    def _safe_is_guardrails_enabled(
+        od_config: Any, sampling_params: Any = None
+    ) -> bool:
+        mc = getattr(od_config, "model_config", None) or {}
+        if (
+            "guardrails" not in mc
+            and importlib.util.find_spec("pan2_guardrail") is None
+        ):
+            return False
+        return orig(od_config, sampling_params)
+
+    _safe_is_guardrails_enabled._tpu_pan2_patched = True  # type: ignore[attr-defined]
+    mod.is_guardrails_enabled = _safe_is_guardrails_enabled
+
+
+def _patch_distributed_vae_executor(mod: Any) -> None:
+    import torch.distributed as dist
+
+    cls = mod.DistributedVaeExecutor
+    orig_pad = cls._compute_global_padding_shape
+    if getattr(orig_pad, "_tpu_pan2_patched", False):
+        return
+    orig_gather = cls.gather_tensors
+    orig_sync = cls._sync_final_result
+
+    def _tpu_compute_global_padding_shape(
+        self: Any,
+        local_results: list[tuple[int, torch.Tensor]],
+        output_ndim: int,
+        device: torch.device,
+    ) -> list[int]:
+        if getattr(device, "type", None) != "tpu":
+            return orig_pad(self, local_results, output_ndim, device)
+        with self._sync_errors("shape preparation"):
+            local_tile_max_dims = [0] * output_ndim
+            for _, tile_tensor in local_results:
+                for dim_idx, dim_size in enumerate(tile_tensor.shape):
+                    local_tile_max_dims[dim_idx] = max(
+                        local_tile_max_dims[dim_idx], dim_size
+                    )
+            err_group = getattr(self, "_error_group", None)
+            stat = torch.tensor(
+                [len(local_results), *local_tile_max_dims],
+                dtype=torch.int64 if err_group is not None else torch.float32,
+                device="cpu" if err_group is not None else device,
+            )
+        if err_group is not None:
+            dist.all_reduce(stat, op=dist.ReduceOp.MAX, group=err_group)
+        else:
+            torch.accelerator.synchronize()
+            dist.all_reduce(stat, op=dist.ReduceOp.MAX, group=self.group)
+            torch.accelerator.synchronize()
+        return [int(x) for x in stat.tolist()]
+
+    def _tpu_gather_tensors(
+        self: Any, tensor: torch.Tensor
+    ) -> list[torch.Tensor] | None:
+        if getattr(tensor.device, "type", None) != "tpu":
+            return orig_gather(self, tensor)
+        err_group = getattr(self, "_error_group", None)
+        if err_group is not None:
+            with self._sync_errors("gather allocation"):
+                torch.accelerator.synchronize()
+                cpu_tensor = tensor.detach().to(device="cpu").contiguous()
+                gather_list = [
+                    torch.empty_like(cpu_tensor) for _ in range(self.world_size)
+                ]
+            dist.all_gather(gather_list, cpu_tensor, group=err_group)
+            if self.rank == 0:
+                return [t.to(device=tensor.device) for t in gather_list]
+            return None
+        orig_dtype = tensor.dtype
+        with self._sync_errors("gather allocation"):
+            work = (
+                tensor.to(torch.int32)
+                if orig_dtype == torch.int64
+                else tensor.contiguous()
+            )
+            gather_list = [torch.empty_like(work) for _ in range(self.world_size)]
+        torch.accelerator.synchronize()
+        dist.all_gather(gather_list, work, group=self.group)
+        torch.accelerator.synchronize()
+        if self.rank == 0:
+            return [t.to(dtype=orig_dtype) for t in gather_list]
+        return None
+
+    def _tpu_sync_final_result(
+        self: Any,
+        rank0_result: torch.Tensor,
+        output_ndim: int,
+        output_device: torch.device,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if getattr(output_device, "type", None) != "tpu":
+            return orig_sync(
+                self, rank0_result, output_ndim, output_device, output_dtype
+            )
+        err_group = getattr(self, "_error_group", None)
+        if err_group is not None:
+            with self._sync_errors("output shape preparation"):
+                shape_tensor = torch.zeros(
+                    (output_ndim,), device="cpu", dtype=torch.int64
+                )
+                if self.rank == 0:
+                    shape_tensor.copy_(
+                        torch.tensor(
+                            tuple(rank0_result.shape),
+                            device="cpu",
+                            dtype=torch.int64,
+                        )
+                    )
+            dist.broadcast(shape_tensor, src=0, group=err_group)
+            with self._sync_errors("output allocation"):
+                if self.rank == 0:
+                    torch.accelerator.synchronize()
+                    sync_cpu = (
+                        rank0_result.detach()
+                        .to(device="cpu", dtype=output_dtype)
+                        .contiguous()
+                    )
+                else:
+                    sync_cpu = torch.empty(
+                        tuple(int(x) for x in shape_tensor.tolist()),
+                        device="cpu",
+                        dtype=output_dtype,
+                    )
+            dist.broadcast(sync_cpu, src=0, group=err_group)
+            if self.rank == 0:
+                return rank0_result.to(device=output_device, dtype=output_dtype)
+            return sync_cpu.to(device=output_device, dtype=output_dtype)
+        return orig_sync(self, rank0_result, output_ndim, output_device, output_dtype)
+
+    _tpu_compute_global_padding_shape._tpu_pan2_patched = True  # type: ignore[attr-defined]
+    cls._compute_global_padding_shape = _tpu_compute_global_padding_shape
+    cls.gather_tensors = _tpu_gather_tensors
+    cls._sync_final_result = _tpu_sync_final_result
+
+
+def _patch_pan2_omni_base(omni_base: Any) -> None:
+    orig_init = omni_base.OmniBase.__init__
+    if getattr(orig_init, "_tpu_pan2_patched", False):
+        return
+
+    def _pan2_omni_init(self: Any, model: str, **kwargs: Any) -> None:
+        if "PAN2" in str(model) and kwargs.get("cfg_parallel_size") == 2:
+            kwargs["ulysses_degree"] = int(kwargs.get("ulysses_degree", 1)) * 2
+            kwargs.pop("cfg_parallel_size", None)
+        orig_init(self, model=model, **kwargs)
+
+    _pan2_omni_init._tpu_pan2_patched = True  # type: ignore[attr-defined]
+    omni_base.OmniBase.__init__ = _pan2_omni_init
+
+
+def _patch_pan2_pipeline(mod: Any) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders import (
+        distributed_vae_executor,
+    )
+    from vllm_omni.diffusion.utils import guardrail_utils
+
+    _patch_guardrail_utils(guardrail_utils)
+    _patch_distributed_vae_executor(distributed_vae_executor)
+    mod.is_guardrails_enabled = guardrail_utils.is_guardrails_enabled
+    cls = getattr(mod, "PAN2Pipeline", None)
+    if cls is not None:
+        orig_pred = cls.predict_noise
+        if not getattr(orig_pred, "_tpu_pan2_patched", False):
+
+            def _tpu_predict_noise(self: Any, **kwargs: Any) -> torch.Tensor:
+                out = orig_pred(self, **kwargs)
+                if getattr(out.device, "type", None) == "tpu":
+                    torch.accelerator.synchronize()
+                return out
+
+            _tpu_predict_noise._tpu_pan2_patched = True  # type: ignore[attr-defined]
+            cls.predict_noise = _tpu_predict_noise
+
+
+def _patch_pan2_transformer(mod: Any) -> None:
+    rope_cls = mod.PAN2RotaryPosEmbed
+    orig_fwd = rope_cls.forward
+    if getattr(orig_fwd, "_tpu_pan2_patched", False):
+        return
+
+    def _tpu_rope_fwd(
+        self: Any, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if hidden_states.device.type != "tpu":
+            return orig_fwd(self, hidden_states)
+        return _pan2_cpu_staged_rope(self, hidden_states, mod.get_1d_rotary_pos_embed)
+
+    _tpu_rope_fwd._tpu_pan2_patched = True  # type: ignore[attr-defined]
+    rope_cls.forward = _tpu_rope_fwd
+    if hasattr(mod, "PAN2Transformer3DModel"):
+        _wrap_fresh_timestep(mod.PAN2Transformer3DModel)
+    logger.info("Applied TPU patch: PAN 2 CPU-staged complex RoPE and guardrail check.")
+
+
+@run_once
+def _register_pan2_hooks() -> None:
+    _register_post_import_hook("vllm_omni.entrypoints.omni_base", _patch_pan2_omni_base)
+    _register_post_import_hook(
+        "vllm_omni.diffusion.utils.guardrail_utils", _patch_guardrail_utils
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor",
+        _patch_distributed_vae_executor,
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.pan2.pipeline_pan2", _patch_pan2_pipeline
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.pan2.pan2_transformer", _patch_pan2_transformer
+    )

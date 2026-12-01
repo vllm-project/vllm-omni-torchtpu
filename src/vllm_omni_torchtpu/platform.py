@@ -65,6 +65,13 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
             "TORCH_SDPA",
         ):
             backend = "vllm_omni_torchtpu.attention.TpuSDPABackend"
+        elif (
+            selected_backend is not None and selected_backend.upper() == "FASTVIDEO_VSA"
+        ):
+            backend = (
+                "vllm_omni.diffusion.attention.backends."
+                "fastvideo_vsa.FastVideoVSABackend"
+            )
         else:
             backend = "vllm_omni_torchtpu.attention.TpuFlashAttentionBackend"
         logger.info_once(

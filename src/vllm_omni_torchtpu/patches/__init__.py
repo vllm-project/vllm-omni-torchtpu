@@ -71,6 +71,20 @@ def apply_omni_tpu_patches() -> None:
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
+    from vllm_omni_torchtpu.minimax_h3 import (
+        patch_minimax_h3_checkpoint_modular,
+        patch_video_vae_device_module,
+        patch_video_vae_tile_gather,
+    )
+
+    patch_minimax_h3_checkpoint_modular(import_if_missing=False)
+    if patch_video_vae_tile_gather(import_if_missing=False):
+        patch_video_vae_device_module()
+    from vllm_omni_torchtpu.quantization import register_omni_tpu_quantization
+
+    register_omni_tpu_quantization()
+    _register_fasth3_hooks()
+    _register_taomate_h3_hooks()
 
 
 @run_once
@@ -87,6 +101,10 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
     _patch_ltx2_vocoder_cpu_init()
+    from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+    apply_minimax_h3_patches()
+    _patch_fastvideo_vsa_tpu()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -648,3 +666,701 @@ def _patch_ltx2_split_rope() -> None:
     rope_cls.forward = _cached_rope_forward
     ltx2_transformer.apply_split_rotary_emb = _apply_split_rotary_emb
     logger.info("Applied TPU patch: cached LTX-2 split RoPE on the q/k layout.")
+
+
+def _patch_fasth3_omni_base(omni_base: Any) -> None:
+    import json
+    import os
+    from pathlib import Path
+
+    orig_init = omni_base.OmniBase.__init__
+    if getattr(orig_init, "_tpu_fasth3_patched", False):
+        return
+
+    def _fasth3_aware_init(self: Any, model: str, **kwargs: Any) -> None:
+        if kwargs.get("lora_path") is None:
+            resolved = omni_base.omni_snapshot_download(model)
+            cand = Path(resolved)
+            if not cand.is_dir():
+                hf_home = Path(os.environ.get("HF_HOME", "/mnt/workspace/hf_cache"))
+                safe = "models--" + str(model).replace("/", "--")
+                snaps = hf_home / "hub" / safe / "snapshots"
+                if snaps.is_dir():
+                    dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
+                    if dirs:
+                        cand = dirs[-1]
+            manifest = cand / "adapter_manifest.json"
+            vsa_file = cand / "vsa-datafree" / "adapter_model.safetensors"
+            dense_file = cand / "dense-datafree" / "adapter_model.safetensors"
+            if manifest.is_file() and (dense_file.is_file() or vsa_file.is_file()):
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+                base_model = meta.get("base_model", "MiniMaxAI/MiniMax-H3")
+                chosen = dense_file if dense_file.is_file() else vsa_file
+                model = base_model
+                kwargs["lora_path"] = str(chosen)
+                kwargs.setdefault("task_type", "fl2va")
+                kwargs["trust_remote_code"] = True
+                kwargs["tensor_parallel_size"] = 2
+                kwargs["ulysses_degree"] = 2
+                kwargs["text_encoder_tp_size"] = 4
+                kwargs["vae_patch_parallel_size"] = 4
+                if chosen == vsa_file:
+                    kwargs.setdefault("diffusion_attention_backend", "FASTVIDEO_VSA")
+        orig_init(self, model=model, **kwargs)
+
+    _fasth3_aware_init._tpu_fasth3_patched = True  # type: ignore[attr-defined]
+    omni_base.OmniBase.__init__ = _fasth3_aware_init
+
+
+def _patch_fasth3_pipeline(pipe_mod: Any) -> None:
+    from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+    apply_minimax_h3_patches()
+    try:
+        from vllm_omni.model_executor.models.minimax_h3 import (
+            encoder_processing as enc_proc,
+        )
+
+        enc_proc.MINIMAX_H3_MIN_OUTPUT_SECONDS = 0.5
+    except Exception as exc:
+        logger.debug("Skipping MINIMAX_H3_MIN_OUTPUT_SECONDS patch: %s", exc)
+    cls = pipe_mod.MiniMaxH3Pipeline
+    orig_init = cls.__init__
+    if getattr(orig_init, "_tpu_fasth3_init_patched", False):
+        return
+
+    def _tpu_fasth3_init(self: Any, *, od_config: Any, prefix: str = "") -> None:
+        od_config.trust_remote_code = True
+        par = getattr(od_config, "parallel_config", None)
+        if par is not None and getattr(par, "text_encoder_tp_size", 1) == 1:
+            try:
+                _, _, dit_world = pipe_mod._dit_rank_world()
+                if dit_world in (2, 4, 8):
+                    par.text_encoder_tp_size = dit_world
+            except Exception as exc:
+                logger.debug("Skipping text_encoder_tp_size auto-tune: %s", exc)
+        orig_init(self, od_config=od_config, prefix=prefix)
+        if getattr(self, "_fasth3", None) is not None:
+            od_config.lora_path = None
+
+    _tpu_fasth3_init._tpu_fasth3_init_patched = True  # type: ignore[attr-defined]
+    cls.__init__ = _tpu_fasth3_init
+
+    if hasattr(cls, "_prepare_request_inputs") and not getattr(
+        cls._prepare_request_inputs, "_tpu_fasth3_req_patched", False
+    ):
+        orig_prep_req = cls._prepare_request_inputs
+
+        def _tpu_prepare_request_inputs(
+            self: Any, raw_prompt: Any, sampling: Any
+        ) -> dict[str, Any]:
+            self._tpu_requested_frames = int(getattr(sampling, "num_frames", 0) or 0)
+            extra = getattr(sampling, "extra_args", None)
+            if (
+                isinstance(extra, dict)
+                and "aspect_ratio" not in extra
+                and getattr(sampling, "height", None) is not None
+                and getattr(sampling, "width", None) is not None
+            ):
+                extra["aspect_ratio"] = "16:9"
+            return orig_prep_req(self, raw_prompt, sampling)
+
+        _tpu_prepare_request_inputs._tpu_fasth3_req_patched = True  # type: ignore[attr-defined]
+        cls._prepare_request_inputs = _tpu_prepare_request_inputs
+
+    if hasattr(cls, "decode") and not getattr(
+        cls.decode, "_tpu_fasth3_decode_patched", False
+    ):
+        orig_decode = cls.decode
+
+        def _tpu_decode(
+            self: Any,
+            video_latent: torch.Tensor,
+            audio_latent: torch.Tensor,
+            *,
+            height: int,
+            width: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            video, audio = orig_decode(
+                self, video_latent, audio_latent, height=height, width=width
+            )
+            req_frames = int(getattr(self, "_tpu_requested_frames", 0) or 0)
+            if (
+                req_frames > 0
+                and isinstance(video, torch.Tensor)
+                and video.ndim == 5
+                and video.shape[2] > req_frames
+            ):
+                video = video[:, :, :req_frames, :, :].contiguous()
+            return video, audio
+
+        _tpu_decode._tpu_fasth3_decode_patched = True  # type: ignore[attr-defined]
+        cls.decode = _tpu_decode
+
+
+@run_once
+def _register_fasth3_hooks() -> None:
+    _register_post_import_hook(
+        "vllm_omni.entrypoints.omni_base", _patch_fasth3_omni_base
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3",
+        _patch_fasth3_pipeline,
+    )
+
+
+def _tpu_tile64_block_sparse_attn_bshd(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    block_map: torch.Tensor,
+    block_sizes: torch.Tensor | None,
+    softmax_scale: float,
+) -> torch.Tensor:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    bsz, seq_len, heads, _ = query.shape
+    blocks = seq_len // 64
+    if block_sizes is None:
+        valid_tok = torch.ones(seq_len, device=query.device, dtype=torch.bool)
+    else:
+        pos = torch.arange(64, device=query.device, dtype=block_sizes.dtype)
+        valid_tok = (pos[None, :] < block_sizes[:, None]).reshape(seq_len)
+
+    q_t = query.transpose(1, 2)
+    k_t = key.transpose(1, 2)
+    v_t = value.transpose(1, 2)
+    key_valid = valid_tok.view(1, 1, 1, seq_len)
+    out_chunks = []
+    chunk_blocks = 32
+    with sdpa_kernel(SDPBackend.MATH):
+        for b0 in range(0, blocks, chunk_blocks):
+            b1 = min(blocks, b0 + chunk_blocks)
+            nb = b1 - b0
+            q_slice = q_t[:, :, b0 * 64 : b1 * 64, :]
+            bm_slice = (
+                block_map[:, :, b0:b1, None, :, None]
+                .expand(bsz, heads, nb, 64, blocks, 64)
+                .reshape(bsz, heads, nb * 64, seq_len)
+            )
+            mask = bm_slice & key_valid
+            has_key = mask.any(dim=-1, keepdim=True)
+            safe_mask = mask | (~has_key)
+            chunk_out = torch.nn.functional.scaled_dot_product_attention(
+                q_slice, k_t, v_t, attn_mask=safe_mask, scale=softmax_scale
+            )
+            q_valid = valid_tok[b0 * 64 : b1 * 64].view(1, 1, nb * 64, 1)
+            out_chunks.append(chunk_out * (has_key & q_valid).to(chunk_out.dtype))
+    return torch.cat(out_chunks, dim=2).transpose(1, 2).contiguous()
+
+
+@run_once
+def _patch_fastvideo_vsa_tpu() -> None:
+    from vllm_omni.diffusion.attention.backends import fastvideo_vsa
+    from vllm_omni.diffusion.attention.ops import block_sparse
+    from vllm_omni.diffusion.models.minimax_h3.attention import fastvideo_h3
+
+    fastvideo_vsa.FastVideoVSABackend.supports_packed_mask_free = classmethod(
+        lambda cls: True
+    )
+    fastvideo_vsa.FastVideoVSABackend.validate_available = classmethod(lambda cls: None)
+
+    orig_vsa_fwd = fastvideo_vsa.FastVideoVSAImpl.forward
+
+    def _tpu_vsa_forward(
+        self: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: Any = None,
+    ) -> torch.Tensor:
+        if query.device.type == "tpu":
+            return self.forward_cuda(query, key, value, attn_metadata)
+        return orig_vsa_fwd(self, query, key, value, attn_metadata)
+
+    fastvideo_vsa.FastVideoVSAImpl.forward = _tpu_vsa_forward
+
+    orig_bsa = block_sparse.block_sparse_attn_bshd
+
+    def _tpu_bsa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        block_map: torch.Tensor,
+        block_sizes: torch.Tensor | None,
+        softmax_scale: float,
+        *,
+        provider: str = "fastvideo",
+        precision: str = "bf16",
+    ) -> torch.Tensor:
+        if query.device.type == "tpu":
+            return _tpu_tile64_block_sparse_attn_bshd(
+                query, key, value, block_map, block_sizes, softmax_scale
+            )
+        return orig_bsa(
+            query,
+            key,
+            value,
+            block_map,
+            block_sizes,
+            softmax_scale,
+            provider=provider,
+            precision=precision,
+        )
+
+    block_sparse.block_sparse_attn_bshd = _tpu_bsa
+    fastvideo_h3.block_sparse_attn_bshd = _tpu_bsa
+    logger.info("Applied TPU patch: FastVideo VSA tile64 SDPA backend for FastH3.")
+
+
+class _PostImportLoader:
+    def __init__(self, orig_loader: Any, finder: Any, fullname: str) -> None:
+        self._orig = orig_loader
+        self._finder = finder
+        self._fullname = fullname
+
+    def create_module(self, spec: Any) -> Any:
+        cm = getattr(self._orig, "create_module", None)
+        return cm(spec) if cm is not None else None
+
+    def exec_module(self, module: Any) -> None:
+        module.__loader__ = self._orig
+        if module.__spec__ is not None:
+            module.__spec__.loader = self._orig
+        self._orig.exec_module(module)
+        self._finder._run_hooks(self._fullname, module)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._orig, attr)
+
+
+class _OmniPostImportFinder:
+    """Run module patch callbacks immediately after target module execution."""
+
+    def __init__(self) -> None:
+        self.hooks: dict[str, list[Any]] = {}
+        self._applied: set[tuple[str, int]] = set()
+        self._active: set[str] = set()
+
+    def register(self, fullname: str, hook: Any) -> None:
+        import sys
+
+        self.hooks.setdefault(fullname, []).append(hook)
+        mod = sys.modules.get(fullname)
+        spec = getattr(mod, "__spec__", None) if mod is not None else None
+        if mod is not None and not getattr(spec, "_initializing", False):
+            self._run_hooks(fullname, mod)
+
+    def _run_hooks(self, fullname: str, mod: Any) -> None:
+        for hook in list(self.hooks.get(fullname, ())):
+            key = (fullname, id(hook))
+            if key not in self._applied:
+                self._applied.add(key)
+                hook(mod)
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        import sys
+
+        if fullname not in self.hooks or fullname in self._active:
+            return None
+        self._active.add(fullname)
+        try:
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                find = getattr(finder, "find_spec", None)
+                if find is None:
+                    continue
+                spec = find(fullname, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _PostImportLoader(  # type: ignore[assignment]
+                        spec.loader, self, fullname
+                    )
+                    return spec
+            return None
+        finally:
+            self._active.discard(fullname)
+
+
+@run_once
+def _omni_post_import_finder() -> _OmniPostImportFinder:
+    import sys
+
+    finder = _OmniPostImportFinder()
+    sys.meta_path.insert(0, finder)
+    return finder
+
+
+def _register_post_import_hook(fullname: str, hook: Any) -> None:
+    _omni_post_import_finder().register(fullname, hook)
+
+
+def _resolve_taomate_lora_path() -> str | None:
+    import os
+    from pathlib import Path
+
+    hf_home = Path(os.environ.get("HF_HOME", "/mnt/workspace/hf_cache"))
+    snaps = hf_home / "hub" / "models--TaoLiveAIGC--TaoMate-H3" / "snapshots"
+    if snaps.is_dir():
+        for d in sorted(snaps.iterdir()):
+            if (d / "adapter_model.safetensors").is_file() and (
+                d / "adapter_config.json"
+            ).is_file():
+                return str(d)
+    return None
+
+
+def _patch_taomate_omni_base(omni_base: Any) -> None:
+    import os
+    from pathlib import Path
+
+    orig_omni_init = omni_base.OmniBase.__init__
+    if getattr(orig_omni_init, "_tpu_taomate_patched", False):
+        return
+
+    def _taomate_omni_init(self: Any, model: str, **kwargs: Any) -> None:
+        if kwargs.get("lora_path") is None:
+            resolved = omni_base.omni_snapshot_download(model)
+            cand = Path(resolved)
+            if not cand.is_dir():
+                hf_home = Path(os.environ.get("HF_HOME", "/mnt/workspace/hf_cache"))
+                safe = "models--" + str(model).replace("/", "--")
+                snaps = hf_home / "hub" / safe / "snapshots"
+                if snaps.is_dir():
+                    dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
+                    if dirs:
+                        cand = dirs[-1]
+            if (cand / "adapter_model.safetensors").is_file() and (
+                cand / "adapter_config.json"
+            ).is_file():
+                model = "MiniMaxAI/MiniMax-H3"
+                kwargs["lora_path"] = str(cand)
+                kwargs.setdefault("task_type", "fl2va")
+                kwargs.setdefault("trust_remote_code", True)
+        orig_omni_init(self, model=model, **kwargs)
+
+    _taomate_omni_init._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    omni_base.OmniBase.__init__ = _taomate_omni_init
+
+
+def _patch_taomate_packed(tm_packed: Any) -> None:
+    orig_audio_only = tm_packed._audio_only_common
+    if getattr(orig_audio_only, "_tpu_taomate_patched", False):
+        return
+
+    def _cpu_f64_audio_only(*args: Any, **kwargs: Any) -> Any:
+        with torch.device("cpu"):
+            return orig_audio_only(*args, **kwargs)
+
+    _cpu_f64_audio_only._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    tm_packed._audio_only_common = _cpu_f64_audio_only
+
+
+def _patch_taomate_flow_euler(flow_euler: Any) -> None:
+    orig_fe_init = flow_euler.FlowEuler.__init__
+    if getattr(orig_fe_init, "_tpu_taomate_patched", False):
+        return
+
+    def _cpu_fe_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        with torch.device("cpu"):
+            orig_fe_init(self, *args, **kwargs)
+
+    _cpu_fe_init._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    flow_euler.FlowEuler.__init__ = _cpu_fe_init
+
+
+def _patch_taomate_kv_config(kv_config_mod: Any) -> None:
+    cls = kv_config_mod.ARDiffusionKVConfig
+    orig_post = getattr(cls, "__post_init__", None)
+    if getattr(orig_post, "_tpu_taomate_patched", False):
+        return
+
+    def _post_init(self: Any) -> None:
+        if callable(orig_post):
+            orig_post(self)
+        self.warmup_cudagraph = False
+
+    _post_init._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    cls.__post_init__ = _post_init
+
+
+def _patch_taomate_paged_attn(paged_attn: Any) -> None:
+    orig_paged = paged_attn.ar_diffusion_paged_attention
+    if getattr(orig_paged, "_tpu_taomate_patched", False):
+        return
+
+    def _tpu_paged_attention(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        kv_cache: Any = None,
+        layer_idx: int = 0,
+        scale: float | None = None,
+        enable_gqa: bool = False,
+        causal_within_chunk: bool = False,
+        q_Tokens_per_frame: int = 0,
+    ) -> torch.Tensor:
+        if query.device.type != "tpu":
+            return orig_paged(
+                query,
+                key,
+                value,
+                kv_cache=kv_cache,
+                layer_idx=layer_idx,
+                scale=scale,
+                enable_gqa=enable_gqa,
+                causal_within_chunk=causal_within_chunk,
+                q_Tokens_per_frame=q_Tokens_per_frame,
+            )
+        squeeze = query.dim() == 3
+        if squeeze:
+            query = query.unsqueeze(0)
+            key = key.unsqueeze(0)
+            value = value.unsqueeze(0)
+        q_t = query.transpose(1, 2)
+        k_t = key.transpose(1, 2)
+        v_t = value.transpose(1, 2)
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_t,
+            k_t,
+            v_t,
+            is_causal=causal_within_chunk,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        ).transpose(1, 2)
+        return out.squeeze(0) if squeeze else out
+
+    _tpu_paged_attention._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    paged_attn.ar_diffusion_paged_attention = _tpu_paged_attention
+
+
+def _patch_taomate_transformer(tm_transformer: Any) -> None:
+    cls = tm_transformer.TaoMateH3DiTModel
+    if getattr(cls, "_tpu_taomate_zero_video_patched", False):
+        return
+    orig_embed = cls._embed
+    orig_forward = cls.forward
+
+    def _tpu_embed(self: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        img_pos = kwargs.get("img_pos")
+        if isinstance(img_pos, torch.Tensor) and img_pos.numel() == 0:
+            local_len = kwargs["local_span"][1]
+            device = kwargs["device"]
+            (
+                _,
+                audio_global_pos,
+                _,
+                audio_local_pos,
+                text_local_pos,
+                text_local_indices,
+            ) = self._embed_row_indices(
+                img_pos=img_pos,
+                audio_pos=kwargs["audio_pos"],
+                text_pos=kwargs["text_pos"],
+                seq_len=kwargs["seq_len"],
+                local_span=kwargs["local_span"],
+            )
+            audio_x = kwargs["audio_x"]
+            audio_rows = (
+                audio_x.view(-1, audio_x.shape[-1])
+                .index_select(0, audio_global_pos)
+                .to(torch.float32)
+            )
+            audio_embed, _ = self.audio_patch_proj(audio_rows)
+            text_rows = kwargs["text_embeddings_selected"].to(
+                device=device, dtype=torch.bfloat16
+            )
+            text_embed, _ = self.condition_proj(text_rows)
+            text_embed = self.token_refiner(
+                text_embed,
+                cu_seqlens=kwargs["refiner_cu_seqlens"],
+                max_seqlen=kwargs["refiner_max_seqlen"],
+                num_requests=kwargs.get("num_requests", 1),
+            )
+            if text_local_indices is not None:
+                text_embed = text_embed.index_select(0, text_local_indices)
+            embeddings = torch.zeros(
+                (local_len, self.hidden_size),
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            if text_local_pos.numel() > 0:
+                embeddings.index_add_(
+                    0,
+                    text_local_pos,
+                    text_embed.to(torch.bfloat16)[: text_local_pos.shape[0]],
+                )
+            if audio_local_pos.numel() > 0:
+                embeddings.index_add_(
+                    0,
+                    audio_local_pos,
+                    audio_embed.to(torch.bfloat16)[: audio_local_pos.shape[0]],
+                )
+            t_emb = self.time_embedder(kwargs["unique_timesteps"])
+            return embeddings, t_emb
+        return orig_embed(self, **kwargs)
+
+    def _tpu_forward(self: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        infer_info = kwargs.get("img_pos_for_infer_output_info")
+        infer_ids = (
+            infer_info.get("position_ids")
+            if isinstance(infer_info, dict)
+            else getattr(infer_info, "position_ids", None)
+        )
+        if isinstance(infer_ids, torch.Tensor) and infer_ids.numel() == 0:
+            dummy_info = {
+                "position_ids": torch.zeros(
+                    (1,), dtype=torch.long, device=infer_ids.device
+                )
+            }
+            new_kwargs = dict(
+                kwargs,
+                img_pos_for_infer_output_info=dummy_info,
+                skip_mask_out_condition=True,
+            )
+            video_logits, audio_logits = orig_forward(self, **new_kwargs)
+            empty_video = video_logits.new_empty((0, video_logits.shape[-1]))
+            return empty_video, audio_logits
+        return orig_forward(self, **kwargs)
+
+    cls._embed = _tpu_embed
+    cls.forward = _tpu_forward
+    cls._tpu_taomate_zero_video_patched = True  # type: ignore[attr-defined]
+
+
+def _patch_taomate_pipeline(tm_pipeline: Any) -> None:
+    cls = tm_pipeline.TaoMateH3Pipeline
+    if getattr(cls.__init__, "_tpu_taomate_patched", False):
+        return
+    cls.ar_diffusion_warmup_eager = False
+    orig_phases_for_frames = tm_pipeline.phases_for_frames
+
+    def _tpu_phases_for_frames(num_frames: int) -> int:
+        if 0 < int(num_frames) <= 39:
+            return 1
+        return orig_phases_for_frames(num_frames)
+
+    tm_pipeline.phases_for_frames = _tpu_phases_for_frames
+    orig_tm_init = cls.__init__
+
+    def _tpu_tm_init(self: Any, *, od_config: Any, prefix: str = "") -> None:
+        from vllm_omni_torchtpu.minimax_h3 import apply_minimax_h3_patches
+
+        apply_minimax_h3_patches()
+        od_config.trust_remote_code = True
+        od_config.task_type = "fl2va"
+        if not getattr(od_config, "lora_path", None):
+            lora_dir = _resolve_taomate_lora_path()
+            if lora_dir is not None:
+                od_config.lora_path = lora_dir
+        mc = dict(getattr(od_config, "model_config", None) or {})
+        mc.setdefault("taomate_h3_height", 864)
+        mc.setdefault("taomate_h3_width", 480)
+        mc["taomate_h3_warmup_requests"] = 1
+        mc["taomate_h3_fp8_quant_cuda_op"] = False
+        mc.setdefault("taomate_h3_adaln_cache", False)
+        kv_cfg = dict(mc.get("ar_diffusion_kv_config") or {})
+        kv_cfg["warmup_cudagraph"] = False
+        mc["ar_diffusion_kv_config"] = kv_cfg
+        od_config.model_config = mc
+        orig_tm_init(self, od_config=od_config, prefix=prefix)
+        v_vae = getattr(self, "video_vae", None)
+        if v_vae is not None and hasattr(v_vae, "offload_to_cpu"):
+            v_vae.offload_to_cpu()
+
+    _tpu_tm_init._tpu_taomate_patched = True  # type: ignore[attr-defined]
+    cls.__init__ = _tpu_tm_init
+
+    orig_load_weights = cls.load_weights
+
+    def _tpu_load_weights(self: Any, weights: Any) -> Any:
+        loaded = orig_load_weights(self, weights)
+        te = getattr(self, "text_encoder", None)
+        if te is not None and hasattr(te, "offload_to_cpu"):
+            te.offload_to_cpu()
+        v_vae = getattr(self, "video_vae", None)
+        if v_vae is not None and hasattr(v_vae, "load_to_device"):
+            v_vae.load_to_device()
+        return loaded
+
+    cls.load_weights = _tpu_load_weights
+
+    orig_encode_hidden = cls._encode_text_hidden
+
+    def _tpu_encode_text_hidden(
+        self: Any, input_ids: torch.Tensor, vision_kwargs: dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        v_vae = getattr(self, "video_vae", None)
+        te = getattr(self, "text_encoder", None)
+        if v_vae is not None and hasattr(v_vae, "offload_to_cpu"):
+            v_vae.offload_to_cpu()
+        try:
+            return orig_encode_hidden(self, input_ids, vision_kwargs)
+        finally:
+            if te is not None and hasattr(te, "offload_to_cpu"):
+                te.offload_to_cpu()
+            if v_vae is not None and hasattr(v_vae, "load_to_device"):
+                v_vae.load_to_device()
+
+    cls._encode_text_hidden = _tpu_encode_text_hidden
+
+    orig_extract = cls._extract_prompt
+
+    @staticmethod
+    def _text_only_extract(prompt: Any) -> tuple[str, dict[str, Any]]:
+        prompt_text, _mm = orig_extract(prompt)
+        return prompt_text, {}
+
+    cls._extract_prompt = _text_only_extract
+
+    orig_post_decode = cls.post_decode
+
+    def _trimmed_post_decode(self: Any, state: Any, *args: Any, **kwargs: Any) -> Any:
+        out = orig_post_decode(self, state, *args, **kwargs)
+        req_frames = int(getattr(state.sampling, "num_frames", None) or 0)
+        if getattr(out, "finished", False):
+            session = self._tm_sessions.get(self._bound_session_id(state))
+            if session is not None and session.request is not None:
+                session.finish_request()
+            if req_frames > 0:
+                out_dict = getattr(out, "output", None) or {}
+                payload = out_dict.get("payload")
+                meta = out_dict.get("metadata", {}).get("taomate_h3", {})
+                if isinstance(payload, dict) and payload.get("video") is not None:
+                    vid = payload["video"]
+                    f_start = int(meta.get("frame_start", 0))
+                    keep = max(0, req_frames - f_start)
+                    if vid.shape[0] > keep:
+                        payload["video"] = vid[:keep]
+                        meta["num_frames"] = int(payload["video"].shape[0])
+        return out
+
+    cls.post_decode = _trimmed_post_decode
+    logger.info("Applied TPU patch: TaoMate-H3 LoRA resolution and CPU float64 guards.")
+
+
+@run_once
+def _register_taomate_h3_hooks() -> None:
+    _register_post_import_hook(
+        "vllm_omni.entrypoints.omni_base", _patch_taomate_omni_base
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.taomate_h3.packed", _patch_taomate_packed
+    )
+    _register_post_import_hook(
+        "vllm_omni.experimental.ar_diffusion.flow_euler", _patch_taomate_flow_euler
+    )
+    _register_post_import_hook(
+        "vllm_omni.experimental.ar_diffusion.kv_cache.config", _patch_taomate_kv_config
+    )
+    _register_post_import_hook(
+        "vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention",
+        _patch_taomate_paged_attn,
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.taomate_h3.transformer", _patch_taomate_transformer
+    )
+    _register_post_import_hook(
+        "vllm_omni.diffusion.models.taomate_h3.pipeline", _patch_taomate_pipeline
+    )

@@ -23,7 +23,9 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _QWEN_IMAGE_MASK_ONCE_PATCHED = "_tpu_qwen_image_mask_once_patched"
+_QWEN_INPUT_BATCH_REFRESH_PATCHED = "_tpu_qwen_input_batch_refresh_patched"
 _QWEN_ENCODER_MASK_CACHE_MAXSIZE = 8
+_QWEN_MASK_EPOCH = 0
 _QWEN_IMAGE_FORWARD_PARAMS = (
     "self",
     "hidden_states",
@@ -59,6 +61,7 @@ def _mask_cache_key(mask: torch.Tensor) -> tuple[Any, ...]:
         tuple(mask.stride()),
         mask.dtype,
         mask.device,
+        _QWEN_MASK_EPOCH,
     )
 
 
@@ -88,6 +91,34 @@ def _resolve_qwen_encoder_mask(
     return None if is_all_true else mask
 
 
+def _patch_input_batch_refresh() -> None:
+    try:
+        from vllm_omni.diffusion.worker.input_batch import InputBatch
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing vllm_omni.diffusion.worker.input_batch.InputBatch; cannot "
+            "invalidate Qwen-Image encoder mask cache on batch refresh."
+        ) from exc
+
+    orig_refresh = getattr(InputBatch, "_refresh_static_fields", None)
+    if not callable(orig_refresh):
+        raise RuntimeError(
+            "Missing vllm_omni.diffusion.worker.input_batch."
+            "InputBatch._refresh_static_fields; cannot invalidate Qwen-Image "
+            "encoder mask cache on batch refresh."
+        )
+    if getattr(orig_refresh, _QWEN_INPUT_BATCH_REFRESH_PATCHED, False):
+        return
+
+    def _refresh_static_fields(self: Any, *args: Any, **kwargs: Any) -> Any:
+        global _QWEN_MASK_EPOCH
+        _QWEN_MASK_EPOCH += 1
+        return orig_refresh(self, *args, **kwargs)
+
+    setattr(_refresh_static_fields, _QWEN_INPUT_BATCH_REFRESH_PATCHED, True)
+    InputBatch._refresh_static_fields = _refresh_static_fields
+
+
 def _patch_qwen_image_mask_once() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove once vLLM-Omni resolves Qwen-Image prompt and SP padding
@@ -108,10 +139,12 @@ def _patch_qwen_image_mask_once() -> None:
     #   hidden_states_mask.all(), which is provably False for non-empty batches
     #   yet triggers another device-to-host sync every step.
     # Fix: Resolve encoder_hidden_states_mask once per tensor storage/version/
-    #   layout at the start of forward (holding the tensor reference in a
+    #   layout/epoch at the start of forward (holding the tensor reference in a
     #   bounded LRU cache so freed addresses are never falsely matched under
-    #   torch.inference_mode()), construct/cache the SP padding mask without
-    #   calling .all(), and issue a non-blocking step-entry flush with
+    #   torch.inference_mode(), and bumping the epoch whenever
+    #   InputBatch._refresh_static_fields refills static mask buffers in
+    #   place), construct/cache the SP padding mask without calling .all(), and
+    #   issue a non-blocking step-entry flush with
     #   synchronize_tensors(..., wait=False) to keep the step-entry graph
     #   boundary where the blocking .all() previously cut the lazy graph.
     # -------------------------------------------------------------------------
@@ -124,6 +157,7 @@ def _patch_qwen_image_mask_once() -> None:
 
     cls = qwen_mod.QwenImageTransformer2DModel
     if getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False):
+        _patch_input_batch_refresh()
         return
 
     try:
@@ -294,6 +328,7 @@ def _patch_qwen_image_mask_once() -> None:
 
         return qwen_mod.Transformer2DModelOutput(sample=output)
 
+    _patch_input_batch_refresh()
     cls._tpu_encoder_mask_cache = None
     cls._tpu_sp_padding_mask_cache = None
     setattr(_forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, True)

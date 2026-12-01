@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,7 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     ColumnParallelGELU,
     WanSelfAttention,
 )
+from vllm_omni.diffusion.worker import input_batch
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -64,7 +66,9 @@ from vllm_omni_torchtpu.patches.qwen_image import (
     _QWEN_IMAGE_FORWARD_PARAMS,
     _QWEN_IMAGE_FORWARD_SOURCE_SHA256,
     _QWEN_IMAGE_MASK_ONCE_PATCHED,
+    _QWEN_INPUT_BATCH_REFRESH_PATCHED,
     _patch_qwen_image_mask_once,
+    _resolve_qwen_encoder_mask,
 )
 from vllm_omni_torchtpu.platform import OmniTpuPlatform
 from vllm_omni_torchtpu.rope import (
@@ -87,6 +91,7 @@ _UPSTREAM_RESTORE_BWE_FILTER = ltx2_runtime._restore_ltx_bwe_resampler_filter
 _UPSTREAM_QWEN_IMAGE_FORWARD = (
     qwen_image_transformer.QwenImageTransformer2DModel.forward
 )
+_UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -572,8 +577,18 @@ def _make_dummy_qwen_image_transformer(
 def qwen_mask_once(monkeypatch):
     cls = qwen_image_transformer.QwenImageTransformer2DModel
     monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        _UPSTREAM_INPUT_BATCH_REFRESH,
+    )
     _patch_qwen_image_mask_once()
     assert getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert getattr(
+        input_batch.InputBatch._refresh_static_fields,
+        _QWEN_INPUT_BATCH_REFRESH_PATCHED,
+        False,
+    )
     return cls
 
 
@@ -585,8 +600,10 @@ def test_qwen_image_mask_once_caches_encoder_mask(
 
     # Calling _patch_qwen_image_mask_once again is a no-op.
     patched_fn = qwen_mask_once.forward
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
     _patch_qwen_image_mask_once()
     assert qwen_mask_once.forward is patched_fn
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
 
     monkeypatch.setattr(
         qwen_image_transformer,
@@ -961,6 +978,99 @@ def test_qwen_image_mask_once_drift_guard(monkeypatch):
     assert not getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
     assert len(warnings_logged) == 1
     assert "drifted from vllm-omni 0.32.0rc1" in warnings_logged[0]
+
+
+def test_qwen_image_mask_once_invalidates_on_input_batch_refresh(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(qwen_image_patches, "_QWEN_MASK_EPOCH", 0)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        lambda self, s: self.prompt_embeds_mask[1, 4:].fill_(False),
+    )
+    orig_refresh = input_batch.InputBatch._refresh_static_fields
+    _patch_qwen_image_mask_once()
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
+    assert patched_refresh is not orig_refresh
+    assert getattr(patched_refresh, _QWEN_INPUT_BATCH_REFRESH_PATCHED, False)
+    # Applying the patch twice must not double-wrap _refresh_static_fields.
+    _patch_qwen_image_mask_once()
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.untyped_storage().data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    model, _ = _make_dummy_qwen_image_transformer()
+    with torch.inference_mode():
+        buf = torch.ones(2, 6, dtype=torch.bool)
+        assert buf.is_inference()
+        # key[0] must remain the storage data pointer; epoch is appended last.
+        key = qwen_image_patches._mask_cache_key(buf)
+        assert key[0] == qwen_image_patches._storage_data_ptr(buf)
+        assert key[-1] == qwen_image_patches._QWEN_MASK_EPOCH == 0
+
+        # 1. First resolve runs .all() and returns None for an all-True mask.
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 2. Second resolve at the same epoch hits the cache (no .all() sync).
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 3. Patched InputBatch._refresh_static_fields bumps the epoch and
+        # refills buf in place; the next resolve misses and returns buf.
+        batch = SimpleNamespace(prompt_embeds_mask=buf)
+        input_batch.InputBatch._refresh_static_fields(batch, [])
+        assert qwen_image_patches._QWEN_MASK_EPOCH == 1
+        assert not bool(orig_tensor_all(buf))
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 4. Subsequent resolve at the new epoch hits the cache again.
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 5. Must-fail control (documents the bug the fix prevents): running
+        # the same in-place refill under inference_mode without the epoch bump
+        # leaves the cache key unchanged and returns the stale None even though
+        # control_buf now has False padding entries.
+        control_model, _ = _make_dummy_qwen_image_transformer()
+        control_buf = torch.ones(2, 6, dtype=torch.bool)
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+        control_batch = SimpleNamespace(prompt_embeds_mask=control_buf)
+        orig_refresh(control_batch, [])
+        assert not bool(orig_tensor_all(control_buf))
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+
+
+def test_qwen_image_mask_once_missing_input_batch_raises(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch.InputBatch, "_refresh_static_fields")
+        with pytest.raises(RuntimeError, match="_refresh_static_fields"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch, "InputBatch")
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "vllm_omni.diffusion.worker.input_batch", None)
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
 
 
 @pytest.mark.parametrize(

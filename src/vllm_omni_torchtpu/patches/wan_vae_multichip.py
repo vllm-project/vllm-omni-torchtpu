@@ -13,10 +13,10 @@
 # limitations under the License.
 """TPU runtime patches for multi-chip Wan VAE decode and encode."""
 
+import inspect
 from typing import Any
 
 import torch
-from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -28,14 +28,6 @@ def apply_wan_vae_multichip_patches() -> None:
     _patch_wan_vae_halo_allgather()
     _patch_distributed_vae_host_metadata_collectives()
     _patch_wan_vae_replicated_encode()
-
-
-def _wan_vae_multichip_patches_enabled() -> bool:
-    return env_bool("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", True)()
-
-
-def _wan_vae_replicated_encode_enabled() -> bool:
-    return env_bool("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", True)()
 
 
 # Keyword-only parameters of vLLM-Omni wan_spatial_shard._halo_exchange_p2p.
@@ -52,40 +44,43 @@ _HALO_EXCHANGE_P2P_PARAMS = (
 
 def _patch_wan_vae_halo_allgather() -> None:
     # TODO: Remove once wan_spatial_shard uses collective halo exchange on TPU.
-    if not _wan_vae_multichip_patches_enabled():
+    from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
+
+    if hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p") and hasattr(
+        wan_spatial_shard, "_tpu_orig_all_gather_along_dim"
+    ):
         return
 
-    try:
-        from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
-    except ImportError:
-        # Installs without the Wan VAE spatial-shard module: nothing to patch.
-        return
-
-    if hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p"):
-        return
     orig_halo_exchange_p2p = getattr(wan_spatial_shard, "_halo_exchange_p2p", None)
     if orig_halo_exchange_p2p is None:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni wan_spatial_shard has no "
-            "_halo_exchange_p2p; update "
+        raise RuntimeError(
+            "vLLM-Omni wan_spatial_shard._halo_exchange_p2p drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_wan_vae_halo_allgather."
+        )
+    params = tuple(inspect.signature(orig_halo_exchange_p2p).parameters)
+    if params != _HALO_EXCHANGE_P2P_PARAMS:
+        raise RuntimeError(
+            "vLLM-Omni wan_spatial_shard._halo_exchange_p2p drifted from "
+            f"0.32.0rc1 (parameters {params}, expected "
+            f"{_HALO_EXCHANGE_P2P_PARAMS}); update "
             "vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_wan_vae_halo_allgather."
         )
-        return
-    import inspect
-
-    params = tuple(inspect.signature(orig_halo_exchange_p2p).parameters)
-    if params != _HALO_EXCHANGE_P2P_PARAMS:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni wan_spatial_shard._halo_exchange_p2p "
-            "has parameters %s, expected %s; update "
-            "vllm_omni_torchtpu.patches.wan_vae_multichip."
-            "_patch_wan_vae_halo_allgather.",
-            params,
-            _HALO_EXCHANGE_P2P_PARAMS,
+    orig_all_gather = getattr(wan_spatial_shard, "all_gather_along_dim", None)
+    if orig_all_gather is None:
+        raise RuntimeError(
+            "vLLM-Omni wan_spatial_shard.all_gather_along_dim drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_wan_vae_halo_allgather."
         )
-        return
-    wan_spatial_shard._tpu_orig_halo_exchange_p2p = orig_halo_exchange_p2p
+    for attr in ("_rank_world", "_maybe_contiguous_for_shard_gather", "dist"):
+        if getattr(wan_spatial_shard, attr, None) is None:
+            raise RuntimeError(
+                f"vLLM-Omni wan_spatial_shard.{attr} drifted from 0.32.0rc1; "
+                "update vllm_omni_torchtpu.patches.wan_vae_multichip."
+                "_patch_wan_vae_halo_allgather."
+            )
 
     def _halo_exchange_allgather(
         *,
@@ -124,37 +119,40 @@ def _patch_wan_vae_halo_allgather() -> None:
         else:
             recv_bottom_buf.zero_()
 
-    wan_spatial_shard._halo_exchange_p2p = _halo_exchange_allgather
-    orig_all_gather = getattr(wan_spatial_shard, "all_gather_along_dim", None)
-    if orig_all_gather is not None and not hasattr(
-        wan_spatial_shard, "_tpu_orig_all_gather_along_dim"
-    ):
+    # Copied from wan_spatial_shard.all_gather_along_dim in vllm-omni
+    # 0.32.0rc1 because synchronize_tensors(gathered, wait=False) must run
+    # between dist.all_gather and the rank != dst early return before
+    # non-dst ranks drop gathered.
+    def _all_gather_along_dim(
+        x: torch.Tensor,
+        *,
+        group: Any,
+        dim: int,
+        dst: int | None = None,
+    ) -> torch.Tensor:
+        rank, world_size = wan_spatial_shard._rank_world(group)
+        if world_size <= 1:
+            return x
+        x = wan_spatial_shard._maybe_contiguous_for_shard_gather(x)
+        gathered = [torch.empty_like(x) for _ in range(world_size)]
+        wan_spatial_shard.dist.all_gather(gathered, x.contiguous(), group=group)
+        # TODO: Remove these syncs (here, in _gather_tensors and in
+        # _sync_final_result) once torch_tpu runs a deferred c10d collective
+        # even when its outputs are dead on this rank, or once upstream uses
+        # dist.gather/broadcast so that non-destination ranks hold no output
+        # buffers. Check: drop the sync and run tests/test_wan_vae_halo.py plus
+        # the 8-rank TPU VAE decode; it must not hang.
+        if dst is not None and x.device.type == "tpu":
+            synchronize_tensors(gathered, wait=False)
+        if dst is not None and rank != dst:
+            return x.new_zeros(0)
+        return torch.cat(gathered, dim=dim)
+
+    if not hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p"):
+        wan_spatial_shard._tpu_orig_halo_exchange_p2p = orig_halo_exchange_p2p
+        wan_spatial_shard._halo_exchange_p2p = _halo_exchange_allgather
+    if not hasattr(wan_spatial_shard, "_tpu_orig_all_gather_along_dim"):
         wan_spatial_shard._tpu_orig_all_gather_along_dim = orig_all_gather
-
-        # Copied from wan_spatial_shard.all_gather_along_dim in vllm-omni
-        # 0.32.0rc1 because synchronize_tensors(gathered, wait=False) must run
-        # between dist.all_gather and the rank != dst early return before
-        # non-dst ranks drop gathered.
-        def _all_gather_along_dim(
-            x: torch.Tensor,
-            *,
-            group: Any,
-            dim: int,
-            dst: int | None = None,
-        ) -> torch.Tensor:
-            rank, world_size = wan_spatial_shard._rank_world(group)
-            if world_size <= 1:
-                return x
-            x = wan_spatial_shard._maybe_contiguous_for_shard_gather(x)
-            gathered = [torch.empty_like(x) for _ in range(world_size)]
-            wan_spatial_shard.dist.all_gather(gathered, x.contiguous(), group=group)
-            # Materialize each chunk before non-dst ranks drop gathered tensors.
-            if dst is not None and x.device.type == "tpu":
-                synchronize_tensors(gathered, wait=False)
-            if dst is not None and rank != dst:
-                return x.new_zeros(0)
-            return torch.cat(gathered, dim=dim)
-
         wan_spatial_shard.all_gather_along_dim = _all_gather_along_dim
     logger.info(
         "Applied TPU patch: collective all-gather halo exchange for Wan VAE "
@@ -164,58 +162,62 @@ def _patch_wan_vae_halo_allgather() -> None:
 
 def _patch_distributed_vae_host_metadata_collectives() -> None:
     # TODO: Remove once ProcessGroupTpu lowers ReduceOp.MAX and integer metadata.
-    # Uses DistributedVaeExecutor._sync_errors and the host _error_group of
-    # vLLM-Omni 0.32.0rc1; without them the upstream methods are kept.
-    if not _wan_vae_multichip_patches_enabled():
-        return
-
+    # Copies and wraps DistributedVaeExecutor methods using _sync_errors and the
+    # host _error_group from vLLM-Omni 0.32.0rc1.
     from vllm_omni.diffusion.distributed.autoencoders import (
         distributed_vae_executor,
     )
 
     executor_cls = getattr(distributed_vae_executor, "DistributedVaeExecutor", None)
     if executor_cls is None:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni distributed_vae_executor has no "
-            "DistributedVaeExecutor; update "
-            "vllm_omni_torchtpu.patches.wan_vae_multichip."
-            "_patch_distributed_vae_host_metadata_collectives."
+        raise RuntimeError(
+            "vLLM-Omni distributed_vae_executor.DistributedVaeExecutor drifted "
+            "from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "wan_vae_multichip._patch_distributed_vae_host_metadata_collectives."
         )
-        return
     if hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape"):
         return
+
     orig_compute = getattr(executor_cls, "_compute_global_padding_shape", None)
     orig_gather = getattr(executor_cls, "gather_tensors", None)
     orig_sync = getattr(executor_cls, "_sync_final_result", None)
-    if orig_compute is None or orig_gather is None:
-        logger.warning(
-            "Skipping TPU patch: DistributedVaeExecutor has no "
-            "_compute_global_padding_shape/gather_tensors."
-        )
-        return
-    if not callable(getattr(executor_cls, "_sync_errors", None)):
-        logger.warning(
-            "Skipping TPU patch: DistributedVaeExecutor has no _sync_errors."
-        )
-        return
-    executor_cls._tpu_orig_compute_global_padding_shape = orig_compute
-    executor_cls._tpu_orig_gather_tensors = orig_gather
-    dist = distributed_vae_executor.dist
+    sync_errors = getattr(executor_cls, "_sync_errors", None)
+    dist = getattr(distributed_vae_executor, "dist", None)
 
-    def _no_host_group(self: Any) -> bool:
-        if getattr(self, "_error_group", None) is not None:
-            return False
-        logger.warning_once(
-            "DistributedVaeExecutor has no _error_group; keeping the "
-            "upstream device-group metadata collectives."
+    if orig_compute is None:
+        raise RuntimeError(
+            "vLLM-Omni DistributedVaeExecutor._compute_global_padding_shape "
+            "drifted from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "wan_vae_multichip._patch_distributed_vae_host_metadata_collectives."
         )
-        return True
+    if orig_gather is None:
+        raise RuntimeError(
+            "vLLM-Omni DistributedVaeExecutor.gather_tensors drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_distributed_vae_host_metadata_collectives."
+        )
+    if orig_sync is None:
+        raise RuntimeError(
+            "vLLM-Omni DistributedVaeExecutor._sync_final_result drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_distributed_vae_host_metadata_collectives."
+        )
+    if not callable(sync_errors):
+        raise RuntimeError(
+            "vLLM-Omni DistributedVaeExecutor._sync_errors drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_distributed_vae_host_metadata_collectives."
+        )
+    if dist is None:
+        raise RuntimeError(
+            "vLLM-Omni distributed_vae_executor.dist drifted from 0.32.0rc1; "
+            "update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_distributed_vae_host_metadata_collectives."
+        )
 
     def _compute_global_padding_shape(
         self: Any, local_results: Any, output_ndim: int, device: Any
     ) -> list[int]:
-        if _no_host_group(self):
-            return orig_compute(self, local_results, output_ndim, device)
         with self._sync_errors("shape preparation"):
             local_tile_max_dims = [0] * output_ndim
             for _, tile_tensor in local_results:
@@ -232,13 +234,11 @@ def _patch_distributed_vae_host_metadata_collectives() -> None:
         return local_shape_stat.tolist()
 
     def _gather_tensors(self: Any, tensor: torch.Tensor) -> Any:
-        if _no_host_group(self):
-            return orig_gather(self, tensor)
         if tensor.is_floating_point():
             with self._sync_errors("gather allocation"):
                 gather_list = [torch.empty_like(tensor) for _ in range(self.world_size)]
             dist.all_gather(gather_list, tensor, group=self.group)
-            # Materialize gathered tiles on all ranks before non-zero ranks drop them.
+            # See the TODO in _all_gather_along_dim for the removal condition.
             if tensor.device.type == "tpu":
                 synchronize_tensors(gather_list, wait=False)
             return gather_list if self.rank == 0 else None
@@ -250,47 +250,42 @@ def _patch_distributed_vae_host_metadata_collectives() -> None:
         dist.all_gather(gather_list, host_tensor, group=self._error_group)
         return gather_list if self.rank == 0 else None
 
+    def _sync_final_result(
+        self: Any,
+        rank0_result: Any,
+        output_ndim: int,
+        output_device: Any,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        with self._sync_errors("output shape preparation"):
+            shape_tensor = torch.zeros((output_ndim,), dtype=torch.int64)
+            if self.rank == 0:
+                shape_tensor.copy_(
+                    torch.tensor(tuple(rank0_result.shape), dtype=torch.int64)
+                )
+        dist.broadcast(shape_tensor, src=0, group=self._error_group)
+
+        with self._sync_errors("output allocation"):
+            if self.rank != 0:
+                sync_result = torch.empty(
+                    tuple(shape_tensor.tolist()),
+                    device=output_device,
+                    dtype=output_dtype,
+                )
+            else:
+                sync_result = rank0_result
+        dist.broadcast(sync_result, src=0, group=self.group)
+        # See the TODO in _all_gather_along_dim for the removal condition.
+        if sync_result.device.type == "tpu":
+            synchronize_tensors([sync_result], wait=False)
+        return sync_result
+
+    executor_cls._tpu_orig_compute_global_padding_shape = orig_compute
+    executor_cls._tpu_orig_gather_tensors = orig_gather
+    executor_cls._tpu_orig_sync_final_result = orig_sync
     executor_cls._compute_global_padding_shape = _compute_global_padding_shape
     executor_cls.gather_tensors = _gather_tensors
-    if orig_sync is not None:
-        orig_sync_fn = orig_sync
-
-        def _sync_final_result(
-            self: Any,
-            rank0_result: Any,
-            output_ndim: int,
-            output_device: Any,
-            output_dtype: torch.dtype,
-        ) -> torch.Tensor:
-            if _no_host_group(self):
-                return orig_sync_fn(
-                    self, rank0_result, output_ndim, output_device, output_dtype
-                )
-            with self._sync_errors("output shape preparation"):
-                shape_tensor = torch.zeros((output_ndim,), dtype=torch.int64)
-                if self.rank == 0:
-                    shape_tensor.copy_(
-                        torch.tensor(tuple(rank0_result.shape), dtype=torch.int64)
-                    )
-            dist.broadcast(shape_tensor, src=0, group=self._error_group)
-
-            with self._sync_errors("output allocation"):
-                if self.rank != 0:
-                    sync_result = torch.empty(
-                        tuple(shape_tensor.tolist()),
-                        device=output_device,
-                        dtype=output_dtype,
-                    )
-                else:
-                    sync_result = rank0_result
-            dist.broadcast(sync_result, src=0, group=self.group)
-            # Materialize the broadcast result before it is consumed on every rank.
-            if sync_result.device.type == "tpu":
-                synchronize_tensors([sync_result], wait=False)
-            return sync_result
-
-        executor_cls._tpu_orig_sync_final_result = orig_sync_fn
-        executor_cls._sync_final_result = _sync_final_result
+    executor_cls._sync_final_result = _sync_final_result
     logger.info(
         "Applied TPU patch: host (gloo) MAX all_reduce and integer metadata "
         "all_gather/broadcast for distributed tile-parallel VAE."
@@ -301,31 +296,32 @@ _WAN_VAE_REPLICATED_ENCODE_PATCHED = "_tpu_wan_vae_replicated_encode_patched"
 
 
 def _patch_wan_vae_replicated_encode() -> None:
-    # TODO: Remove once the distributed Wan VAE encode hang on TPU is understood
-    # and fixed (cause not found yet), and auto-enabled decode tiling does not
-    # force tiled encode on TPU.
-    if not (
-        _wan_vae_multichip_patches_enabled() and _wan_vae_replicated_encode_enabled()
-    ):
-        return
-    try:
-        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
-            DistributedAutoencoderKLWan,
-        )
-    except ImportError:
-        return
-    from diffusers.models.autoencoders import AutoencoderKLWan
+    # TODO: Remove once the distributed Wan VAE encode hang on TPU is
+    # understood and fixed (root cause is still open), and auto-enabled decode
+    # tiling does not force tiled encode on TPU. There is no env switch
+    # anymore; reproducing the hang requires removing the
+    # `_patch_wan_vae_replicated_encode()` call.
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+        DistributedAutoencoderKLWan,
+    )
 
-    if getattr(
-        DistributedAutoencoderKLWan.tiled_encode,
-        _WAN_VAE_REPLICATED_ENCODE_PATCHED,
-        False,
-    ):
+    orig_encode = getattr(DistributedAutoencoderKLWan, "_encode", None)
+    if orig_encode is None:
+        raise RuntimeError(
+            "vLLM-Omni DistributedAutoencoderKLWan._encode drifted from "
+            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_wan_vae_replicated_encode."
+        )
+    if getattr(orig_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, False):
         return
-    orig_encode = DistributedAutoencoderKLWan._encode
-    orig_tiled_encode = DistributedAutoencoderKLWan.tiled_encode
-    DistributedAutoencoderKLWan._tpu_orig_encode = orig_encode
-    DistributedAutoencoderKLWan._tpu_orig_tiled_encode = orig_tiled_encode
+    if not callable(
+        getattr(DistributedAutoencoderKLWan, "is_distributed_enabled", None)
+    ):
+        raise RuntimeError(
+            "vLLM-Omni DistributedAutoencoderKLWan.is_distributed_enabled "
+            "drifted from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "wan_vae_multichip._patch_wan_vae_replicated_encode."
+        )
 
     def _encode(self: Any, x: torch.Tensor) -> Any:
         prev_use_tiling = getattr(self, "use_tiling", False)
@@ -337,11 +333,7 @@ def _patch_wan_vae_replicated_encode() -> None:
                 self.use_tiling = prev_use_tiling
         return orig_encode(self, x)
 
-    def _tiled_encode(self: Any, x: torch.Tensor) -> torch.Tensor:
-        return AutoencoderKLWan.tiled_encode(self, x)
-
     setattr(_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, True)
-    setattr(_tiled_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, True)
+    DistributedAutoencoderKLWan._tpu_orig_encode = orig_encode
     DistributedAutoencoderKLWan._encode = _encode
-    DistributedAutoencoderKLWan.tiled_encode = _tiled_encode
     logger.info("Applied TPU patch: replicated untiled Wan VAE encode.")

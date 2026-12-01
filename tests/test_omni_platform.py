@@ -1036,12 +1036,6 @@ def test_wan_vae_halo_allgather_patch(monkeypatch):
         wan_spatial_shard, "_tpu_orig_all_gather_along_dim", raising=False
     )
 
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "0")
-    _patch_wan_vae_halo_allgather()
-    assert wan_spatial_shard._halo_exchange_p2p is orig_fn
-    assert not hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
-
-    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", raising=False)
     # Only the patch under test; monkeypatch restores both module attributes.
     _patch_wan_vae_halo_allgather()
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
@@ -1053,28 +1047,7 @@ def test_wan_vae_halo_allgather_patch(monkeypatch):
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
 
 
-@pytest.mark.parametrize(
-    ("multichip_env", "encode_env", "expect_decode", "expect_encode"),
-    [
-        (None, None, True, True),
-        (None, "0", True, False),
-        ("0", None, False, False),
-        ("0", "1", False, False),
-    ],
-    ids=[
-        "both_default",
-        "encode_disabled",
-        "master_disabled",
-        "master_disabled_overrides_encode",
-    ],
-)
-def test_wan_vae_multichip_patch_knobs(
-    monkeypatch,
-    multichip_env,
-    encode_env,
-    expect_decode,
-    expect_encode,
-):
+def test_wan_vae_multichip_patches_applied(monkeypatch):
     from vllm_omni.diffusion.distributed.autoencoders import (
         autoencoder_kl_wan,
         distributed_vae_executor,
@@ -1107,10 +1080,10 @@ def test_wan_vae_multichip_patch_knobs(
     orig_sync = getattr(
         executor_cls,
         "_tpu_orig_sync_final_result",
-        getattr(executor_cls, "_sync_final_result", None),
+        executor_cls._sync_final_result,
     )
     orig_encode = getattr(vae_cls, "_tpu_orig_encode", vae_cls._encode)
-    orig_tiled_encode = getattr(vae_cls, "_tpu_orig_tiled_encode", vae_cls.tiled_encode)
+    orig_tiled_encode = vae_cls.tiled_encode
 
     def _clear_attr(target, name):
         monkeypatch.setattr(target, name, None, raising=False)
@@ -1123,45 +1096,28 @@ def test_wan_vae_multichip_patch_knobs(
 
     monkeypatch.setattr(executor_cls, "_compute_global_padding_shape", orig_compute)
     monkeypatch.setattr(executor_cls, "gather_tensors", orig_gather)
+    monkeypatch.setattr(executor_cls, "_sync_final_result", orig_sync)
     _clear_attr(executor_cls, "_tpu_orig_compute_global_padding_shape")
     _clear_attr(executor_cls, "_tpu_orig_gather_tensors")
-    if orig_sync is not None:
-        monkeypatch.setattr(executor_cls, "_sync_final_result", orig_sync)
-        _clear_attr(executor_cls, "_tpu_orig_sync_final_result")
+    _clear_attr(executor_cls, "_tpu_orig_sync_final_result")
 
     monkeypatch.setattr(vae_cls, "_encode", orig_encode)
-    monkeypatch.setattr(vae_cls, "tiled_encode", orig_tiled_encode)
     _clear_attr(vae_cls, "_tpu_orig_encode")
-    _clear_attr(vae_cls, "_tpu_orig_tiled_encode")
-
-    if multichip_env is None:
-        monkeypatch.delenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", multichip_env)
-    if encode_env is None:
-        monkeypatch.delenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", encode_env)
 
     apply_wan_vae_multichip_patches()
 
-    assert (wan_spatial_shard._halo_exchange_p2p is not orig_halo) is expect_decode
-    assert hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p") is expect_decode
-    assert (wan_spatial_shard.all_gather_along_dim is not orig_ag) is expect_decode
-    assert hasattr(wan_spatial_shard, "_tpu_orig_all_gather_along_dim") is expect_decode
-    assert (
-        executor_cls._compute_global_padding_shape is not orig_compute
-    ) is expect_decode
-    assert (
-        hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape") is expect_decode
-    )
-    assert (executor_cls.gather_tensors is not orig_gather) is expect_decode
-    assert hasattr(executor_cls, "_tpu_orig_gather_tensors") is expect_decode
-    if orig_sync is not None:
-        assert (executor_cls._sync_final_result is not orig_sync) is expect_decode
-        assert hasattr(executor_cls, "_tpu_orig_sync_final_result") is expect_decode
+    assert wan_spatial_shard._halo_exchange_p2p is not orig_halo
+    assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_halo
+    assert wan_spatial_shard.all_gather_along_dim is not orig_ag
+    assert wan_spatial_shard._tpu_orig_all_gather_along_dim is orig_ag
 
-    assert (vae_cls._encode is not orig_encode) is expect_encode
-    assert (vae_cls.tiled_encode is not orig_tiled_encode) is expect_encode
-    assert hasattr(vae_cls, "_tpu_orig_encode") is expect_encode
-    assert hasattr(vae_cls, "_tpu_orig_tiled_encode") is expect_encode
+    assert executor_cls._compute_global_padding_shape is not orig_compute
+    assert executor_cls._tpu_orig_compute_global_padding_shape is orig_compute
+    assert executor_cls.gather_tensors is not orig_gather
+    assert executor_cls._tpu_orig_gather_tensors is orig_gather
+    assert executor_cls._sync_final_result is not orig_sync
+    assert executor_cls._tpu_orig_sync_final_result is orig_sync
+
+    assert vae_cls._encode is not orig_encode
+    assert vae_cls._tpu_orig_encode is orig_encode
+    assert vae_cls.tiled_encode is orig_tiled_encode

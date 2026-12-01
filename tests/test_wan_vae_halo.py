@@ -77,7 +77,7 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def test_patch_idempotent_and_kill_switch_on_real_omni(wan_vae_modules, monkeypatch):
+def test_patch_idempotent_on_real_omni(wan_vae_modules, monkeypatch):
     wan_spatial_shard = wan_vae_modules.wan_spatial_shard
     orig_fn = getattr(
         wan_spatial_shard,
@@ -96,21 +96,20 @@ def test_patch_idempotent_and_kill_switch_on_real_omni(wan_vae_modules, monkeypa
         wan_spatial_shard, "_tpu_orig_all_gather_along_dim", raising=False
     )
 
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "0")
-    wan_vae_multichip._patch_wan_vae_halo_allgather()
-    assert wan_spatial_shard._halo_exchange_p2p is orig_fn
-    assert not hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
-
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
     wan_vae_multichip._patch_wan_vae_halo_allgather()
     patched_fn = wan_spatial_shard._halo_exchange_p2p
     assert patched_fn is not orig_fn
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
+    patched_ag = wan_spatial_shard.all_gather_along_dim
+    assert patched_ag is not orig_ag
+    assert wan_spatial_shard._tpu_orig_all_gather_along_dim is orig_ag
 
-    # Idempotent: second call preserves both the sentinel and the wrapper.
+    # Idempotent: second call preserves both the sentinels and the wrappers.
     wan_vae_multichip._patch_wan_vae_halo_allgather()
     assert wan_spatial_shard._halo_exchange_p2p is patched_fn
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
+    assert wan_spatial_shard.all_gather_along_dim is patched_ag
+    assert wan_spatial_shard._tpu_orig_all_gather_along_dim is orig_ag
 
     # Single-rank call zeroes both receive buffers without any collective.
     def _forbid_collective(*args, **kwargs):
@@ -135,47 +134,58 @@ def test_patch_idempotent_and_kill_switch_on_real_omni(wan_vae_modules, monkeypa
     assert torch.equal(recv_bottom, torch.zeros_like(recv_bottom))
 
 
-def _record_warnings(monkeypatch) -> list[str]:
-    import vllm.logger
-
-    vllm.logger._print_warning_once.cache_clear()
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        wan_vae_multichip.logger._resolve(),
-        "warning",
-        lambda msg, *args, **kwargs: warnings.append(msg % args if args else msg),
-    )
-    return warnings
-
-
 def _drifted_halo_exchange_p2p(
     *, rank, world_size, group, top_ref, bottom_ref, recv_top_buf, recv_bottom_buf
 ):
     raise AssertionError("never called")
 
 
-@pytest.mark.parametrize("drift", ["renamed_keyword", "missing_symbol"])
-def test_patch_warns_and_skips_on_upstream_drift(wan_vae_modules, monkeypatch, drift):
+@pytest.mark.parametrize(
+    "drift", ["renamed_keyword", "missing_symbol", "missing_all_gather"]
+)
+def test_patch_raises_on_upstream_drift(wan_vae_modules, monkeypatch, drift):
     wan_spatial_shard = wan_vae_modules.wan_spatial_shard
+    orig_halo = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_halo_exchange_p2p",
+        wan_spatial_shard._halo_exchange_p2p,
+    )
+    orig_ag = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_all_gather_along_dim",
+        wan_spatial_shard.all_gather_along_dim,
+    )
+    monkeypatch.setattr(wan_spatial_shard, "_halo_exchange_p2p", orig_halo)
+    monkeypatch.setattr(wan_spatial_shard, "all_gather_along_dim", orig_ag)
     monkeypatch.delattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p", raising=False)
+    monkeypatch.delattr(
+        wan_spatial_shard, "_tpu_orig_all_gather_along_dim", raising=False
+    )
     if drift == "renamed_keyword":
         monkeypatch.setattr(
             wan_spatial_shard, "_halo_exchange_p2p", _drifted_halo_exchange_p2p
         )
-    else:
+    elif drift == "missing_symbol":
         monkeypatch.delattr(wan_spatial_shard, "_halo_exchange_p2p")
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
-    before = getattr(wan_spatial_shard, "_halo_exchange_p2p", None)
-    warnings = _record_warnings(monkeypatch)
+    else:
+        monkeypatch.delattr(wan_spatial_shard, "all_gather_along_dim")
+    before_halo = getattr(wan_spatial_shard, "_halo_exchange_p2p", None)
+    before_ag = getattr(wan_spatial_shard, "all_gather_along_dim", None)
 
-    wan_vae_multichip._patch_wan_vae_halo_allgather()
-    expected = (
-        "update vllm_omni_torchtpu.patches.wan_vae_multichip."
-        "_patch_wan_vae_halo_allgather"
-    )
-    assert len(warnings) == 1 and expected in warnings[0]
-    assert getattr(wan_spatial_shard, "_halo_exchange_p2p", None) is before
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"vLLM-Omni wan_spatial_shard\..*drifted from 0\.32\.0rc1.*"
+            r"update vllm_omni_torchtpu\.patches\.wan_vae_multichip\."
+            r"_patch_wan_vae_halo_allgather\."
+        ),
+    ):
+        wan_vae_multichip._patch_wan_vae_halo_allgather()
+
+    assert getattr(wan_spatial_shard, "_halo_exchange_p2p", None) is before_halo
+    assert getattr(wan_spatial_shard, "all_gather_along_dim", None) is before_ag
     assert not hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
+    assert not hasattr(wan_spatial_shard, "_tpu_orig_all_gather_along_dim")
 
 
 def _check_halo_bit_for_bit(rank: int, world_size: int, group) -> None:
@@ -413,8 +423,7 @@ def _check_wan21_720p_on_8_ranks(
         OmniAutoencoderKLWan,
     )
 
-    # Fresh spawned process: enable the gate; the patches are idempotent.
-    os.environ["VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES"] = "1"
+    # Fresh spawned process: patches are idempotent.
     wan_vae_multichip._patch_wan_vae_halo_allgather()
     wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
 
@@ -576,7 +585,6 @@ def test_all_gather_along_dim_and_tile_gather_sync_on_tpu_device(
         "_tpu_orig_compute_global_padding_shape",
         raising=False,
     )
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
     wan_vae_multichip._patch_wan_vae_halo_allgather()
     wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
 
@@ -646,7 +654,6 @@ def test_sync_final_result_broadcasts_shape_on_host_group(wan_vae_modules, monke
     monkeypatch.delattr(
         executor_cls, "_tpu_orig_compute_global_padding_shape", raising=False
     )
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
     wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
     assert hasattr(executor_cls, "_tpu_orig_sync_final_result")
 
@@ -697,36 +704,18 @@ def test_sync_final_result_broadcasts_shape_on_host_group(wan_vae_modules, monke
     assert sync_calls[0][1] is False
 
 
-def test_host_metadata_patch_skips_without_sync_errors(wan_vae_modules, monkeypatch):
-    from vllm_omni.diffusion.distributed.autoencoders import (
-        distributed_vae_executor,
-    )
-
-    class _ExecutorWithoutSyncErrors:
-        def _compute_global_padding_shape(self, local_results, output_ndim, device):
-            return [0] * (output_ndim + 1)
-
-        def gather_tensors(self, tensor):
-            return None
-
-    executor_cls = _ExecutorWithoutSyncErrors
-    orig_compute = executor_cls._compute_global_padding_shape
-    orig_gather = executor_cls.gather_tensors
-    monkeypatch.setattr(
-        distributed_vae_executor, "DistributedVaeExecutor", executor_cls
-    )
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
-    warnings = _record_warnings(monkeypatch)
-
-    wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
-    assert len(warnings) == 1 and "_sync_errors" in warnings[0]
-    assert executor_cls._compute_global_padding_shape is orig_compute
-    assert executor_cls.gather_tensors is orig_gather
-    assert not hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape")
-
-
-def test_host_metadata_patch_falls_back_without_error_group(
-    wan_vae_modules, monkeypatch
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "DistributedVaeExecutor",
+        "_compute_global_padding_shape",
+        "gather_tensors",
+        "_sync_final_result",
+        "_sync_errors",
+    ],
+)
+def test_host_metadata_patch_raises_on_upstream_drift(
+    wan_vae_modules, monkeypatch, missing
 ):
     from contextlib import nullcontext
 
@@ -734,103 +723,85 @@ def test_host_metadata_patch_falls_back_without_error_group(
         distributed_vae_executor,
     )
 
-    calls = []
+    if missing == "DistributedVaeExecutor":
+        monkeypatch.delattr(distributed_vae_executor, "DistributedVaeExecutor")
+        executor_cls = None
+    else:
 
-    class _ExecutorWithoutErrorGroup:
-        def _sync_errors(self, stage):
-            return nullcontext()
+        class _FakeExecutor:
+            def _sync_errors(self, stage):
+                return nullcontext()
 
-        def _compute_global_padding_shape(self, local_results, output_ndim, device):
-            calls.append("compute")
-            return [0] * (output_ndim + 1)
+            def _compute_global_padding_shape(self, local_results, output_ndim, device):
+                return [0] * (output_ndim + 1)
 
-        def gather_tensors(self, tensor):
-            calls.append("gather")
+            def gather_tensors(self, tensor):
+                return None
 
-        def _sync_final_result(
-            self, rank0_result, output_ndim, output_device, output_dtype
-        ):
-            calls.append("sync")
-            return rank0_result
+            def _sync_final_result(
+                self, rank0_result, output_ndim, output_device, output_dtype
+            ):
+                return rank0_result
 
-    def _forbid_collective(*args, **kwargs):
-        raise AssertionError("the upstream method must run the collective")
+        delattr(_FakeExecutor, missing)
+        executor_cls = _FakeExecutor
+        orig_attrs = {
+            name: getattr(executor_cls, name, None)
+            for name in (
+                "_compute_global_padding_shape",
+                "gather_tensors",
+                "_sync_final_result",
+                "_sync_errors",
+            )
+        }
+        monkeypatch.setattr(
+            distributed_vae_executor, "DistributedVaeExecutor", executor_cls
+        )
 
-    for name in ("all_reduce", "all_gather", "broadcast"):
-        monkeypatch.setattr(distributed_vae_executor.dist, name, _forbid_collective)
-    monkeypatch.setattr(
-        distributed_vae_executor,
-        "DistributedVaeExecutor",
-        _ExecutorWithoutErrorGroup,
-    )
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
-    warnings = _record_warnings(monkeypatch)
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"vLLM-Omni .*drifted from 0\.32\.0rc1; update "
+            r"vllm_omni_torchtpu\.patches\.wan_vae_multichip\."
+            r"_patch_distributed_vae_host_metadata_collectives\."
+        ),
+    ):
+        wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
 
-    wan_vae_multichip._patch_distributed_vae_host_metadata_collectives()
-    assert hasattr(_ExecutorWithoutErrorGroup, "_tpu_orig_compute_global_padding_shape")
-    executor = _ExecutorWithoutErrorGroup()
-    result = torch.zeros(2)
-    assert executor._compute_global_padding_shape([], 5, "cpu") == [0] * 6
-    assert executor.gather_tensors(torch.zeros(2, dtype=torch.int64)) is None
-    assert executor.gather_tensors(result) is None
-    assert executor._sync_final_result(result, 1, "cpu", torch.float32) is result
-    assert calls == ["compute", "gather", "gather", "sync"]
-    assert len(warnings) == 1 and "_error_group" in warnings[0]
+    if executor_cls is not None:
+        for name, orig in orig_attrs.items():
+            assert getattr(executor_cls, name, None) is orig
+        assert not hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape")
+        assert not hasattr(executor_cls, "_tpu_orig_gather_tensors")
+        assert not hasattr(executor_cls, "_tpu_orig_sync_final_result")
 
 
 @pytest.mark.parametrize("num_frames", [1, 5])
 def test_wan_vae_replicated_encode_skips_distributed_executor(
     wan_vae_modules, monkeypatch, num_frames: int
 ):
-    from diffusers.models.autoencoders.autoencoder_kl_wan import patchify
-
     autoencoder_kl_wan = wan_vae_modules.autoencoder_kl_wan
     cls = autoencoder_kl_wan.DistributedAutoencoderKLWan
     orig_encode = getattr(cls, "_tpu_orig_encode", cls._encode)
-    orig_tiled_encode = getattr(cls, "_tpu_orig_tiled_encode", cls.tiled_encode)
+    orig_tiled_encode = cls.tiled_encode
     monkeypatch.setattr(cls, "_encode", orig_encode)
-    monkeypatch.setattr(cls, "tiled_encode", orig_tiled_encode)
     monkeypatch.delattr(cls, "_tpu_orig_encode", raising=False)
-    monkeypatch.delattr(cls, "_tpu_orig_tiled_encode", raising=False)
 
-    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", raising=False)
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "0")
-    wan_vae_multichip._patch_wan_vae_replicated_encode()
-    assert cls._encode is orig_encode
-    assert cls.tiled_encode is orig_tiled_encode
-    assert not hasattr(cls, "_tpu_orig_encode")
-    assert not hasattr(cls, "_tpu_orig_tiled_encode")
-
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", "0")
-    wan_vae_multichip._patch_wan_vae_replicated_encode()
-    assert cls._encode is orig_encode
-    assert cls.tiled_encode is orig_tiled_encode
-    assert not hasattr(cls, "_tpu_orig_encode")
-    assert not hasattr(cls, "_tpu_orig_tiled_encode")
-
-    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", raising=False)
     wan_vae_multichip._patch_wan_vae_replicated_encode()
     patched_encode = cls._encode
-    patched_tiled = cls.tiled_encode
     assert patched_encode is not orig_encode
-    assert patched_tiled is not orig_tiled_encode
     assert cls._tpu_orig_encode is orig_encode
-    assert cls._tpu_orig_tiled_encode is orig_tiled_encode
+    assert cls.tiled_encode is orig_tiled_encode
 
     # Idempotent on repeated application.
     wan_vae_multichip._patch_wan_vae_replicated_encode()
     assert cls._encode is patched_encode
-    assert cls.tiled_encode is patched_tiled
     assert cls._tpu_orig_encode is orig_encode
-    assert cls._tpu_orig_tiled_encode is orig_tiled_encode
+    assert cls.tiled_encode is orig_tiled_encode
 
     torch.manual_seed(0)
     ref_untiled = autoencoder_kl_wan.OmniAutoencoderKLWan(**WAN21_SMALL_CONFIG).eval()
     ref_untiled.use_tiling = False
-    ref_tiled = autoencoder_kl_wan.OmniAutoencoderKLWan(**WAN21_SMALL_CONFIG).eval()
-    ref_tiled.load_state_dict(ref_untiled.state_dict())
-    ref_tiled.use_tiling = True
 
     vae = cls(**WAN21_SMALL_CONFIG).eval()
     vae.load_state_dict(ref_untiled.state_dict())
@@ -855,16 +826,6 @@ def test_wan_vae_replicated_encode_skips_distributed_executor(
         assert torch.equal(got_dist, ref_dist)
         assert vae.use_tiling is True
 
-        # Direct tiled_encode calls also stay rank-local without executor collectives.
-        x_patch = (
-            patchify(x, patch_size=vae.config.patch_size)
-            if vae.config.patch_size is not None
-            else x
-        )
-        ref_tiled_out = ref_tiled.tiled_encode(x_patch)
-        got_tiled_out = vae.tiled_encode(x_patch)
-        assert torch.equal(got_tiled_out, ref_tiled_out)
-
 
 def test_wan_vae_replicated_encode_restores_tiling_and_respects_single_rank(
     wan_vae_modules, monkeypatch
@@ -872,14 +833,9 @@ def test_wan_vae_replicated_encode_restores_tiling_and_respects_single_rank(
     autoencoder_kl_wan = wan_vae_modules.autoencoder_kl_wan
     cls = autoencoder_kl_wan.DistributedAutoencoderKLWan
     orig_encode = getattr(cls, "_tpu_orig_encode", cls._encode)
-    orig_tiled_encode = getattr(cls, "_tpu_orig_tiled_encode", cls.tiled_encode)
     monkeypatch.setattr(cls, "_encode", orig_encode)
-    monkeypatch.setattr(cls, "tiled_encode", orig_tiled_encode)
     monkeypatch.delattr(cls, "_tpu_orig_encode", raising=False)
-    monkeypatch.delattr(cls, "_tpu_orig_tiled_encode", raising=False)
 
-    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_REPLICATED_ENCODE", raising=False)
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
     wan_vae_multichip._patch_wan_vae_replicated_encode()
 
     torch.manual_seed(1)
@@ -909,3 +865,36 @@ def test_wan_vae_replicated_encode_restores_tiling_and_respects_single_rank(
     with pytest.raises(RuntimeError, match="boom"):
         vae.encode(x)
     assert vae.use_tiling is True
+
+
+@pytest.mark.parametrize("missing", ["_encode", "is_distributed_enabled"])
+def test_wan_vae_replicated_encode_raises_on_upstream_drift(
+    wan_vae_modules, monkeypatch, missing
+):
+    autoencoder_kl_wan = wan_vae_modules.autoencoder_kl_wan
+
+    class _FakeVae:
+        def _encode(self, x):
+            return x
+
+        def is_distributed_enabled(self):
+            return True
+
+    delattr(_FakeVae, missing)
+    orig_encode = getattr(_FakeVae, "_encode", None)
+    orig_is_dist = getattr(_FakeVae, "is_distributed_enabled", None)
+    monkeypatch.setattr(autoencoder_kl_wan, "DistributedAutoencoderKLWan", _FakeVae)
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"vLLM-Omni DistributedAutoencoderKLWan\..*drifted from "
+            r"0\.32\.0rc1; update vllm_omni_torchtpu\.patches\."
+            r"wan_vae_multichip\._patch_wan_vae_replicated_encode\."
+        ),
+    ):
+        wan_vae_multichip._patch_wan_vae_replicated_encode()
+
+    assert getattr(_FakeVae, "_encode", None) is orig_encode
+    assert getattr(_FakeVae, "is_distributed_enabled", None) is orig_is_dist
+    assert not hasattr(_FakeVae, "_tpu_orig_encode")

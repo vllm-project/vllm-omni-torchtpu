@@ -356,26 +356,6 @@ def test_ltx2_split_rope_owned_tables_follow_new_tables(ltx2, table_syncs) -> No
     assert old_table() is None
 
 
-def test_ltx2_split_rope_rotates_views_of_unknown_storage(
-    ltx2, table_syncs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A storage without a data pointer cannot be told apart from another, so
-    # its slices are rotated as they are, without an owned copy.
-    torch.manual_seed(0)
-    rope = _ltx2_rope(heads=3, head_dim=8)
-    coords = _ltx2_coords(batch=2, tokens=8)
-    tables = rope(coords, out_dtype=torch.bfloat16)
-    syncs = len(table_syncs)
-    monkeypatch.setattr(torch.UntypedStorage, "data_ptr", lambda self: 0)
-    x = torch.randn(2, 4, 24, dtype=torch.bfloat16)
-    upstream = _UPSTREAM_ROPE_FORWARD(rope, coords, None, torch.bfloat16)
-    want = _UPSTREAM_APPLY_SPLIT_ROTARY_EMB(x, _ltx2_sp_shard(upstream), head_dim=8)
-    for _ in range(2):
-        out = ltx2.apply_split_rotary_emb(x, _ltx2_sp_shard(tables), head_dim=8)
-        torch.testing.assert_close(out, want.to(torch.bfloat16), rtol=0, atol=0)
-    assert len(table_syncs) == syncs
-
-
 @pytest.mark.parametrize(
     "inference", [False, True], ids=["grad_mode", "inference_mode"]
 )

@@ -83,8 +83,7 @@ def _patch_ltx2_split_rope() -> None:
     #     an input and slices it again, in every attention layer. The
     #     rotation reads fresh_buffer copies with a buffer of the slice's
     #     shape instead, built once per table and slice layout and released
-    #     when the rope module replaces the tables; a slice whose storage has
-    #     no data pointer is rotated as before.
+    #     when the rope module replaces the tables.
     #   - The tables are not edited after the rope module builds them
     #     (vLLM-Omni only slices them): the rotation caches below are keyed
     #     on storage and layout, not on a version counter.
@@ -240,13 +239,9 @@ def _patch_ltx2_split_rope() -> None:
         )
         owned = None
         if _is_view(local[0]) or _is_view(local[1]):
-            cos_ptr = local[0].untyped_storage().data_ptr()
-            sin_ptr = local[1].untyped_storage().data_ptr()
-            if cos_ptr == 0 or sin_ptr == 0:
-                return local  # Unknown storage: rotate with the views.
             key = (
-                cos_ptr,
-                sin_ptr,
+                local[0].untyped_storage().data_ptr(),
+                local[1].untyped_storage().data_ptr(),
                 local[0].storage_offset(),
                 tuple(local[0].shape),
                 local[0].stride(),

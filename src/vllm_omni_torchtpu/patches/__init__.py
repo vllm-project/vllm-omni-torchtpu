@@ -32,15 +32,7 @@ from typing import Any
 import torch
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.patches.ltx2 import (
-    _SPLIT_ROPE_PATCHED as _SPLIT_ROPE_PATCHED,
-)
-from vllm_omni_torchtpu.patches.ltx2 import (
-    _patch_ltx2_split_rope as _patch_ltx2_split_rope,
-)
-from vllm_omni_torchtpu.patches.ltx2 import (
-    apply_ltx2_patches,
-)
+from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
 from vllm_omni_torchtpu.patches.qwen_image import _patch_qwen_image_mask_once
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     apply_wan_vae_multichip_patches,

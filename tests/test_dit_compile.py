@@ -463,6 +463,7 @@ def test_spmd_safe_wraps_hook_registry_original_forward(
         "WanTransformer3DModel",
         "FluxTransformer2DModel",
         "Flux2Transformer2DModel",
+        "MiniMaxH3DiTModel",
         "QwenImageTransformer2DModel",
     ],
 )
@@ -528,6 +529,9 @@ def test_real_omni_pipeline_setup_compile_gate(monkeypatch):
     from vllm_omni.diffusion.models.ltx2.pipeline_ltx2_audio import (
         LTX2TextToAudioPipeline,
     )
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+        MiniMaxH3Pipeline,
+    )
     from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import (
         QwenImageEditPipeline,
     )
@@ -536,6 +540,7 @@ def test_real_omni_pipeline_setup_compile_gate(monkeypatch):
     for cls in (
         FluxPipeline,
         Flux2KleinPipeline,
+        MiniMaxH3Pipeline,
         QwenImageEditPipeline,
         LTX2Pipeline,
     ):
@@ -568,6 +573,10 @@ def test_allow_listed_dit_classes_match_pinned_vllm_omni():
     from vllm_omni.diffusion.models.flux2.flux2_transformer import (
         Flux2Transformer2DModel,
     )
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+        MiniMaxH3DiTBlock,
+        MiniMaxH3DiTModel,
+    )
     from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
         QwenImageTransformer2DModel,
     )
@@ -580,6 +589,7 @@ def test_allow_listed_dit_classes_match_pinned_vllm_omni():
         for cls in (
             Flux2Transformer2DModel,
             FluxTransformer2DModel,
+            MiniMaxH3DiTModel,
             QwenImageTransformer2DModel,
             WanTransformer3DModel,
         )
@@ -600,6 +610,7 @@ def test_allow_listed_dit_classes_match_pinned_vllm_omni():
             # Still missing upstream; drop it from _EXTRA_REPEATED_BLOCKS once
             # vLLM-Omni lists it.
             assert block not in real[name]._repeated_blocks, (name, block)
+    assert MiniMaxH3DiTModel._repeated_blocks == [MiniMaxH3DiTBlock.__name__]
     assert FluxTransformer2DModel._repeated_blocks == [FluxTransformerBlock.__name__]
     assert patches._EXTRA_REPEATED_BLOCKS["FluxTransformer2DModel"] == (
         FluxSingleTransformerBlock.__name__,
@@ -764,6 +775,7 @@ def test_set_compile_cache_tag(cache_tag):
 
 def test_sdpa_fallback_warning_skipped_while_compiling(monkeypatch):
     monkeypatch.setattr(omni_attention, "_flash_attention_op", lambda: object())
+    monkeypatch.setattr(omni_attention, "_flash_attention_kv_len_op", lambda: object())
     impl = omni_attention.TpuFlashAttentionImpl(
         num_heads=2, head_size=8, causal=True, softmax_scale=8**-0.5
     )

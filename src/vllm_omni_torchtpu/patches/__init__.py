@@ -41,7 +41,11 @@ from vllm_torchtpu.envs import env_with_choices
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
-from vllm_omni_torchtpu.patches.minimax_h3 import apply_minimax_h3_patches
+from vllm_omni_torchtpu.patches.minimax_h3 import (
+    apply_minimax_h3_patches,
+    disable_tpu_adaln_cache,
+    restore_tpu_adaln_cache,
+)
 from vllm_omni_torchtpu.patches.minimax_h3.compat import patch_video_vae_device_module
 from vllm_omni_torchtpu.patches.minimax_h3.parallelism import (
     patch_video_vae_tile_gather,
@@ -97,6 +101,7 @@ _SPMD_SAFE_DIT_CLASSES = frozenset(
     {
         "Flux2Transformer2DModel",
         "FluxTransformer2DModel",
+        "MiniMaxH3DiTModel",
         "QwenImageTransformer2DModel",
         "WanTransformer3DModel",
     }
@@ -264,10 +269,12 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
     # The torch_tpu backend compiles static shapes only (dynamic=False).
     compile_kwargs: dict[str, Any] = {"backend": "tpu", "dynamic": False}
     spmd_regions: list[tuple[torch.nn.Module, str, bool, Any]] = []
+    disabled_adaln_caches: list[tuple[Any, str, Any]] = []
     orig_cache_key_tag = compiler_config.cache_key_tag
     had_repeated_blocks = "_repeated_blocks" in model.__dict__
     orig_repeated_blocks = model.__dict__.get("_repeated_blocks")
     try:
+        disabled_adaln_caches = disable_tpu_adaln_cache(model)
         if mode == "full":
             model.compile(**compile_kwargs)
             compiled_model = model
@@ -280,6 +287,7 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
         setattr(runner.pipeline, attr_name, compiled_model)
     except Exception as e:
         _unwrap_regions(spmd_regions)
+        restore_tpu_adaln_cache(disabled_adaln_caches)
         if had_repeated_blocks:
             cast(Any, model)._repeated_blocks = orig_repeated_blocks
         else:
@@ -313,10 +321,26 @@ def _register_tpu_dynamo_backend() -> None:
 def _build_dit_ops_eagerly() -> None:
     # Build the Pallas custom ops the DiT patches call before the first
     # compiled forward: building one while Dynamo traces is a graph break.
-    from vllm_omni_torchtpu.attention import _flash_attention_op
-    from vllm_omni_torchtpu.rope import _qk_norm_rope_op
+    from vllm_omni_torchtpu.attention import (
+        _flash_attention_kv_len_op,
+        _flash_attention_op,
+    )
+    from vllm_omni_torchtpu.patches.minimax_h3.qk_rope import (
+        _get_fused_h3_qk_norm_rope_fn,
+    )
+    from vllm_omni_torchtpu.rope import (
+        _minimax_h3_qk_norm_rope_op,
+        _qk_norm_rope_op,
+    )
 
-    for build in (_optimization_barrier_op, _qk_norm_rope_op, _flash_attention_op):
+    for build in (
+        _optimization_barrier_op,
+        _qk_norm_rope_op,
+        _minimax_h3_qk_norm_rope_op,
+        _flash_attention_op,
+        _flash_attention_kv_len_op,
+        _get_fused_h3_qk_norm_rope_fn,
+    ):
         try:
             build()
         except Exception as e:

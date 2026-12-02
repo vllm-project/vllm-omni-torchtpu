@@ -331,3 +331,9 @@ curl -s http://localhost:8000/v1/videos \
 curl -s http://localhost:8000/v1/videos/<video_id>
 curl -s http://localhost:8000/v1/videos/<video_id>/content -o ltx2.mp4
 ```
+
+## MiniMax-H3 (`v7x-8`)
+
+The `ms/step`, PSNR/SSIM, and peak HBM figures below were measured on `vllm-omni` `0.32.0rc1`.
+
+Operators running MiniMax-H3 on 8 TPU `v7x` devices can launch with `tp=1` and `ulysses=8` instead of `tp=2` and `ulysses=4`. On the eager stack, `tp=1` with `ulysses=8` runs at `886.52 ms/step`, versus `940.51 ms/step` (second boot: `935.52 ms/step`) for `tp=2` with `ulysses=4`. Its output differs from the `tp=2` with `ulysses=4` eager output because of BF16 rounding order (`26.24 dB` mean PSNR and `0.864` SSIM). To opt into regional DiT `torch.compile`, set `VLLM_OMNI_COMPILE=regional` with `enforce_eager=False` (see [Environment variables](omni_plugin.md#environment-variables)); compiled blocks pass the valid K/V prefix length as a device tensor so distinct prompt lengths sharing a padded sequence length reuse one compiled graph. Under regional compile, `tp=1` with `ulysses=8` runs at `861.46 ms/step`, versus `914.35 ms/step` for `tp=2` with `ulysses=4`. In that layout, mean PSNR against the `tp=2` with `ulysses=4` eager output drops to `23.93 dB` (`0.828` SSIM) from `29.29 dB` (`0.914` SSIM). Peak HBM per device rises to `84.8 GiB` from `54.0 GiB`. Leaving `VLLM_OMNI_COMPILE` unset keeps MiniMax-H3 eager even when `enforce_eager=False`.

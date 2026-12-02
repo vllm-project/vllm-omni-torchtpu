@@ -430,7 +430,9 @@ def test_op_accessors_are_not_functools_caches():
     # (pallas.jax_op) or tensor factory inside the compiled forward.
     assert not hasattr(patches._optimization_barrier_op, "cache_info")
     assert not hasattr(omni_rope._qk_norm_rope_op, "cache_info")
+    assert not hasattr(omni_rope._minimax_h3_qk_norm_rope_op, "cache_info")
     assert not hasattr(omni_attention._flash_attention_op, "cache_info")
+    assert not hasattr(omni_attention._flash_attention_kv_len_op, "cache_info")
     assert not hasattr(omni_rope._pair_swap_matrix, "cache_info")
     # _first_half_lanes stays a functools.cache (tests/patches/test_ltx2.py
     # clears it); the compiled path bypasses it via torch.compiler.is_compiling().
@@ -438,6 +440,8 @@ def test_op_accessors_are_not_functools_caches():
 
 
 def test_op_accessors_build_once(monkeypatch):
+    from vllm_omni_torchtpu.patches.minimax_h3 import qk_rope as h3_qk_rope
+
     built = []
     monkeypatch.setattr(omni_rope, "_qk_norm_rope", None)
     monkeypatch.setattr(
@@ -445,6 +449,15 @@ def test_op_accessors_build_once(monkeypatch):
     )
     assert omni_rope._qk_norm_rope_op() == "rope_op"
     assert omni_rope._qk_norm_rope_op() == "rope_op"
+
+    monkeypatch.setattr(omni_rope, "_minimax_h3_qk_norm_rope", None)
+    monkeypatch.setattr(
+        omni_rope,
+        "_build_minimax_h3_qk_norm_rope_op",
+        lambda: built.append("h3_rope") or "h3_rope_op",
+    )
+    assert omni_rope._minimax_h3_qk_norm_rope_op() == "h3_rope_op"
+    assert omni_rope._minimax_h3_qk_norm_rope_op() == "h3_rope_op"
 
     monkeypatch.setattr(omni_attention, "_flash_attention", None)
     monkeypatch.setattr(
@@ -454,7 +467,16 @@ def test_op_accessors_build_once(monkeypatch):
     )
     assert omni_attention._flash_attention_op() == "flash_op"
     assert omni_attention._flash_attention_op() == "flash_op"
-    assert built == ["rope", "flash"]
+
+    monkeypatch.setattr(omni_attention, "_flash_attention_kv_len", None)
+    monkeypatch.setattr(
+        omni_attention,
+        "_build_flash_attention_kv_len_op",
+        lambda: built.append("flash_kv_len") or "flash_kv_len_op",
+    )
+    assert omni_attention._flash_attention_kv_len_op() == "flash_kv_len_op"
+    assert omni_attention._flash_attention_kv_len_op() == "flash_kv_len_op"
+    assert built == ["rope", "h3_rope", "flash", "flash_kv_len"]
 
     eager_built = []
     monkeypatch.setattr(
@@ -464,10 +486,32 @@ def test_op_accessors_build_once(monkeypatch):
         omni_rope, "_qk_norm_rope_op", lambda: eager_built.append("rope")
     )
     monkeypatch.setattr(
+        omni_rope,
+        "_minimax_h3_qk_norm_rope_op",
+        lambda: eager_built.append("h3_rope"),
+    )
+    monkeypatch.setattr(
         omni_attention, "_flash_attention_op", lambda: eager_built.append("flash")
     )
+    monkeypatch.setattr(
+        omni_attention,
+        "_flash_attention_kv_len_op",
+        lambda: eager_built.append("flash_kv_len"),
+    )
+    monkeypatch.setattr(
+        h3_qk_rope,
+        "_get_fused_h3_qk_norm_rope_fn",
+        lambda: eager_built.append("h3_rope_fn"),
+    )
     patches._build_dit_ops_eagerly()
-    assert eager_built == ["barrier", "rope", "flash"]
+    assert eager_built == [
+        "barrier",
+        "rope",
+        "h3_rope",
+        "flash",
+        "flash_kv_len",
+        "h3_rope_fn",
+    ]
 
 
 def test_tiny_flux_tp_single_block_traces_as_one_graph(tiny_wan_block):

@@ -19,6 +19,10 @@ import sys
 
 from vllm_torchtpu.logger import init_logger
 
+from vllm_omni_torchtpu.patches.minimax_h3.collectives import (
+    patch_pipeline_object_collectives,
+    patch_pipeline_tensor_broadcasts,
+)
 from vllm_omni_torchtpu.patches.minimax_h3.compat import (
     PIPELINE_MODULE,
     patch_indexed_modulation,
@@ -44,7 +48,9 @@ def apply_minimax_h3_patches() -> bool:
             "Skipping MiniMax-H3 TPU patches: %s is not loaded.", PIPELINE_MODULE
         )
         return False
-    patched = patch_video_vae_device_module(pipeline)
+    patched = patch_pipeline_tensor_broadcasts(pipeline)
+    patched = patch_pipeline_object_collectives(pipeline) or patched
+    patched = patch_video_vae_device_module(pipeline) or patched
     patched = patch_indexed_modulation() or patched
     return patched
 
@@ -53,5 +59,7 @@ __all__ = [
     "PIPELINE_MODULE",
     "apply_minimax_h3_patches",
     "patch_indexed_modulation",
+    "patch_pipeline_object_collectives",
+    "patch_pipeline_tensor_broadcasts",
     "patch_video_vae_device_module",
 ]

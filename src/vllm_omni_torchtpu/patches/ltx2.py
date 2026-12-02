@@ -600,16 +600,12 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
     19 ms/step of host time per worker under 8-worker load). The plain 6-arg
     call on the default ``LTX2AudioVideoAttnProcessor`` (which accepts
     ``perturbation_mask``) goes straight to the processor. Any other processor,
-    or extra kwargs, takes upstream's filtering path with the signature cached
-    per processor class.
+    or extra kwargs, delegates to the saved upstream ``forward``.
 
     REMOVAL / FIX CONDITION:
     Remove once vLLM-Omni caches the processor signature in
     ``LTX2Attention.forward``.
     """
-    import inspect
-    import types
-
     from vllm_omni.diffusion.models.ltx2 import ltx2_transformer
 
     attention_cls = ltx2_transformer.LTX2Attention
@@ -617,7 +613,7 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
     if getattr(attention_cls.forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, False):
         return
 
-    sig_cache: dict[Any, frozenset[str]] = {}
+    orig_forward = attention_cls.forward
 
     def _fast_ltx2_attention_forward(
         self: Any,
@@ -643,34 +639,14 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
             )
         if perturbation_mask is not None:
             kwargs["perturbation_mask"] = perturbation_mask
-        if isinstance(processor, types.MethodType):
-            cache_key: Any = processor.__func__
-            proc_name = getattr(cache_key, "__qualname__", cache_key.__name__)
-        elif isinstance(processor, (types.FunctionType, types.BuiltinFunctionType)):
-            cache_key = processor
-            proc_name = getattr(processor, "__qualname__", processor.__name__)
-        else:
-            cache_key = type(processor)
-            proc_name = cache_key.__name__
-        attn_parameters = sig_cache.get(cache_key)
-        if attn_parameters is None:
-            attn_parameters = frozenset(inspect.signature(processor).parameters.keys())
-            sig_cache[cache_key] = attn_parameters
-        unused_kwargs = [k for k in kwargs if k not in attn_parameters]
-        if unused_kwargs:
-            logger.warning(
-                "attention_kwargs %s are not expected by %s and will be ignored.",
-                unused_kwargs,
-                proc_name,
-            )
-        return processor(
+        return orig_forward(
             self,
             hidden_states,
             encoder_hidden_states,
             attention_mask,
             query_rotary_emb,
             key_rotary_emb,
-            **{k: v for k, v in kwargs.items() if k in attn_parameters},
+            **kwargs,
         )
 
     setattr(_fast_ltx2_attention_forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, True)

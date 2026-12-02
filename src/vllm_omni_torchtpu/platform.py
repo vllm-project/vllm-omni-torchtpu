@@ -372,6 +372,16 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
 
         install_vae_group_norm(model)
 
+    # TODO: Override prefers_exact_projection_cache() -> False once
+    # vllm-project/vllm-omni#12590 is merged
+    # (replaces patch_adaln_projection_cache).
+    # TODO: Override prefers_precomputed_rope_table() -> True once
+    # vllm-project/vllm-omni#12590 is merged
+    # (replaces patch_denoise_loop_rope_table).
+    # TODO: Override prefers_static_timestep_table() -> True once
+    # vllm-project/vllm-omni#12590 is merged
+    # (replaces patch_denoise_branch_timestep_rows).
+
     @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         """Configure TPU device-isolation env vars before spawning a stage.

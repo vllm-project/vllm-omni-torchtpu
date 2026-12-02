@@ -749,6 +749,7 @@ def test_cache_key_pallas_sources(monkeypatch, tmp_path):
     ]
     assert "rope.py" in files
     assert "attention.py" in files
+    assert "kernels/diffusion_attention/block_sparse.py" in files
     assert "kernels/diffusion_attention/kernel.py" in files
     assert "kernels/diffusion_attention/qk_norm_rope.py" in files
     assert "layers/adapter/custom_ops/optimization_barrier_op.py" in files

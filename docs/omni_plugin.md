@@ -51,6 +51,63 @@ original weights). The packed copy is not refreshed if the VAE's weights are
 later changed in place (`load_state_dict`, `.to()`); build a new VAE object
 instead.
 
+## Opt-in block-sparse attention
+
+The plugin defaults to dense Pallas flash attention (`TpuFlashAttentionBackend`).
+Operators can opt into a lossy Pallas block-sparse attention backend
+(`TpuBlockSparseAttentionBackend`) through vLLM-Omni's `RAINFUSION_ATTN`
+backend selector and `BlockSparseSpec` (shown below).
+
+Block-sparse attention approximates full attention by scoring query and key
+block centroids and keeping local, prefix, strided global sink, and top-scoring
+key blocks. Because this approximation drops low-scoring key blocks, output
+quality can differ from dense attention depending on `sparsity` and
+`start_step`.
+
+Operators enable block-sparse attention on the CLI with
+`--diffusion-attention-config`:
+
+```bash
+vllm-omni serve <model> \
+  --diffusion-attention-config '{"default": {"backend": "RAINFUSION_ATTN", "block_sparse": {"sparsity": 0.75, "start_step": 10}}}'
+```
+
+Operators can also pass dotted CLI flags or `--diffusion-attention-backend
+RAINFUSION_ATTN` (which applies the default `BlockSparseSpec` values). In
+Python, operators pass `diffusion_attention_config` to `Omni` or
+`OmniDiffusionConfig`:
+
+```python
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseSpec
+
+attn_cfg = AttentionConfig(
+    default=AttentionSpec(
+        backend="RAINFUSION_ATTN",
+        block_sparse=BlockSparseSpec(
+            sparsity=0.75,
+            start_step=10,
+            end_step=0,
+            skip_layers=None,
+        ),
+    )
+)
+```
+
+When operators select `RAINFUSION_ATTN`, `OmniTpuPlatform` routes it to
+`TpuBlockSparseAttentionBackend` and installs a step-gate wrapper on
+vLLM-Omni's denoise step setters (including `DenoiseProgressMixin.record_denoise_step`).
+That wrapper updates a boolean gate on each attention layer outside compiled
+regions so `VLLM_OMNI_COMPILE=regional` avoids per-step recompilations. The
+kernel takes `valid_kv_length` as a device `int32` tensor and quantizes prefix
+length to `prefix_blocks = ceil(prefix_tokens / block)` so prompt lengths
+sharing a padded sequence length and prefix block count reuse one compiled
+kernel trace. During warmup steps (`0` to `start_step - 1`) and
+trailing `end_step` steps, the backend falls back to the dense Pallas flash
+path. Skipped layers and non-`"self"` roles also use that dense path with
+mask-free key padding (`supports_prefix_kv_slicing=True`). When
+`RAINFUSION_ATTN` is not selected, the plugin installs no wrapper and does not
+import the block-sparse kernel (even under `VLLM_OMNI_COMPILE=regional`).
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).

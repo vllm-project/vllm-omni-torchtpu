@@ -22,8 +22,12 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from tests.kernels.test_diffusion_flash_attention import _check, _inputs, _reference
+from tests.kernels.test_diffusion_flash_attention_kv_len import _masked_reference
 from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    FIXED_M_SAFE_BOUND,
+    LOG2_E,
+    fixed_m_operands,
     flash_attention_bshd,
     residual_flash_attention_bhsd,
     residual_reference_bhsd,
@@ -92,6 +96,50 @@ def test_normalized_kernel_matches_reference(
     assert out.dtype == jnp.bfloat16
     assert len(pallas_calls) == 1
     _check(out, _reference(q, k, v, scale))
+
+
+@pytest.mark.parametrize(
+    "kv_len,fixed_m",
+    [
+        # Tail-only masking (kv_len >= (grid_width - 1) * bkv = 4096).
+        (4500, True),
+        (4500, False),
+        # All-blocks masking (padding spans multiple K/V blocks).
+        (1500, True),
+        (1500, False),
+    ],
+)
+def test_prescaled_kv_len_matches_masked_reference(pallas_calls, kv_len, fixed_m):
+    kv_seq = 4600
+    q, k, v = _inputs(1, 264, kv_seq, 2, 2, 128)
+    scale = 1.0 / math.sqrt(128)
+    q_prescaled = (q.astype(jnp.float32) * (scale * LOG2_E)).astype(jnp.bfloat16)
+    lengths = jnp.asarray([kv_len], jnp.int32)
+    if fixed_m:
+        valid = (jnp.arange(kv_seq, dtype=jnp.int32)[None, :] < lengths[:, None])[
+            :, :, None, None
+        ]
+        flags = np.asarray(
+            fixed_m_operands(
+                q_prescaled.astype(jnp.float32),
+                k,
+                gate=FIXED_M_SAFE_BOUND,
+                seq_axis=1,
+                key_valid=valid,
+            )
+        )[1]
+        assert np.array_equal(flags, np.ones(2, dtype=np.float32))
+    out = flash_attention_bshd(
+        q_prescaled,
+        k,
+        v,
+        scale=1.0 / LOG2_E,
+        use_fixed_m=fixed_m,
+        kv_len=lengths,
+    )
+    assert out.dtype == jnp.bfloat16
+    assert len(pallas_calls) >= 1
+    _check(out, _masked_reference(q, k, v, scale, lengths))
 
 
 def test_residual_kernel_keeps_hds_outputs(pallas_calls):

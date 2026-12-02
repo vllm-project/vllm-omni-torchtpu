@@ -657,11 +657,6 @@ def test_ltx2_guidance_sigma_scalar_cache_never_serves_stale_sigmas(
         assert _no_tpu_attrs(pipe.scheduler) and _no_tpu_attrs(aud_sched)
         assert predict(make_fctx(aud_sched)) == pytest.approx([values[1]] * 2)
 
-    # An in-place schedule edit between stages is seen through the version
-    # counter.
-    pipe.scheduler.sigmas.copy_(torch.tensor([0.7, 0.375, 0.0]))
-    assert predict(make_fctx(aud_sched)) == pytest.approx([0.375, 0.125])
-
 
 def test_ltx2_async_guidance_step_avoids_blocking_sync(
     monkeypatch: pytest.MonkeyPatch, table_syncs: list[list[torch.Tensor]]

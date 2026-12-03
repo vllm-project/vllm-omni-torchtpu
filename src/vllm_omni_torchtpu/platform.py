@@ -74,6 +74,22 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         return backend
 
     @classmethod
+    def apply_diffusion_model_patches(cls, model: torch.nn.Module, od_config) -> None:
+        """Rewrite Qwen-Image RoPE modules to the TPU pair-swap subclass.
+
+        Called by vLLM-Omni after the whole pipeline is built and before
+        weight loading and torch.compile (vllm_omni/diffusion/registry.py).
+        Other models are left untouched.
+        """
+        parent = getattr(super(), "apply_diffusion_model_patches", None)
+        if parent is not None:
+            parent(model, od_config)
+        from vllm_omni_torchtpu.rope import replace_qwen_image_rotary_embeddings
+
+        if replace_qwen_image_rotary_embeddings(model):
+            logger.info_once("Applied TPU patch: pair-swap matmul Qwen-Image RoPE.")
+
+    @classmethod
     def supports_torch_inductor(cls) -> bool:
         return False
 

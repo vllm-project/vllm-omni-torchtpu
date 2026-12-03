@@ -72,9 +72,18 @@ _SPMD_SAFE_DIT_CLASSES = frozenset(
     }
 )
 # Repeated block classes omitted from upstream _repeated_blocks lists.
+# TODO(vllm-omni#11702): remove once the vllm-omni
+# pin lists FluxSingleTransformerBlock in FluxTransformer2DModel._repeated_blocks.
 _EXTRA_REPEATED_BLOCKS: dict[str, tuple[str, ...]] = {
     "FluxTransformer2DModel": ("FluxSingleTransformerBlock",),
 }
+# Dynamo recompile budget per compiled DiT block while VLLM_OMNI_COMPILE is
+# set: each new prompt length (text sequence length) is one more static-shape
+# specialization of the block.
+OMNI_COMPILE_RECOMPILE_LIMIT_ENV = "VLLM_OMNI_COMPILE_RECOMPILE_LIMIT"
+_DEFAULT_RECOMPILE_LIMIT = 64
+# torch._dynamo's own default recompile_limit.
+_MIN_RECOMPILE_LIMIT = 8
 
 
 def omni_compile_mode() -> str:
@@ -88,6 +97,40 @@ def omni_compile_mode() -> str:
     return (mode or "0").lower()
 
 
+def omni_compile_recompile_limit() -> int:
+    """The VLLM_OMNI_COMPILE_RECOMPILE_LIMIT value (default 64, at least 8)."""
+    raw = os.environ.get(OMNI_COMPILE_RECOMPILE_LIMIT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_RECOMPILE_LIMIT
+    try:
+        limit = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{OMNI_COMPILE_RECOMPILE_LIMIT_ENV} must be an integer, got {raw!r}."
+        ) from None
+    if limit < _MIN_RECOMPILE_LIMIT:
+        logger.warning(
+            "%s=%d is below %d; using %d.",
+            OMNI_COMPILE_RECOMPILE_LIMIT_ENV,
+            limit,
+            _MIN_RECOMPILE_LIMIT,
+            _MIN_RECOMPILE_LIMIT,
+        )
+        limit = _MIN_RECOMPILE_LIMIT
+    return limit
+
+
+def _raise_dynamo_recompile_limit() -> None:
+    # Every rank of a sequence-parallel group must make the same compile or
+    # eager-fallback decision per prompt length: a rank that hits Dynamo's
+    # recompile_limit runs eager while the others run compiled programs, and
+    # their collectives no longer match. Only raises, never lowers.
+    import torch._dynamo.config as dynamo_config
+
+    limit = max(dynamo_config.recompile_limit, omni_compile_recompile_limit())
+    dynamo_config.recompile_limit = limit
+    if dynamo_config.accumulated_recompile_limit < limit:
+        dynamo_config.accumulated_recompile_limit = limit
 def set_compile_cache_tag(tag: str, prefix: str | None = None) -> None:
     """Add ``tag`` to torch.compiler.config.cache_key_tag ('|'-joined).
 
@@ -150,6 +193,7 @@ def _patch_dit_compile() -> None:
     # backend="tpu", dynamic=False instead. load_model is wrapped to scope
     # dit_compile_gate_open() (OmniTpuPlatform.supports_torch_inductor) to the
     # DiT compile decision.
+    # Upstream work on platform-selected compile backends: open vllm-omni#7580.
     # -------------------------------------------------------------------------
     from vllm_omni.diffusion.worker.diffusion_model_runner import (
         DiffusionModelRunner,
@@ -204,6 +248,7 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
         )
     _register_tpu_dynamo_backend()
     _build_dit_ops_eagerly()
+    _raise_dynamo_recompile_limit()
     import torch.compiler.config as compiler_config
 
     # The torch_tpu backend compiles static shapes only (dynamic=False).
@@ -220,7 +265,8 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
             _ensure_extra_repeated_blocks(model)
             _wrap_spmd_safe_regions(model, spmd_regions)
             compiled_model = regionally_compile(model, **compile_kwargs)
-            _feed_offset0_inputs(spmd_regions)
+            # Every compiled block, spmd_safe or not; full mode has no shim.
+            _feed_offset0_inputs(model)
         setattr(runner.pipeline, attr_name, compiled_model)
     except Exception as e:
         _unwrap_regions(spmd_regions)
@@ -341,19 +387,38 @@ def _unwrap_regions(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> No
             block.__dict__.pop(attr, None)
 
 
+def _has_canonical_strides(x: torch.Tensor) -> bool:
+    # Not is_contiguous(): it ignores the stride of size-1 dims, so SP rank
+    # 0's chunk view (1, S/sp, D) with the full tensor's batch stride passes.
+    expected = 1
+    for size, stride in zip(reversed(x.shape), reversed(x.stride())):
+        if stride != expected:
+            return False
+        expected *= size
+    return True
+
+
+# TODO(vllm-omni#11701): drop _offset0_inputs once the
+# vllm-omni pin has OmniPlatform.supports_strided_sp_shards (the split hook
+# then hands out contiguous shards).
 def _offset0(x: Any) -> Any:
-    if isinstance(x, torch.Tensor) and x.storage_offset() != 0:
+    if not isinstance(x, torch.Tensor) or x.numel() == 0:
+        return x
+    if x.storage_offset() != 0 or not _has_canonical_strides(x):
         return x.clone(memory_format=torch.contiguous_format)
     return x
 
 
 def _offset0_inputs(fn: Any) -> Any:
-    """Call ``fn`` with tensors that start at storage offset 0.
+    """Call ``fn`` with tensors at storage offset 0 with canonical strides.
 
     vLLM-Omni's sequence-parallel split hook hands Wan rank-dependent
     ``Tensor.chunk`` views (storage offset ``rank * shard numel`` on ranks
     1..sp-1), and torch_tpu keys compiled executables on input storage
-    offsets. Fresh copies let every rank run the same block program.
+    offsets. On rank 0 the view starts at offset 0 but keeps the full
+    tensor's batch stride, which Dynamo guards on (one extra
+    specialization per shape on rank 0 only). Fresh copies let every rank
+    run the same block program.
     """
     from torch.utils import _pytree
 
@@ -365,9 +430,32 @@ def _offset0_inputs(fn: Any) -> Any:
     return wrapper
 
 
-def _feed_offset0_inputs(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> None:
+def _regionally_compiled_blocks(model: torch.nn.Module) -> list[torch.nn.Module]:
+    # The blocks vLLM-Omni's regionally_compile selects: _repeated_blocks
+    # class names or <_layerwise_offload_blocks_attrs entry>.<index>.
+    from vllm_omni.diffusion.compile import _matches_repeated_block
+
+    repeated_blocks = list(getattr(model, "_repeated_blocks", None) or ())
+    if not repeated_blocks:
+        return []
+    block_attrs = list(getattr(model, "_layerwise_offload_blocks_attrs", None) or ())
+    return [
+        block
+        for name, block in model.named_modules()
+        if _matches_repeated_block(name, block, repeated_blocks, block_attrs)
+    ]
+
+
+def _feed_offset0_inputs(model: torch.nn.Module) -> None:
+    """Wrap every regionally compiled block's forward in ``_offset0_inputs``.
+
+    Applies with and without VLLM_OMNI_COMPILE_SPMD_SAFE: without it, the SP
+    rank-0 chunk view still reaches block 0 and costs rank 0 two Dynamo
+    entries per prompt length where the other ranks use one.
+    """
     # Outside the compiled callable: Dynamo guards on the caller's tensors.
-    for block, attr, _, _ in regions:
+    for block in _regionally_compiled_blocks(model):
+        attr = _region_forward_attr(block)
         _set_region_forward(block, attr, _offset0_inputs(getattr(block, attr)))
 
 

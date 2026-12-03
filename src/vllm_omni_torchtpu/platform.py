@@ -239,7 +239,8 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
 
         Raises:
             ValueError: If ``devices`` contains invalid, duplicate,
-                non-contiguous, or unaligned multi-chip IDs.
+                non-contiguous, or unaligned multi-chip IDs, or chip IDs that
+                this host does not have.
         """
         # Restore first: scoped_spawn_device_env calls this from its `finally`
         # with the parent's own value, which may not pass stage validation.
@@ -251,6 +252,7 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         # as a restore instead of a new pin of the parent's value.
         cls._save_spawn_env_if_needed()
         chip_ids = _parse_visible_chip_ids(devices)
+        cls._check_chip_ids_on_host(chip_ids, devices)
 
         cls._clear_distributed_bootstrap_env()
         if not chip_ids:
@@ -270,6 +272,29 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
             os.environ.pop(cls.device_control_env_var, None)
             return
         cls._restore_spawn_env()
+
+    @classmethod
+    def _check_chip_ids_on_host(
+        cls, chip_ids: Sequence[int], devices: str | int | None
+    ) -> None:
+        """Reject stage chip IDs that this host does not have.
+
+        Stage ``devices`` index physical chips. v7x exposes two PjRt devices
+        per chip, so a 4-chip host has PjRt devices 0-7 but only chips 0-3. A
+        host with no TPU chips skips the check; the multi-chip bootstrap or
+        the stage's device init reports that case.
+        """
+        num_chips = cls.device_count()
+        if num_chips <= 0:
+            return
+        missing = [chip_id for chip_id in chip_ids if chip_id >= num_chips]
+        if missing:
+            raise ValueError(
+                f"Invalid TPU visible devices specification: {devices!r}. "
+                f"Chip IDs {missing} do not exist on this host, which has "
+                f"{num_chips} TPU chips (0-{num_chips - 1}). Stage devices are "
+                "physical chip IDs, not PjRt device IDs."
+            )
 
     @classmethod
     def _is_parent_spawn_env_restore(cls, devices: str | int | None) -> bool:

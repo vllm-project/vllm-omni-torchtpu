@@ -1783,6 +1783,7 @@ def test_supports_talker_mtp_graph_capture_disabled():
 
 def test_set_and_unset_device_control_env_var_single_chip(monkeypatch):
     monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
     monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
     monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
     monkeypatch.setenv("TPU_RUNTIME_METRICS_PORTS", "8431,8432")
@@ -1961,6 +1962,25 @@ def test_set_device_control_env_var_invalid_inputs_atomic(monkeypatch, bad_devic
     assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
 
 
+@pytest.mark.parametrize("bad_devices", ["4", 5, "4,5"])
+def test_set_device_control_env_var_rejects_chips_not_on_host(monkeypatch, bad_devices):
+    # A 4-chip v7x host has PjRt devices 0-7 but only chips 0-3.
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 4))
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    with pytest.raises(ValueError, match="do not exist on this host"):
+        OmniTpuPlatform.set_device_control_env_var(bad_devices)
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert OmniTpuPlatform._saved_spawn_env is None
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+
 def test_scoped_spawn_device_env_roundtrip(monkeypatch):
     import threading
 
@@ -1969,6 +1989,7 @@ def test_scoped_spawn_device_env_roundtrip(monkeypatch):
     platform = OmniTpuPlatform()
     monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
     monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
     monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
     monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
     monkeypatch.setenv("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
@@ -1995,7 +2016,6 @@ def test_scoped_spawn_device_env_roundtrip(monkeypatch):
     # restore the exact pre-spawn parent state without running multi-chip PjRt
     # bootstrap in the parent orchestrator or leaving _saved_spawn_env dirty.
     prepared_world_sizes: list[int] = []
-    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
     monkeypatch.setattr(
         OmniTpuPlatform,
         "_prepare_singlehost_tpu_env",
@@ -2042,6 +2062,7 @@ def test_scoped_spawn_device_env_restores_parent_value_that_fails_validation(
     platform = OmniTpuPlatform()
     monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
     monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
     monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
     monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
     # A non-contiguous parent value is legal for the user to set, but a stage

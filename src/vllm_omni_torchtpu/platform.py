@@ -186,6 +186,14 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         return dit_compile_gate_open()
 
     @classmethod
+    def supports_strided_sp_shards(cls) -> bool:
+        # Strided sequence-parallel shard views are fine in eager. With DiT
+        # compile on, ask the split hook for contiguous shards: Dynamo guards
+        # on input strides, and SP rank 0's chunk view keeps the full tensor's
+        # batch stride. Not called by the vllm-omni 0.32.0rc1 pin.
+        return omni_compile_mode() == "0"
+
+    @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
         return False
 
@@ -208,8 +216,8 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
     @classmethod
     def set_device(cls, device: torch.device | int) -> None:
         world_size = int(os.environ.get("WORLD_SIZE", "1") or "1")
-        cls._worker_world_size = world_size
         if world_size > 1:
+            cls._worker_world_size = world_size
             chips = os.environ.get("TPU_VISIBLE_CHIPS")
             if chips and [int(c) for c in chips.split(",")] != list(range(world_size)):
                 logger.warning(
@@ -223,6 +231,11 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
                 )
             cls._set_shared_slicebuilder_addresses(world_size)
             cls._offload_dense_all_to_all()
+        elif not torch.distributed.is_initialized():
+            # vLLM-Omni's init_distributed_environment calls set_device again
+            # after init_process_group, once building the worker's VllmConfig
+            # has popped WORLD_SIZE; keep the multi-rank size recorded then.
+            cls._worker_world_size = 1
         cls._prepare_singlehost_tpu_env(world_size)
         torch.accelerator.set_device_index(0)
         _ = torch.empty(1, device=torch.device("tpu"))
@@ -230,7 +243,7 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         if omni_compile_mode() != "0":
             # The diffusion worker calls set_device before load_model.
             _patch_dit_compile()
-            cls.configure_diffusion_compile_cache(world_size)
+            cls.configure_diffusion_compile_cache(cls._worker_world_size)
 
     @classmethod
     def configure_diffusion_compile_cache(cls, world_size: int | None = None) -> None:

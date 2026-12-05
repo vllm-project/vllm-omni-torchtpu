@@ -346,9 +346,10 @@ _WAIT_DEVICE_READY_PATCHED = "_tpu_wait_device_ready_patched"
 
 def _patch_diffusion_output_wait_device_ready() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni skips record_stream when
+    # TODO(vllm-omni#11718): Remove once vLLM-Omni skips record_stream when
     # record_device_event() returns None (the output was synchronized), or
     # torch_tpu implements aten::record_stream.
+    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
     #
     # Problem: Since vLLM-Omni 0.34.0, the in-process (UNI) executor calls
     #   DiffusionOutput._record_device_ready() after each execute
@@ -391,9 +392,12 @@ _OMNIVOICE_COPY_AUDIO_PATCHED = "_tpu_omnivoice_copy_audio_patched"
 
 def _patch_omnivoice_copy_audio_to_cpu() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni's OmniVoice pipeline only uses its pinned
-    # side-stream copy where Tensor.record_stream is supported, or torch_tpu
+    # TODO(vllm-omni#11718): Remove once vLLM-Omni's OmniVoice pipeline stops
+    # calling Tensor.record_stream in _copy_audio_to_cpu, or torch_tpu
     # implements aten::record_stream.
+    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
+    # (it adds a third `pending` argument to _copy_audio_to_cpu, so this
+    # two-argument wrapper must be removed when the pin includes it).
     #
     # Problem: For chunked (long) texts, OmniVoicePipeline._decode_chunk copies
     #   each audio chunk to the host through _copy_audio_to_cpu

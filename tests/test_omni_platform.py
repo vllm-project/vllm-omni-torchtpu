@@ -26,6 +26,7 @@ from vllm_omni.diffusion import ipc
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -58,12 +59,16 @@ from vllm_omni_torchtpu.attention import (
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
+    _OMNIVOICE_COPY_AUDIO_PATCHED,
     _SDPA_FALLBACK_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
+    _WAIT_DEVICE_READY_PATCHED,
     _WARMUP_SYNC_PATCHED,
+    _patch_diffusion_output_wait_device_ready,
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
     _patch_ltx2_vocoder_cpu_init,
+    _patch_omnivoice_copy_audio_to_cpu,
     _patch_sdpa_fallback_dispatch,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
@@ -109,6 +114,7 @@ _UPSTREAM_QWEN_IMAGE_FORWARD = (
     qwen_image_transformer.QwenImageTransformer2DModel.forward
 )
 _UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
+_UPSTREAM_WAIT_DEVICE_READY = DiffusionOutput._wait_device_ready
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -2894,3 +2900,113 @@ def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
         monkeypatch.setattr(layer, "_get_active_parallel_strategy", _fail)
         monkeypatch.setattr(layer, "_with_kv_cache_dtype", _fail)
         assert layer._forward_impl(q, q, q) == "fallback"
+
+
+class _StreamRecordingTensor:
+    """Stand-in device tensor; record_stream raises on TPU like torch_tpu."""
+
+    def __init__(self, device_type: str) -> None:
+        self.device = SimpleNamespace(type=device_type)
+        self.recorded_streams: list = []
+
+    def record_stream(self, stream) -> None:
+        if self.device.type == "tpu":
+            raise RuntimeError(
+                "operator 'aten::record_stream' is not implemented for TPU."
+            )
+        self.recorded_streams.append(stream)
+
+
+def test_diffusion_output_wait_device_ready_skips_tpu_record_stream(monkeypatch):
+    # vLLM-Omni 0.34.0's UNI executor path calls record_stream on every device
+    # tensor of the output (DiffusionOutput._wait_device_ready); torch_tpu
+    # raises there. The patch drops TPU tensors and keeps other devices.
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda device=None: "consumer-stream"
+    )
+    tpu = _StreamRecordingTensor("tpu")
+    other = _StreamRecordingTensor("cuda")
+    output = DiffusionOutput(output=None)
+
+    output._ready_tensors = (tpu, other)
+    with pytest.raises(RuntimeError, match="record_stream"):
+        output._wait_device_ready()
+
+    _patch_diffusion_output_wait_device_ready()
+    patched = DiffusionOutput._wait_device_ready
+    assert getattr(patched, _WAIT_DEVICE_READY_PATCHED, False)
+    _patch_diffusion_output_wait_device_ready()
+    assert DiffusionOutput._wait_device_ready is patched
+
+    event = MagicMock()
+    output._ready_event = event
+    output._ready_tensors = (tpu, other)
+    output._wait_device_ready()
+    event.wait.assert_called_once_with()
+    assert other.recorded_streams == ["consumer-stream"]
+    assert output._ready_tensors == ()
+    assert output._ready_event is None
+
+
+def test_general_plugin_patches_wait_device_ready(monkeypatch):
+    def _unpatched_warmup(self):
+        return None
+
+    # Keep the warmup-sync patch that the general plugin also installs scoped
+    # to this test.
+    monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched_warmup)
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    patches.apply_omni_general_plugin_patches()
+    assert getattr(
+        DiffusionOutput._wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False
+    )
+
+
+def _import_pipeline_omnivoice():
+    try:
+        from vllm_omni.diffusion.models.omnivoice import pipeline_omnivoice
+    except Exception as e:  # torchaudio/tokenizers may not load on every host
+        pytest.skip(f"OmniVoice pipeline unavailable: {e}")
+    return pipeline_omnivoice
+
+
+def test_omnivoice_copy_audio_to_cpu_is_synchronous_on_tpu(monkeypatch):
+    # OmniVoice's chunked decode copies each chunk on a side stream and calls
+    # audio.record_stream(copy_stream); TPU audio must take the synchronous
+    # copy_stream=None path instead. Other devices keep the side stream.
+    pipeline_omnivoice = _import_pipeline_omnivoice()
+    calls = []
+
+    def _fake_copy(audio, copy_stream):
+        calls.append((audio, copy_stream))
+        if copy_stream is not None:
+            audio.record_stream(copy_stream)
+        return "host-audio"
+
+    monkeypatch.setattr(pipeline_omnivoice, "_copy_audio_to_cpu", _fake_copy)
+    _patch_omnivoice_copy_audio_to_cpu()
+    patched = pipeline_omnivoice._copy_audio_to_cpu
+    assert getattr(patched, _OMNIVOICE_COPY_AUDIO_PATCHED, False)
+    _patch_omnivoice_copy_audio_to_cpu()
+    assert pipeline_omnivoice._copy_audio_to_cpu is patched
+
+    tpu = _StreamRecordingTensor("tpu")
+    other = _StreamRecordingTensor("cuda")
+    assert patched(tpu, "copy-stream") == "host-audio"
+    assert patched(other, "copy-stream") == "host-audio"
+    assert calls == [(tpu, None), (other, "copy-stream")]
+    assert other.recorded_streams == ["copy-stream"]
+
+
+def test_omnivoice_copy_audio_to_cpu_cpu_tensor_unchanged():
+    # The real upstream function returns CPU audio as is; the patch must not
+    # change that.
+    pipeline_omnivoice = _import_pipeline_omnivoice()
+    _patch_omnivoice_copy_audio_to_cpu()
+    audio = torch.randn(1, 8)
+    assert pipeline_omnivoice._copy_audio_to_cpu(audio, None) is audio

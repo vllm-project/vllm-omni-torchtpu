@@ -18,7 +18,9 @@ vLLM-Omni's DiffusionEngine rather than through TPUWorker's worker_init /
 model_load lifecycle stages, so OmniTpuPlatform applies the diffusion patches
 itself: apply_omni_tpu_patches() when the platform is constructed, and
 apply_omni_model_specific_patches() at attention backend selection
-(get_diffusion_attn_backend_cls).
+(get_diffusion_attn_backend_cls). Patches that must run in the engine process
+before startup warmup also run from the vllm_omni.general_plugins entry point
+(apply_omni_general_plugin_patches).
 
 Larger patches live in their own submodule of this package:
 - Patches for autoregressive stages served by TPUARWorker, one submodule per
@@ -100,6 +102,8 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_ffn_gelu_fence()
     _patch_diffusion_worker_d2h_stream()
     _patch_diffusion_startup_warmup_sync()
+    _patch_diffusion_output_wait_device_ready()
+    _patch_omnivoice_copy_audio_to_cpu()
     _patch_wan_fused_qk_norm_rope()
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
@@ -109,6 +113,18 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
     _patch_ring_attention()
+
+
+def apply_omni_general_plugin_patches() -> None:
+    """Apply the patches that must be in place before a diffusion engine starts.
+
+    Run from the vllm_omni.general_plugins entry point in every vLLM-Omni
+    process (see register_omni_general_plugins). Each patch is idempotent, and
+    apply_omni_model_specific_patches() applies them again.
+    """
+    _patch_diffusion_startup_warmup_sync()
+    _patch_diffusion_output_wait_device_ready()
+    _patch_omnivoice_copy_audio_to_cpu()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -174,8 +190,10 @@ def _clone_txt_freqs(forward: Any) -> Any:
 def _patch_wan_pair_swap_rope() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove this patch once torch_tpu lowers size-2 minor unflatten/stack
-    # without relayouts, or vLLM-Omni's CustomOp gains an out-of-tree dispatch
-    # hook (then make this the TPU forward of RotaryEmbeddingWan).
+    # without relayouts. vLLM-Omni's CustomOp.register_oot (>= 0.33) is not used
+    # because its registry is keyed by exact class: RotaryEmbeddingWanS2V would
+    # need its own registration, while this class patch covers it through
+    # super().forward.
     #
     # RotaryEmbeddingWan.forward_native (the CustomOp path non-CUDA platforms
     # take) rotates interleaved pairs via unflatten(-1, (-1, 2)) / stack(-1).
@@ -284,11 +302,14 @@ class _CurrentDeviceWorkerProxy:
         setattr(self._worker, name, value)
 
 
-# TODO: Remove once vLLM-Omni synchronizes the device at the end of its
-# startup warmup (e.g. self.executor.collective_rpc("synchronize_device") in
-# _dummy_run).
+_WARMUP_SYNC_PATCHED = "_tpu_warmup_sync_patched"
+
+
+# TODO(vllm-omni#9462): Remove once vLLM-Omni synchronizes the device at the
+# end of its startup warmup (e.g.
+# self.executor.collective_rpc("synchronize_device") in _dummy_run).
 def _patch_diffusion_startup_warmup_sync() -> None:
-    """Synchronize the device after vLLM-Omni's diffusion startup warmup.
+    """Synchronize every worker's device after vLLM-Omni's diffusion startup warmup.
 
     Root cause: ``DiffusionEngine._dummy_run`` (startup warmup) drops its output
     without a host sync. Under torch_tpu DEFER_AND_FUSE the warmup's tail ops
@@ -299,31 +320,124 @@ def _patch_diffusion_startup_warmup_sync() -> None:
     The first request after startup therefore differs numerically from later
     same-seed requests.
 
-    Scope: this only takes effect when the engine runs its worker in-process
-    (the uniproc executor, the single-device default). With the mp executor,
-    only the worker processes install this patch, and they never call
-    run_startup_warmup.
+    The sync goes through ``DiffusionEngine.collective_rpc``, so it reaches the
+    workers of both the uniproc and the mp executor. The patch is installed
+    from the vllm_omni.general_plugins entry point, which runs in the process
+    that builds the engine.
     """
     from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
     orig_run_startup_warmup = DiffusionEngine.run_startup_warmup
+    if getattr(orig_run_startup_warmup, _WARMUP_SYNC_PATCHED, False):
+        return
 
-    def _synced_run_startup_warmup(self: Any) -> None:
-        orig_run_startup_warmup(self)
-        # TODO: Once the vllm-omni pin is >= 0.30, sync every worker with
-        # self.executor.collective_rpc("synchronize_device") and install this
-        # patch at platform init, so that mp engines are covered too.
-        torch.accelerator.synchronize()
+    def _synced_run_startup_warmup(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = orig_run_startup_warmup(self, *args, **kwargs)
+        self.collective_rpc("synchronize_device")
+        return result
 
+    setattr(_synced_run_startup_warmup, _WARMUP_SYNC_PATCHED, True)
     DiffusionEngine.run_startup_warmup = _synced_run_startup_warmup
     logger.info("Applied TPU patch: device sync after diffusion startup warmup.")
+
+
+_WAIT_DEVICE_READY_PATCHED = "_tpu_wait_device_ready_patched"
+
+
+def _patch_diffusion_output_wait_device_ready() -> None:
+    # -------------------------------------------------------------------------
+    # TODO(vllm-omni#11718): Remove once vLLM-Omni skips record_stream when
+    # record_device_event() returns None (the output was synchronized), or
+    # torch_tpu implements aten::record_stream.
+    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
+    #
+    # Problem: Since vLLM-Omni 0.34.0, the in-process (UNI) executor calls
+    #   DiffusionOutput._record_device_ready() after each execute
+    #   (diffusion/executor/uniproc_executor.py), and DiffusionEngine calls
+    #   _wait_device_ready() before yielding the output
+    #   (diffusion/diffusion_engine.py). _wait_device_ready() calls
+    #   tensor.record_stream(...) on every device tensor of the output
+    #   (diffusion/data.py), which raises "operator 'aten::record_stream' is
+    #   not implemented for TPU" and fails every single-device diffusion
+    #   request.
+    # Fix: drop TPU tensors from _ready_tensors before the original runs.
+    #   OmniTpuPlatform.record_device_event() returns None, so
+    #   _record_device_ready() has already synchronized the device: the output
+    #   is complete and no other stream can still be using its storage.
+    # Effect: UNI-executor diffusion requests (the single-chip default) return
+    #   their output on TPU. Non-TPU tensors keep upstream behavior.
+    # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.data import DiffusionOutput
+
+    orig_wait_device_ready = DiffusionOutput._wait_device_ready
+    if getattr(orig_wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False):
+        return
+
+    def _tpu_wait_device_ready(self: Any) -> None:
+        ready = self._ready_tensors
+        if any(t.device.type == "tpu" for t in ready):
+            self._ready_tensors = tuple(t for t in ready if t.device.type != "tpu")
+        orig_wait_device_ready(self)
+
+    setattr(_tpu_wait_device_ready, _WAIT_DEVICE_READY_PATCHED, True)
+    DiffusionOutput._wait_device_ready = _tpu_wait_device_ready
+    logger.info(
+        "Applied TPU patch: no record_stream on TPU tensors in "
+        "DiffusionOutput._wait_device_ready."
+    )
+
+
+_OMNIVOICE_COPY_AUDIO_PATCHED = "_tpu_omnivoice_copy_audio_patched"
+
+
+def _patch_omnivoice_copy_audio_to_cpu() -> None:
+    # -------------------------------------------------------------------------
+    # TODO(vllm-omni#11718): Remove once vLLM-Omni's OmniVoice pipeline stops
+    # calling Tensor.record_stream in _copy_audio_to_cpu, or torch_tpu
+    # implements aten::record_stream.
+    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
+    # (it adds a third `pending` argument to _copy_audio_to_cpu, so this
+    # two-argument wrapper must be removed when the pin includes it).
+    #
+    # Problem: For chunked (long) texts, OmniVoicePipeline._decode_chunk copies
+    #   each audio chunk to the host through _copy_audio_to_cpu
+    #   (diffusion/models/omnivoice/pipeline_omnivoice.py). When pinned memory
+    #   is available, it copies on a side stream and calls
+    #   audio.record_stream(copy_stream), which torch_tpu does not implement.
+    # Fix: send TPU audio through the function's synchronous path
+    #   (copy_stream=None -> audio.detach().cpu()). _decode_chunk resolves the
+    #   function as a module global at call time, so replacing the module
+    #   attribute covers it.
+    # Effect: chunked OmniVoice requests decode on TPU. Non-TPU audio keeps the
+    #   upstream side-stream copy.
+    # -------------------------------------------------------------------------
+    try:
+        from vllm_omni.diffusion.models.omnivoice import pipeline_omnivoice
+    except (ImportError, OSError) as e:
+        # Optional audio deps (torchaudio, tokenizers); this patch must never
+        # stop the patches applied after it.
+        logger.debug("Skipping OmniVoice audio copy patch: %s", e)
+        return
+
+    orig_copy_audio_to_cpu = pipeline_omnivoice._copy_audio_to_cpu
+    if getattr(orig_copy_audio_to_cpu, _OMNIVOICE_COPY_AUDIO_PATCHED, False):
+        return
+
+    def _tpu_copy_audio_to_cpu(audio: torch.Tensor, copy_stream: Any) -> torch.Tensor:
+        if audio.device.type == "tpu":
+            return orig_copy_audio_to_cpu(audio, None)
+        return orig_copy_audio_to_cpu(audio, copy_stream)
+
+    setattr(_tpu_copy_audio_to_cpu, _OMNIVOICE_COPY_AUDIO_PATCHED, True)
+    pipeline_omnivoice._copy_audio_to_cpu = _tpu_copy_audio_to_cpu
+    logger.info("Applied TPU patch: synchronous OmniVoice audio copy on TPU.")
 
 
 def _patch_wan_fused_qk_norm_rope() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove this patch once XLA fuses the q/k RMSNorm and RoPE into one
-    # pass at HBM bandwidth, or vLLM-Omni's CustomOp gains an out-of-tree dispatch
-    # hook for a fused q/k norm + RoPE op.
+    # pass at HBM bandwidth. (vLLM-Omni's CustomOp out-of-tree hook does not
+    # apply: WanSelfAttention is a plain nn.Module, not a CustomOp.)
     #
     # WanSelfAttention normalizes q and k (RMSNorm over all heads) and then
     # rotates them. XLA splits this into a row-reduction fusion for the norm
@@ -429,32 +543,35 @@ _SDPA_FALLBACK_PATCHED = "_tpu_sdpa_fallback_patched"
 
 def _patch_sdpa_fallback_dispatch() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni's AttentionImpl.forward dispatches
-    # out-of-tree platforms instead of raising NotImplementedError.
+    # TODO: Remove once the pinned torch_tpu has the fix for
+    # google-pytorch/torch_tpu#5677 (see TpuSDPAImpl.forward in attention.py).
     #
     # Problem: Attention builds `sdpa_fallback` from vLLM-Omni's SDPAImpl,
-    #   whatever the selected backend. AttentionImpl.forward picks
-    #   forward_cuda/_npu/... from the platform and raises NotImplementedError
-    #   on TPU, so every sdpa_fallback call fails there.
-    # Fix: SDPAImpl.forward is replaced by TpuSDPAImpl.forward, which runs
-    #   SDPAImpl._forward_impl with broadcast key masks, as forward_cuda does.
-    # Effect: sdpa_fallback calls run on TPU instead of raising
-    #   NotImplementedError. LTX-2's _LTX2ParallelAttention sends masked calls
-    #   to sdpa_fallback: with sequence parallelism the audio latents are
-    #   padded to a multiple of the SP size, so audio self-attention and
-    #   audio-to-video cross-attention carry a key-padding mask. SANA-Video,
-    #   LingBot-Video and SenseNova-U1 also call sdpa_fallback.
+    #   whatever the selected backend. Since vLLM-Omni 0.34.0,
+    #   AttentionImpl.forward sends out-of-tree platforms to
+    #   SDPAImpl.forward_oot, which runs SDPAImpl._forward_impl without the
+    #   SDPBackend.MATH pin that torch_tpu 0.2.0 needs for query-broadcast
+    #   (key-padding) masks.
+    # Fix: SDPAImpl.forward_oot is replaced by TpuSDPAImpl.forward, which runs
+    #   the same SDPAImpl._forward_impl with broadcast key masks under the
+    #   MATH pin. Upstream's AttentionImpl.forward dispatcher stays intact.
+    # Effect: masked sdpa_fallback calls stay correct on TPU. LTX-2's
+    #   _LTX2ParallelAttention sends masked calls to sdpa_fallback: with
+    #   sequence parallelism the audio latents are padded to a multiple of the
+    #   SP size, so audio self-attention and audio-to-video cross-attention
+    #   carry a key-padding mask. SANA-Video, LingBot-Video and SenseNova-U1
+    #   also call sdpa_fallback.
     # -------------------------------------------------------------------------
     from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 
     from vllm_omni_torchtpu.attention import TpuSDPAImpl
 
-    if getattr(SDPAImpl.forward, _SDPA_FALLBACK_PATCHED, False):
+    if getattr(SDPAImpl.forward_oot, _SDPA_FALLBACK_PATCHED, False):
         return
     # The flag lands on TpuSDPAImpl.forward, the function shared by both classes.
     setattr(TpuSDPAImpl.forward, _SDPA_FALLBACK_PATCHED, True)
-    SDPAImpl.forward = TpuSDPAImpl.forward
-    logger.info("Applied TPU patch: SDPAImpl.forward routes to TpuSDPAImpl.")
+    SDPAImpl.forward_oot = TpuSDPAImpl.forward
+    logger.info("Applied TPU patch: SDPAImpl.forward_oot routes to TpuSDPAImpl.")
 
 
 _VOCODER_CPU_INIT_PATCHED = "_tpu_vocoder_cpu_init_patched"

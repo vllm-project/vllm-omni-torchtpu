@@ -34,7 +34,11 @@ Limitations:
     TPU keeps static 100-frame chunks for ``< 1 s`` clips to avoid per-length
     XLA recompiles.
 
-TODO(vllm-project/vllm-omni-torchtpu#73): update or retire on vLLM-Omni >= 0.33.0rc1.
+TODO(vllm-project/vllm-omni-torchtpu#73): On vLLM-Omni 0.34.0
+``_process_audio_input`` calls ``prepare_encoder_metadata`` +
+``forward_with_encoder_metadata`` and bypasses the patched ``forward``, so this
+patch is not on the Thinker's audio path; vllm-omni#9010 (item 1) is fixed
+upstream. TPU static bucketing (item 2) needs re-hooking.
 """
 
 from __future__ import annotations

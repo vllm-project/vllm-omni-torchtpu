@@ -354,6 +354,12 @@ def test_compiled_bucket_fn_caches_per_encoder_and_bucket(
             delattr(tiny_audio_encoder, "_tpu_compiled_buckets")
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="vLLM-Omni 0.34.0 _process_audio_input bypasses the patched forward "
+    "(prepare_encoder_metadata + forward_with_encoder_metadata); "
+    "vllm-project/vllm-omni-torchtpu#73",
+)
 @torch.no_grad()
 def test_process_audio_input_uses_static_bucketing(
     patched_audio_encoder: None,

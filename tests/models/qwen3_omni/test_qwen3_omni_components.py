@@ -136,30 +136,6 @@ def encoders(
         yield tpu, ref, upstream_forward
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="vLLM-Omni 0.32.0rc1 takes ceil(feature_lens / 100) on the device, "
-    "which TPU rounds up to 9 windows for 800 frames; the split then fails",
-)
-@torch.no_grad()
-def test_upstream_forward_miscounts_exact_window_multiples(encoders) -> None:
-    tpu, _, upstream_forward = encoders
-    features = _make_mel_features(800).to(device="tpu", dtype=torch.bfloat16)
-    feature_lens = torch.tensor([800], dtype=torch.long, device="tpu")
-    aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)
-    try:
-        out = upstream_forward(tpu, features, feature_lens, aftercnn_lens)
-    except RuntimeError as exc:
-        assert "split_with_sizes expects split_sizes to sum exactly to 800" not in str(
-            exc
-        ), str(exc)
-        raise
-    assert out.shape[0] == int(
-        _get_feat_extract_output_lengths(torch.tensor([800])).item()
-    )
-
-
 @torch.no_grad()
 def test_audio_encoder_layer_matches_cpu_reference(encoders) -> None:
     tpu, ref, _ = encoders

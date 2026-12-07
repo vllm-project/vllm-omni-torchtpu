@@ -97,6 +97,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_diffusion_ipc_cpu_pack()
     _patch_qwen_image_rope_txt_freqs_clone()
     _patch_wan_pair_swap_rope()
+    _patch_qwen_image_pair_swap_rope()
     _patch_wan_ffn_gelu_fence()
     _patch_diffusion_worker_d2h_stream()
     _patch_diffusion_startup_warmup_sync()
@@ -197,6 +198,40 @@ def _patch_wan_pair_swap_rope() -> None:
 
     RotaryEmbeddingWan.forward = rotary_embedding_wan_forward
     logger.info("Applied TPU patch: pair-swap matmul RotaryEmbeddingWan.")
+
+
+_QWEN_PAIR_SWAP_ROPE_SENTINEL = "_omni_tpu_pair_swap_rope_patched"
+
+
+def _patch_qwen_image_pair_swap_rope() -> None:
+    # -------------------------------------------------------------------------
+    # TODO(vllm-omni#9932): remove once the vllm-omni pin has
+    # OmniPlatform.apply_diffusion_model_patches; path (a) then handles Qwen.
+    #
+    # Same size-2 minor relayouts as _patch_wan_pair_swap_rope, for the
+    # interleaved RotaryEmbedding Qwen-Image applies to q/k in every block.
+    # OmniTpuPlatform.apply_diffusion_model_patches (path a) swaps those
+    # modules for TpuQwenRotaryEmbedding on vLLM-Omni versions that call the
+    # hook. Older pins (0.32.0rc1) lack it, so this compat path rebinds the
+    # RotaryEmbedding name inside qwen_image_transformer only; the base class
+    # and other models (FLUX.2 changed output with a global patch) are left
+    # alone. It works because these patches run from the first block's
+    # Attention.__init__, which QwenImageCrossAttention.__init__ calls before
+    # it builds self.rope (guarded by tests/test_pair_swap_rope_qwen.py).
+    # -------------------------------------------------------------------------
+    from vllm_omni.platforms.interface import OmniPlatform
+
+    if hasattr(OmniPlatform, "apply_diffusion_model_patches"):
+        return
+    from vllm_omni.diffusion.models.qwen_image import qwen_image_transformer
+
+    from vllm_omni_torchtpu.rope import TpuQwenRotaryEmbedding
+
+    if getattr(qwen_image_transformer, _QWEN_PAIR_SWAP_ROPE_SENTINEL, False):
+        return
+    qwen_image_transformer.RotaryEmbedding = TpuQwenRotaryEmbedding
+    setattr(qwen_image_transformer, _QWEN_PAIR_SWAP_ROPE_SENTINEL, True)
+    logger.info("Applied TPU patch: pair-swap matmul Qwen-Image RotaryEmbedding.")
 
 
 def _patch_wan_ffn_gelu_fence() -> None:

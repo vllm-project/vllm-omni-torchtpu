@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU-friendly rotary embeddings for vLLM-Omni Wan and LTX-2 models.
+"""TPU-friendly rotary embeddings for vLLM-Omni Wan, Qwen-Image and LTX-2 models.
 
 ``RotaryEmbeddingWan.forward_native`` rotates (even, odd) pairs through
 ``x.unflatten(-1, (-1, 2)).unbind(-1)`` and ``torch.stack(..., dim=-1)``.
@@ -27,8 +27,9 @@ layout::
 where ``cos2``/``sin2`` repeat each half-dim frequency for its pair and
 ``P`` is the signed pair-swap permutation (``(x @ P)[2i] = -x[2i+1]``,
 ``(x @ P)[2i+1] = x[2i]``). The permutation runs on the otherwise idle
-MXU and is exact (one +-1 term per output), so the result matches the
-native formula term for term. On a v7x Wan2.2-A14B block at 480p (32760
+MXU and is exact (one +-1 term per output), so in eager the result matches
+the native formula term for term (bit-exact at op level in eager; end-to-end
+output can differ after XLA fusion). On a v7x Wan2.2-A14B block at 480p (32760
 tokens) this cuts ~7 ms per transformer layer (80.8 -> 73.9 ms).
 """
 
@@ -38,19 +39,34 @@ from functools import cache as run_once
 import jax
 import torch
 from torch_tpu._internal import pallas
+from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
 
 
 @functools.cache
-def _pair_swap_matrix(
+def _host_pair_swap_matrix(
     dim: int, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
-    p = torch.zeros(dim, dim, dtype=torch.float32)
-    even = torch.arange(0, dim, 2)
+    p = torch.zeros(dim, dim, dtype=torch.float32, device="cpu")
+    even = torch.arange(0, dim, 2, device="cpu")
     p[even + 1, even] = -1.0
     p[even, even + 1] = 1.0
     return p.to(device=device, dtype=dtype)
+
+
+def _pair_swap_matrix(
+    dim: int, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _host_pair_swap_matrix(dim, dtype, device)
+    # Under Dynamo, build P on the input device so an empty host cache never
+    # traces a CPU tensor plus .to(device) copy into the graph.
+    row = torch.arange(dim, device=device).unsqueeze(1)
+    col = torch.arange(dim, device=device).unsqueeze(0)
+    plus = (col == row + 1) & (row % 2 == 0)
+    minus = (row == col + 1) & (col % 2 == 0)
+    return plus.to(dtype) - minus.to(dtype)
 
 
 def _repeat_pairs(t: torch.Tensor) -> torch.Tensor:
@@ -61,15 +77,100 @@ def _repeat_pairs(t: torch.Tensor) -> torch.Tensor:
 def apply_rotary_pair_swap(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Interleaved RoPE of ``x`` (..., D) with half-dim ``cos``/``sin`` (..., D/2).
+    """Interleaved RoPE of ``x`` (..., D) with half-dim ``cos``/``sin`` (..., ro_dim/2).
 
-    In ``torch.bfloat16`` (the dtype Wan and LingBot-World pass after
-    ``to(x.dtype)``), ``x @ P`` is bit-exact because each column of ``P``
-    has a single ``+-1`` entry. In ``torch.float32``, TPU matmuls default
-    to bf16 input rounding unless high precision is configured.
+    Supports full (``ro_dim == D``) and partial (``ro_dim < D``, passing
+    ``x[..., ro_dim:]`` through) rotary dims, and 2-D ``(S, ro_dim/2)``
+    tables (Qwen-Image) for 3-D or 4-D ``x`` as well as 4-D
+    ``(B, S, 1, D/2)`` tables (Wan).
+
+    In ``torch.bfloat16`` (the dtype Qwen-Image, Wan and LingBot-World pass
+    after ``to(x.dtype)``), ``x @ P`` is bit-exact at op level in eager
+    because each column of ``P`` has a single ``+-1`` entry; end-to-end
+    output can differ after XLA fusion. In ``torch.float32``, TPU matmuls
+    default to bf16 input rounding unless high precision is configured.
     """
-    swapped = torch.matmul(x, _pair_swap_matrix(x.shape[-1], x.dtype, x.device))
-    return (x * _repeat_pairs(cos) + swapped * _repeat_pairs(sin)).to(x.dtype)
+    ro_dim = cos.shape[-1] * 2
+    head_dim = x.shape[-1]
+    assert ro_dim <= head_dim
+    if ro_dim == 0:
+        return x
+    if cos.dim() == 2 and x.dim() >= 3:
+        cos = cos.unsqueeze(-2)
+        sin = sin.unsqueeze(-2)
+    x_rot = x if ro_dim == head_dim else x[..., :ro_dim]
+    swapped = torch.matmul(x_rot, _pair_swap_matrix(ro_dim, x.dtype, x.device))
+    out_rot = (x_rot * _repeat_pairs(cos) + swapped * _repeat_pairs(sin)).to(x.dtype)
+    if ro_dim < head_dim:
+        return torch.cat((out_rot, x[..., ro_dim:]), dim=-1)
+    return out_rot
+
+
+class TpuQwenRotaryEmbedding(RotaryEmbedding):
+    """Qwen-Image ``RotaryEmbedding`` running the pair-swap rotation on TPU.
+
+    Only bf16 TPU tensors with interleaved (``is_neox_style=False``) tables
+    that reduce to 2-D half-dim ``(S, ro_dim/2)`` take
+    ``apply_rotary_pair_swap``; every other call goes to
+    ``RotaryEmbedding.forward`` (the platform-dispatched CustomOp path).
+    The rotation is bit-exact at op level in eager; end-to-end output can
+    differ after XLA fusion. The base ``RotaryEmbedding`` is not modified,
+    so other models (e.g. FLUX.2) keep the native rotation.
+    """
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            x.device.type == "tpu"
+            and self.interleaved
+            and x.dtype == torch.bfloat16
+            and cos.dtype == torch.bfloat16
+            and sin.dtype == torch.bfloat16
+            and x.dim() in (3, 4)
+            and cos.dim() in (2, 3)
+            and sin.dim() == cos.dim()
+        ):
+            cos_half, sin_half = self._prepare_half_head_dim_cos_sin(cos, sin)
+            ro_dim = cos_half.shape[-1] * 2
+            if (
+                cos_half.dim() == 2
+                and cos_half.shape == sin_half.shape
+                and 0 < ro_dim <= x.shape[-1]
+            ):
+                return apply_rotary_pair_swap(x, cos_half, sin_half)
+        return super().forward(x, cos, sin)
+
+
+def replace_qwen_image_rotary_embeddings(model: torch.nn.Module) -> int:
+    """Swap ``RotaryEmbedding`` children of a Qwen-Image DiT for the TPU subclass.
+
+    ``model`` is the diffusion pipeline passed to
+    ``OmniPlatform.apply_diffusion_model_patches``. Only a
+    ``QwenImageTransformer2DModel`` at ``model.transformer`` is rewritten,
+    and only children whose type is exactly ``RotaryEmbedding``. Returns the
+    number of replaced modules.
+    """
+    transformer = getattr(model, "transformer", None)
+    if transformer is None:
+        return 0
+    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
+        QwenImageTransformer2DModel,
+    )
+
+    if not isinstance(transformer, QwenImageTransformer2DModel):
+        return 0
+    replaced = 0
+    for parent in list(transformer.modules()):
+        for name, child in list(parent.named_children()):
+            if type(child) is RotaryEmbedding:
+                new = TpuQwenRotaryEmbedding(
+                    is_neox_style=child.is_neox_style,
+                    half_head_dim=child.half_head_dim,
+                )
+                setattr(parent, name, new)
+                replaced += 1
+    return replaced
 
 
 def rotary_embedding_wan_forward(

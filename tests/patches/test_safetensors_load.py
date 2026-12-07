@@ -89,7 +89,7 @@ def test_patch_installs_wrapper_once(patched):
 @pytest.mark.parametrize(
     ("make_device", "spec"),
     [(str, "tpu"), (str, "tpu:0"), (torch.device, "tpu:0")],
-    ids=["tpu", "tpu:0", "torch.device(tpu:0)"],
+    ids=["str_tpu", "str_tpu_0", "torch_device_tpu_0"],
 )
 def test_real_file_loads_to_tpu(patched, checkpoint, make_device, spec):
     path, tensors = checkpoint

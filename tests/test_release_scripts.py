@@ -817,6 +817,30 @@ def test_bootstrap_runs_nightly_on_docs_only_release_commit(
     assert 'build.env("NIGHTLY")' not in uploads[0], "NIGHTLY was not substituted"
 
 
+@pytest.mark.parametrize(("nightly", "uploads_expected"), [("1", 1), ("0", 0)])
+def test_bootstrap_skip_ci_marker_only_skips_non_nightly(
+    monkeypatch: pytest.MonkeyPatch, nightly: str, uploads_expected: int
+) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
+    monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: ["README.md"])
+
+    rc = bootstrap.run_bootstrap(
+        env={
+            "BUILDKITE_BRANCH": "releases/v0.34.0",
+            "BUILDKITE_COMMIT": "abc1234",
+            "BUILDKITE_MESSAGE": "[Docs] Release 0.34.0 docs [skip ci]",
+            "BUILDKITE_SOURCE": "ui",
+            "BUILDKITE_PULL_REQUEST": "false",
+            "NIGHTLY": nightly,
+        }
+    )
+
+    assert rc == 0
+    uploads = [args for args, _ in calls if args[:2] == ("pipeline", "upload")]
+    assert len(uploads) == uploads_expected, f"NIGHTLY={nightly} with [skip ci]"
+
+
 def test_bootstrap_runs_full_ci_pr_on_docs_only_diff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -833,11 +857,19 @@ def test_bootstrap_runs_full_ci_pr_on_docs_only_diff(
             "BUILDKITE_PULL_REQUEST": "99",
             "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "main",
             "BUILDKITE_PULL_REQUEST_LABELS": "ready,run-full-ci",
+            "BUILDKITE_BUILD_AUTHOR_EMAIL": "dev@example.com",
         }
     )
 
     assert rc == 0
-    uploads = [payload for args, payload in calls if args[:2] == ("pipeline", "upload")]
+    assert any(args[:3] == ("pipeline", "upload", "--dry-run") for args, _ in calls), (
+        "PR build must render the pipeline for the per-author TPU cap"
+    )
+    uploads = [
+        payload
+        for args, payload in calls
+        if args[:2] == ("pipeline", "upload") and "--dry-run" not in args
+    ]
     assert len(uploads) == 1, "run-full-ci build must upload the pipeline"
     assert uploads[0] is not None
     assert 'build.env("NIGHTLY")' not in uploads[0], "NIGHTLY was not substituted"

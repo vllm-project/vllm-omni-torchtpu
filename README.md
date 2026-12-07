@@ -21,7 +21,7 @@ for details.
 
 ## Quickstart (Python 3.12)
 
-Create a Python 3.12 virtual environment with `uv` (`>= 0.6`), install the
+Create a Python 3.12 virtual environment with `uv` (`>= 0.7.14`), install the
 matching `vllm-torchtpu==0.34.0` runtime and `vllm-omni-torchtpu==0.34.0` from
 PyPI using the PyTorch CPU index, and set the `VLLM_PLUGINS` allowlist:
 
@@ -69,11 +69,13 @@ and fails to import without it.
 ## Running CPU Checks
 
 `tests/conftest.py` sets the `VLLM_PLUGINS` default automatically before
-`pytest` imports `vllm`. On a CPU host without TPU devices, install the `test`
-group from a source checkout, run the CPU packaging and release-tooling tests,
-and verify full test collection:
+`pytest` imports `vllm`. On a CPU host without TPU devices, install the
+`vllm-torchtpu==0.34.0` runtime and the `test` group from a source checkout,
+run the CPU packaging and release-tooling tests, and verify full test
+collection:
 
 ```bash
+uv pip install --torch-backend cpu "vllm-torchtpu==0.34.0"
 uv pip install --torch-backend cpu -e . --group test
 pytest tests/test_packaging.py tests/test_release_scripts.py
 pytest tests --collect-only -q

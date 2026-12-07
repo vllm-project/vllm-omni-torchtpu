@@ -24,8 +24,10 @@ for a release, merge the fix to `main` and cherry-pick it to the branch.
 ## Cut a release
 
 1. Get a full CI run of the release commit. Start a **vllm-omni-torchtpu-ci**
-   build of `releases/vX.Y.Z` with `NIGHTLY=1`, or add the `run-full-ci` label
-   to a PR. The run has to pass, because the preflight step checks it.
+   build of `releases/vX.Y.Z` with `NIGHTLY=1`. The run has to pass, because
+   the preflight step checks it. A `run-full-ci` PR build does not count: its
+   statuses use the `buildkite/vllm-omni-torchtpu-ci/pr` context, which
+   [`ci_gate.py`](ci_gate.py) does not read.
 2. Start a **New Build** of **vllm-omni-torchtpu-release** on
    `releases/vX.Y.Z`, at that commit. For a pre-release, set
    `RELEASE_VERSION=vX.Y.Zrc1`.

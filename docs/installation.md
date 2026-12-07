@@ -64,7 +64,7 @@ To build an image locally from a checkout, run `./docker/build_image.sh`
 ## Install from Source (Python 3.12 Virtual Environment)
 
 Clone the repository, create a virtual environment in the repository root with
-`uv` (`>= 0.6`), install the prebuilt `vllm-torchtpu==0.34.0` wheel, and then
+`uv` (`>= 0.7.14`), install the prebuilt `vllm-torchtpu==0.34.0` wheel, and then
 install this repository editable with the `test` group:
 
 ```bash

@@ -443,15 +443,15 @@ def run_bootstrap(
         )
 
     # 2. Skip checks ([skip ci], docs-only).
-    # NIGHTLY=1 and run-full-ci builds never skip on docs-only diffs: a
-    # release-branch cut after a docs PR still needs the full TPU suite for
-    # ci_gate.py.
+    # NIGHTLY=1 and run-full-ci builds never skip: both ask for the full suite
+    # explicitly. ci_gate.py checks a NIGHTLY=1 build of the release branch,
+    # and that branch may be cut on a docs-only or [skip ci] commit.
     nightly = ctx.nightly_env or ctx.is_full_ci
     print("--- :git: Checking if CI build should be skipped")
-    if has_skip_ci_marker(ctx.message):
-        print("Commit message contains [skip ci]. Skipping build.")
-        return 0
     if not nightly:
+        if has_skip_ci_marker(ctx.message):
+            print("Commit message contains [skip ci]. Skipping build.")
+            return 0
         changed_files = _changed_files(ctx, env=child_env, cwd=repo_root)
         if changed_files:
             print("Files changed:")

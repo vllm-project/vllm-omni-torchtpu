@@ -61,7 +61,7 @@ Defaults that apply to every recipe below:
 | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Image-to-video | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `480×832`, 81 frames / 40 steps ([vllm-torchtpu#1432](https://github.com/vllm-project/vllm-torchtpu/pull/1432) benchmark); `480×832`, 17 frames / 2 steps (nightly, 1 device) | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) |
 | `Lightricks/LTX-2` | Text-to-video (with audio) | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `704×1280`, 121 frames / 40 steps | [vllm-torchtpu#2297](https://github.com/vllm-project/vllm-torchtpu/pull/2297), [vllm-torchtpu#2298](https://github.com/vllm-project/vllm-torchtpu/pull/2298) |
 
-## `black-forest-labs/FLUX.1-dev` (`1 device`)
+## `black-forest-labs/FLUX.1-dev` (`1 device`, `TP=8`, `CFG=2, TP=4`)
 
 Validated nightly in
 [`tests/models/flux/test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py)

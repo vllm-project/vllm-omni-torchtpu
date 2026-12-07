@@ -26,8 +26,6 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
     patch_safetensors_load_file_tpu_device,
 )
 
-TPU_DEVICES = ["tpu", "tpu:0", torch.device("tpu:0")]
-
 # The unpatched function, even if the platform already installed the wrapper.
 _REAL_LOAD_FILE = inspect.unwrap(safetensors_torch.load_file)
 
@@ -88,10 +86,18 @@ def test_patch_installs_wrapper_once(patched):
     assert safetensors_torch.load_file is wrapper
 
 
-@pytest.mark.parametrize("device", TPU_DEVICES)
-def test_real_file_loads_to_tpu(patched, checkpoint, device):
+@pytest.mark.parametrize(
+    ("make_device", "spec"),
+    [(str, "tpu"), (str, "tpu:0"), (torch.device, "tpu:0")],
+    ids=["tpu", "tpu:0", "torch.device(tpu:0)"],
+)
+def test_real_file_loads_to_tpu(patched, checkpoint, make_device, spec):
     path, tensors = checkpoint
     expected = _REAL_LOAD_FILE(str(path), device="cpu")
+    # Built here, not at import: torch_tpu registers the "tpu" device type only
+    # on a host with TPU devices, so torch.device("tpu:0") at module level
+    # breaks collection on a CPU host.
+    device = make_device(spec)
     state = safetensors_torch.load_file(str(path), device=device)
     assert state.keys() == tensors.keys()
     for name, tensor in state.items():

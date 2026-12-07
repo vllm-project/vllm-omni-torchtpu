@@ -13,6 +13,7 @@
 # limitations under the License.
 import math
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -22,11 +23,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from diffusers.pipelines.ltx2.vocoder import UpSample1d
+from vllm_omni.diffusion import data as diffusion_data
 from vllm_omni.diffusion import ipc
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import (
+    DiffusionOutput,
+    DiffusionParallelConfig,
+    OmniDiffusionConfig,
+)
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -59,10 +65,12 @@ from vllm_omni_torchtpu.attention import (
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
+    _MASTER_PORT_RANGE_PATCHED,
     _SDPA_FALLBACK_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
     _WAIT_DEVICE_READY_PATCHED,
     _WARMUP_SYNC_PATCHED,
+    _patch_diffusion_master_port_range,
     _patch_diffusion_output_wait_device_ready,
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
@@ -113,6 +121,7 @@ _UPSTREAM_QWEN_IMAGE_FORWARD = (
 )
 _UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
 _UPSTREAM_WAIT_DEVICE_READY = DiffusionOutput._wait_device_ready
+_UPSTREAM_SETTLE_PORT = OmniDiffusionConfig.settle_port
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -2953,16 +2962,18 @@ def test_general_plugin_patches_wait_device_ready(monkeypatch):
     def _unpatched_warmup(self):
         return None
 
-    # Keep the warmup-sync patch that the general plugin also installs scoped
-    # to this test.
+    # Keep the warmup-sync and master-port patches that the general plugin also
+    # installs scoped to this test.
     monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched_warmup)
     monkeypatch.setattr(
         DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
     )
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
     patches.apply_omni_general_plugin_patches()
     assert getattr(
         DiffusionOutput._wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False
     )
+    assert getattr(OmniDiffusionConfig.settle_port, _MASTER_PORT_RANGE_PATCHED, False)
 
 
 def test_tpu_reports_no_pinned_memory():
@@ -2971,3 +2982,101 @@ def test_tpu_reports_no_pinned_memory():
     # is_pin_memory_available(). TPU must keep reporting False so that
     # _copy_audio_to_cpu stays on its synchronous path without a TPU patch.
     assert TpuPlatform.is_pin_memory_available() is False
+
+
+def _make_od_config(
+    num_gpus: int | None = None,
+    parallel_config: DiffusionParallelConfig | dict | None = None,
+) -> OmniDiffusionConfig:
+    od_config = object.__new__(OmniDiffusionConfig)
+    od_config.num_gpus = num_gpus
+    od_config.parallel_config = parallel_config
+    return od_config
+
+
+def test_master_port_range_skips_taken_slicebuilder_port(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    patched = OmniDiffusionConfig.settle_port
+    assert getattr(patched, _MASTER_PORT_RANGE_PATCHED, False)
+    _patch_diffusion_master_port_range()
+    assert OmniDiffusionConfig.settle_port is patched
+
+    # Hold a real TCP listener on a port so real is_port_available rejects it
+    # when it lands inside [base + 1, base + world_size].
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        taken_port = holder.getsockname()[1]
+        base = taken_port - 2
+        od_config = _make_od_config(num_gpus=4)
+        settled = od_config.settle_port(base, port_inc=37)
+        assert settled != base, (
+            f"settle_port kept {base} despite busy slicebuilder port {taken_port}"
+        )
+        assert taken_port not in range(settled, settled + 5), (
+            f"settled range {settled}..{settled + 4} overlaps taken port {taken_port}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "parallel_config"),
+    [
+        (4, None),
+        (None, DiffusionParallelConfig(tensor_parallel_size=4)),
+        (None, {"ulysses_degree": 2, "cfg_parallel_size": 2}),
+    ],
+    ids=["num_gpus", "parallel_config_obj", "parallel_config_dict"],
+)
+def test_master_port_range_resolves_world_size_before_post_init(
+    monkeypatch, num_gpus, parallel_config
+):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    # Port 29500 is free, but slicebuilder port 29504 (base + 4) is busy.
+    monkeypatch.setattr(diffusion_data, "is_port_available", lambda p: p != 29504)
+    od_config = _make_od_config(num_gpus=num_gpus, parallel_config=parallel_config)
+    settled = od_config.settle_port(29500, port_inc=37)
+    assert settled == 29537, f"expected advance by port_inc=37 to 29537, got {settled}"
+
+
+def test_master_port_range_single_device_delegates_unchanged(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    probed: list[int] = []
+
+    def _probe(port: int) -> bool:
+        probed.append(port)
+        return port == 29500
+
+    monkeypatch.setattr(diffusion_data, "is_port_available", _probe)
+    od_config = _make_od_config(num_gpus=1)
+    assert od_config.settle_port(29500, port_inc=37) == 29500
+    assert probed == [29500], f"single-device settle_port probed extra ports: {probed}"
+
+
+def test_master_port_range_wraps_past_port_65535(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    probed: list[int] = []
+
+    def _probe(port: int) -> bool:
+        probed.append(port)
+        return True
+
+    monkeypatch.setattr(diffusion_data, "is_port_available", _probe)
+    od_config = _make_od_config(num_gpus=8)
+    settled = od_config.settle_port(65532, port_inc=37)
+    assert 5000 <= settled <= 6000, (
+        f"expected wrapped port in 5000..6000, got {settled}"
+    )
+    assert all(p <= 65535 for p in probed), f"probed out-of-range port: {probed}"
+
+
+def test_master_port_range_raises_when_exhausted(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    monkeypatch.setattr(diffusion_data, "is_port_available", lambda _p: False)
+    od_config = _make_od_config(num_gpus=8)
+    with pytest.raises(RuntimeError, match="9 consecutive available ports"):
+        od_config.settle_port(29500, port_inc=37, max_attempts=3)

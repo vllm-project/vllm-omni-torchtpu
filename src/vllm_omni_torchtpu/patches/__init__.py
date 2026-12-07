@@ -91,6 +91,7 @@ def apply_omni_tpu_patches() -> None:
 
     # Before any weight load; see safetensors_load.py.
     patch_safetensors_load_file_tpu_device()
+    _patch_diffusion_master_port_range()
 
 
 @run_once
@@ -103,6 +104,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_diffusion_worker_d2h_stream()
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
+    _patch_diffusion_master_port_range()
     _patch_wan_fused_qk_norm_rope()
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
@@ -124,6 +126,7 @@ def apply_omni_general_plugin_patches() -> None:
     """
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
+    _patch_diffusion_master_port_range()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -385,6 +388,103 @@ def _patch_diffusion_output_wait_device_ready() -> None:
     logger.info(
         "Applied TPU patch: no record_stream on TPU tensors in "
         "DiffusionOutput._wait_device_ready."
+    )
+
+
+_MASTER_PORT_RANGE_PATCHED = "_tpu_master_port_range_patched"
+
+
+def _diffusion_world_size(od_config: Any) -> int:
+    """Resolve the diffusion worker count before __post_init__ normalizes it."""
+    from collections.abc import Mapping
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    if od_config.num_gpus is not None:
+        return int(od_config.num_gpus)
+    parallel_config = od_config.parallel_config
+    if isinstance(parallel_config, DiffusionParallelConfig):
+        return int(parallel_config.world_size)
+    if isinstance(parallel_config, Mapping):
+        return int(DiffusionParallelConfig.from_dict(dict(parallel_config)).world_size)
+    return 1
+
+
+def _patch_diffusion_master_port_range() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Remove once vLLM-Omni calls a platform hook in the parent before
+    # spawning diffusion workers (so OmniTpuPlatform._set_shared_slicebuilder_addresses
+    # no longer derives TORCH_TPU_SLICEBUILDER_ADDRESSES from MASTER_PORT+1..N),
+    # or torch_tpu allows more than one addressable device per process.
+    #
+    # Problem: OmniTpuPlatform._set_shared_slicebuilder_addresses(world_size)
+    #   derives TORCH_TPU_SLICEBUILDER_ADDRESSES as MASTER_PORT+1..MASTER_PORT+N
+    #   in each worker. OmniDiffusionConfig.settle_port only probes MASTER_PORT
+    #   itself, so any occupied port in MASTER_PORT+1..MASTER_PORT+N causes
+    #   PjRt slicebuilder startup to abort with "Failed to start the gRPC
+    #   server."
+    # Fix: For multi-rank diffusion configs (world_size > 1), require all
+    #   world_size + 1 consecutive ports [port, port + world_size] to be free
+    #   and within 1..65535 before settling master_port.
+    # Effect: Both serving and multi-rank tests pick a master_port whose
+    #   derived slicebuilder port range is free.
+    # -------------------------------------------------------------------------
+    import random
+
+    from vllm_omni.diffusion import data as diffusion_data
+
+    orig_settle_port = diffusion_data.OmniDiffusionConfig.settle_port
+    if getattr(orig_settle_port, _MASTER_PORT_RANGE_PATCHED, False):
+        return
+
+    def _tpu_settle_port(
+        self: Any,
+        port: int,
+        port_inc: int = 42,
+        max_attempts: int = 100,
+    ) -> int:
+        world_size = _diffusion_world_size(self)
+        if world_size <= 1:
+            return orig_settle_port(
+                self, port, port_inc=port_inc, max_attempts=max_attempts
+            )
+
+        span = world_size + 1
+        step = max(port_inc, span)
+        original_port = port
+        for attempt in range(max_attempts):
+            if (
+                port > 0
+                and port + world_size <= 65535
+                and all(
+                    diffusion_data.is_port_available(port + offset)
+                    for offset in range(span)
+                )
+            ):
+                if attempt > 0:
+                    logger.info(
+                        "Port range %d..%d was unavailable, using %d..%d instead.",
+                        original_port,
+                        original_port + world_size,
+                        port,
+                        port + world_size,
+                    )
+                return port
+            if port < 60000:
+                port += step
+            else:
+                port = 5000 + random.randint(0, 1000)
+
+        raise RuntimeError(
+            f"Failed to find {span} consecutive available ports after "
+            f"{max_attempts} attempts (started from port {original_port})"
+        )
+
+    setattr(_tpu_settle_port, _MASTER_PORT_RANGE_PATCHED, True)
+    diffusion_data.OmniDiffusionConfig.settle_port = _tpu_settle_port
+    logger.info(
+        "Applied TPU patch: settle contiguous master + slicebuilder port range "
+        "in OmniDiffusionConfig.settle_port."
     )
 
 

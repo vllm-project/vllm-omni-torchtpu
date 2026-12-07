@@ -178,7 +178,9 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         ports. torch_tpu needs one identical list on every rank, otherwise
         the slice bootstrap never completes. The workers already share
         MASTER_PORT (DiffusionWorker exports od_config.master_port), so the
-        list is derived from it.
+        list is derived from it, and ``_patch_diffusion_master_port_range``
+        settles the full ``master_port..master_port + world_size`` block before
+        workers spawn.
 
         An inherited list is replaced even when its size matches: in
         multi-stage pipelines it is an LLM stage's list (built in the

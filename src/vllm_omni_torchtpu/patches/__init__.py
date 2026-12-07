@@ -37,7 +37,10 @@ from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
 from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
     _patch_qwen2_5_vl_vision_window_attention,
 )
-from vllm_omni_torchtpu.patches.qwen_image import _patch_qwen_image_mask_once
+from vllm_omni_torchtpu.patches.qwen_image import (
+    _patch_qwen_image_cpu_timesteps,
+    _patch_qwen_image_mask_once,
+)
 from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 from vllm_omni_torchtpu.patches.safetensors_load import (
     patch_safetensors_load_file_tpu_device,
@@ -107,6 +110,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
     _patch_qwen_image_mask_once()
+    _patch_qwen_image_cpu_timesteps()
     _patch_qwen2_5_vl_vision_window_attention()
     _patch_ltx2_vocoder_cpu_init()
     apply_ltx2_patches()

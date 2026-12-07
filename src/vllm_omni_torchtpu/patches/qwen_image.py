@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU patch for Qwen-Image one-shot prompt mask resolution."""
+"""TPU patches for Qwen-Image pipelines."""
 
 from __future__ import annotations
 
+import functools
+import importlib
 from typing import Any
 
 import torch
@@ -23,6 +25,13 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _QWEN_IMAGE_MASK_ONCE_PATCHED = "_tpu_qwen_image_mask_once_patched"
+_QWEN_IMAGE_CPU_TIMESTEPS_PATCHED = "_tpu_qwen_image_cpu_timesteps_patched"
+_QWEN_IMAGE_TIMESTEP_PIPELINE_MODULES = (
+    "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image",
+    "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit",
+    "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit_plus",
+    "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_layered",
+)
 _QWEN_INPUT_BATCH_REFRESH_PATCHED = "_tpu_qwen_input_batch_refresh_patched"
 _STEP_ENTRY_FLUSH_HOOK_REGISTERED = "_tpu_step_entry_flush_hook_registered"
 _QWEN_ENCODER_MASK_CACHE_MAXSIZE = 8
@@ -262,3 +271,102 @@ def _patch_qwen_image_mask_once() -> None:
     setattr(_forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, True)
     cls.forward = _forward
     logger.info("Applied TPU patch: Qwen-Image one-shot mask resolution.")
+
+
+def _wrap_cpu_retrieve_timesteps(orig: Any) -> Any:
+    @functools.wraps(orig)
+    def _cpu_retrieve_timesteps(*args: Any, **kwargs: Any) -> Any:
+        if len(args) >= 3:
+            args = (*args[:2], None, *args[3:])
+        if "device" in kwargs:
+            kwargs["device"] = None
+        return orig(*args, **kwargs)
+
+    setattr(_cpu_retrieve_timesteps, _QWEN_IMAGE_CPU_TIMESTEPS_PATCHED, True)
+    return _cpu_retrieve_timesteps
+
+
+def _patch_qwen_image_cpu_timesteps() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Remove once the pinned vllm-omni lets the platform keep scheduler
+    # timesteps on the host (upstream vllm-omni PR: TBD).
+    #
+    # Problem: In vllm-omni 0.34.0, all four Qwen-Image pipelines call
+    #   retrieve_timesteps(..., device=self.device) (positionally in layered),
+    #   placing scheduler timesteps and sigmas on the TPU. Under torch_tpu,
+    #   per-step views into device timesteps bake view offsets into graphs,
+    #   causing ~20 distinct 60-block compilations per shape and host-RAM OOM
+    #   (916 GiB).
+    # Fix: Wrap each pipeline module's retrieve_timesteps binding to force
+    #   device=None (keyword or 3rd positional arg), keeping timesteps and
+    #   sigmas on the host while forwarding all other arguments unchanged.
+    # Effect: Peak host RAM drops from 916 GiB OOM to 379 GiB with zero
+    #   recompiles in timed runs and bit-identical images vs vllm-omni 0.32.
+    # Scope: pipeline_qwen_image, pipeline_qwen_image_edit,
+    #   pipeline_qwen_image_edit_plus (own imported binding), and
+    #   pipeline_qwen_image_layered.
+    # -------------------------------------------------------------------------
+    import inspect
+
+    newly_patched = 0
+    patched_count = 0
+    for mod_name in _QWEN_IMAGE_TIMESTEP_PIPELINE_MODULES:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            logger.warning(
+                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
+                "could not import %s (%s).",
+                mod_name,
+                exc,
+            )
+            continue
+
+        orig = getattr(mod, "retrieve_timesteps", None)
+        if not callable(orig):
+            logger.warning(
+                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
+                "%s has no callable retrieve_timesteps.",
+                mod_name,
+            )
+            continue
+
+        if getattr(orig, _QWEN_IMAGE_CPU_TIMESTEPS_PATCHED, False):
+            patched_count += 1
+            continue
+
+        try:
+            params = list(inspect.signature(orig).parameters.values())
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
+                "could not inspect %s.retrieve_timesteps (%s).",
+                mod_name,
+                exc,
+            )
+            continue
+
+        if (
+            len(params) <= 2
+            or params[2].name != "device"
+            or params[2].kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ):
+            logger.warning(
+                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
+                "%s.retrieve_timesteps signature drifted "
+                "(params=%s, expected 'device' at index 2).",
+                mod_name,
+                tuple(p.name for p in params),
+            )
+            continue
+
+        mod.retrieve_timesteps = _wrap_cpu_retrieve_timesteps(orig)
+        newly_patched += 1
+        patched_count += 1
+
+    if newly_patched:
+        logger.info(
+            "Applied TPU patch: Qwen-Image CPU timesteps (%d %s).",
+            patched_count,
+            "pipeline" if patched_count == 1 else "pipelines",
+        )

@@ -289,7 +289,7 @@ def _wrap_cpu_retrieve_timesteps(orig: Any) -> Any:
 def _patch_qwen_image_cpu_timesteps() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove once the pinned vllm-omni lets the platform keep scheduler
-    # timesteps on the host (upstream vllm-omni PR: TBD).
+    # timesteps on the host (upstream vllm-omni PR: vllm-project/vllm-omni#11821).
     #
     # Problem: In vllm-omni 0.34.0, all four Qwen-Image pipelines call
     #   retrieve_timesteps(..., device=self.device) (positionally in layered),

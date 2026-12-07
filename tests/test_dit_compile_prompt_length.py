@@ -52,9 +52,13 @@ def _fresh_dynamo():
 
 @pytest.fixture(autouse=True)
 def _restore_split_hook(monkeypatch):
-    # Undo _patch_sp_split_clone_shard after each test.
+    # Start each test from upstream's split hook, even if another test module
+    # installed _patch_sp_split_clone_shard, and undo it after the test.
     hook_cls = sp_hooks.SequenceParallelSplitHook
-    monkeypatch.setattr(hook_cls, "_prepare_sp_input", hook_cls._prepare_sp_input)
+    orig = hook_cls._prepare_sp_input
+    while getattr(orig, patches._SP_SPLIT_CLONE_PATCHED, False):
+        orig = orig.__wrapped__
+    monkeypatch.setattr(hook_cls, "_prepare_sp_input", orig)
 
 
 def _split(monkeypatch, rank):

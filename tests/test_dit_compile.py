@@ -144,6 +144,16 @@ def cache_tag():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _restore_split_hook(monkeypatch):
+    # Regional tpu_compile_transformer installs _patch_sp_split_clone_shard on
+    # vLLM-Omni's real split hook; undo it after each test.
+    from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
+
+    hook_cls = sp_hooks.SequenceParallelSplitHook
+    monkeypatch.setattr(hook_cls, "_prepare_sp_input", hook_cls._prepare_sp_input)
+
+
 def _pipeline(model, dit_modules=("transformer",)):
     return SimpleNamespace(transformer=model, _dit_modules=list(dit_modules))
 

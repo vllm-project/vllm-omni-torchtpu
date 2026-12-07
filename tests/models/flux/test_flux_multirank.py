@@ -48,8 +48,9 @@ GUIDANCE_SCALE = 3.5
 TRUE_CFG_SCALE = 2.0
 SEED = 42
 
-# PSNR floor calibrated from TPU v7x run-to-run floor and bf16 TP all-reduce.
-FLUX_MULTIRANK_MIN_PSNR_DB = 30.0
+# PSNR floor for bf16 TP all-reduce: TPU v7x measured 48.0 dB (TP=8) and
+# 50.7 dB (CFG=2 x TP=4), so 40 dB leaves ~8 dB of margin.
+FLUX_MULTIRANK_MIN_PSNR_DB = 40.0
 FLUX_RUN_TO_RUN_MIN_PSNR_DB = 60.0
 
 CASES = [

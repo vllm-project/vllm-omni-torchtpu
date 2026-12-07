@@ -23,9 +23,14 @@ import torch
 import torch._dynamo
 import torch._dynamo.config as dynamo_config
 from torch._dynamo.testing import CompileCounter
+from vllm_omni.diffusion.distributed import parallel_state
+from vllm_omni.diffusion.distributed.sp_plan import (
+    SequenceParallelInput,
+    SequenceParallelPartialInput,
+)
+from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 
 from vllm_omni_torchtpu import patches
-from vllm_omni_torchtpu.platform import OmniTpuPlatform
 
 _RUNNER = "vllm_omni.diffusion.worker.diffusion_model_runner"
 _SP = 4
@@ -34,6 +39,7 @@ _HIDDEN = 8
 _LENGTHS = tuple(range(16, 26))
 # Block 0 gets the split hook's shard; blocks 1..11 get canonical tensors.
 _BLOCKS = 12
+_HIDDEN_STATES = SequenceParallelInput(split_dim=1, expected_dims=3)
 
 
 @pytest.fixture(autouse=True)
@@ -44,62 +50,109 @@ def _fresh_dynamo():
     torch._dynamo.reset()
 
 
+@pytest.fixture(autouse=True)
+def _restore_split_hook(monkeypatch):
+    # Undo _patch_sp_split_clone_shard after each test.
+    hook_cls = sp_hooks.SequenceParallelSplitHook
+    monkeypatch.setattr(hook_cls, "_prepare_sp_input", hook_cls._prepare_sp_input)
+
+
+def _split(monkeypatch, rank):
+    """The real split hook's _prepare_sp_input as seen by one SP rank."""
+    monkeypatch.setattr(
+        sp_hooks,
+        "sp_shard",
+        lambda x, dim, validate=True: x.chunk(_SP, dim=dim)[rank],
+    )
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: _SP)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.forward_context.get_ulysses_mode",
+        lambda default=None: "strict",
+    )
+    hook = object.__new__(sp_hooks.SequenceParallelSplitHook)
+    hook.config = SimpleNamespace(sequence_parallel_size=_SP, ulysses_degree=_SP)
+
+    def split(full, spec=_HIDDEN_STATES):
+        return hook._prepare_sp_input(full, spec)
+
+    return split
+
+
+def _is_canonical(x):
+    expected = 1
+    for size, stride in zip(reversed(x.shape), reversed(x.stride())):
+        if stride != expected:
+            return False
+        expected *= size
+    return x.storage_offset() == 0
+
+
 # --------------------------------------------------------------------------
-# _offset0
+# Split hook
 # --------------------------------------------------------------------------
 
 
-def test_offset0_clones_rank0_chunk_view_to_canonical_strides():
-    full = torch.empty(1, 8192, 3072)
-    rank0 = full.chunk(4, dim=1)[0]
-    # is_contiguous() ignores size-1 dims, so it cannot spot this view.
-    assert rank0.is_contiguous()
-    assert rank0.storage_offset() == 0
-    assert rank0.stride()[0] == 25165824
-    out = patches._offset0(rank0)
-    assert out is not rank0
-    assert out.stride() == (6291456, 3072, 1)
-    assert out.storage_offset() == 0
-    assert out.untyped_storage().data_ptr() != full.untyped_storage().data_ptr()
+@pytest.mark.parametrize("rank", range(_SP))
+def test_unpatched_split_hands_out_chunk_views(monkeypatch, rank):
+    full = torch.empty(1, _SP * 16, _HIDDEN)
+    shard = _split(monkeypatch, rank)(full)
+    assert shard.untyped_storage().data_ptr() == full.untyped_storage().data_ptr()
+    # Every rank keeps the full tensor's batch stride; ranks 1..3 also start
+    # at a nonzero storage offset. is_contiguous() misses rank 0's case.
+    assert shard.stride()[0] == full.stride()[0]
+    assert shard.storage_offset() == rank * 16 * _HIDDEN
+    assert not _is_canonical(shard)
 
 
-def test_offset0_clones_rank1_chunk_view_to_offset0():
-    full = torch.arange(1 * 64 * 8, dtype=torch.float32).view(1, 64, 8)
-    rank1 = full.chunk(4, dim=1)[1]
-    assert rank1.storage_offset() == 16 * 8
-    out = patches._offset0(rank1)
-    assert out.storage_offset() == 0
-    assert out.stride() == (16 * 8, 8, 1)
-    torch.testing.assert_close(out, rank1, rtol=0, atol=0)
+@pytest.mark.parametrize("rank", range(_SP))
+@pytest.mark.parametrize("batch", [1, 2])
+def test_patched_split_clones_each_shard_to_canonical_strides(monkeypatch, rank, batch):
+    patches._patch_sp_split_clone_shard()
+    full = torch.arange(batch * _SP * 16 * _HIDDEN, dtype=torch.float32).view(
+        batch, _SP * 16, _HIDDEN
+    )
+    shard = _split(monkeypatch, rank)(full)
+    assert _is_canonical(shard)
+    assert shard.stride() == (16 * _HIDDEN, _HIDDEN, 1)
+    assert shard.untyped_storage().data_ptr() != full.untyped_storage().data_ptr()
+    torch.testing.assert_close(shard, full.chunk(_SP, dim=1)[rank], rtol=0, atol=0)
 
 
-def test_offset0_keeps_canonical_and_empty_tensors():
-    canonical = torch.empty(1, 2048, 3072)
-    assert patches._offset0(canonical) is canonical
-    empty = torch.empty(1, 0, 3072)
-    assert patches._offset0(empty) is empty
-    # numel 0 with a nonzero offset is passed through too.
-    empty_view = torch.empty(1, 8, 16)[:, 8:]
-    assert empty_view.numel() == 0 and empty_view.storage_offset() != 0
-    assert patches._offset0(empty_view) is empty_view
-    assert patches._offset0(None) is None
-    assert patches._offset0(3) == 3
+def test_patched_split_covers_output_splits_and_keeps_specs(monkeypatch):
+    patches._patch_sp_split_clone_shard()
+    split = _split(monkeypatch, 1)
+    # RoPE tables are split on the module output through the same method.
+    rope_spec = SequenceParallelInput(split_dim=0, expected_dims=2, split_output=True)
+    assert _is_canonical(split(torch.randn(_SP * 16, _HIDDEN), rope_spec))
+    # The plan's own (frozen) spec is not modified.
+    assert rope_spec.clone_shard is False
+    # Specs that already clone are passed through as is.
+    cloning_spec = SequenceParallelInput(split_dim=1, expected_dims=3, clone_shard=True)
+    assert _is_canonical(split(torch.randn(1, _SP * 16, _HIDDEN), cloning_spec))
 
 
-def test_offset0_gives_every_batch2_rank_the_same_canonical_strides():
-    length = 16
-    full = torch.arange(2 * _SP * length * _HIDDEN, dtype=torch.float32)
-    shards = full.view(2, _SP * length, _HIDDEN).chunk(_SP, dim=1)
-    # With B >= 2 rank 0 is at offset 0 but not contiguous, so a check that
-    # only looks at is_contiguous() would clone ranks 1..3 and skip rank 0.
-    assert shards[0].storage_offset() == 0
-    assert not shards[0].is_contiguous()
-    outs = [patches._offset0(shard) for shard in shards]
-    assert all(out is not shard for out, shard in zip(outs, shards))
-    assert {out.stride() for out in outs} == {(length * _HIDDEN, _HIDDEN, 1)}
-    assert all(out.storage_offset() == 0 for out in outs)
-    for out, shard in zip(outs, shards):
-        torch.testing.assert_close(out, shard, rtol=0, atol=0)
+def test_patched_split_leaves_partial_inputs_alone(monkeypatch):
+    # Partial splits concatenate text and image parts, so the result is fresh.
+    hook_cls = sp_hooks.SequenceParallelSplitHook
+    seen = []
+
+    def fake_prepare(self, x, sp_input, *args, **kwargs):
+        seen.append(sp_input)
+        return x
+
+    monkeypatch.setattr(hook_cls, "_prepare_sp_input", fake_prepare)
+    patches._patch_sp_split_clone_shard()
+    spec = SequenceParallelPartialInput(split_dim=1, text_len_source=4)
+    x = torch.randn(1, 8, _HIDDEN)
+    assert object.__new__(hook_cls)._prepare_sp_input(x, spec) is x
+    assert seen == [spec]
+
+
+def test_patch_is_idempotent():
+    patches._patch_sp_split_clone_shard()
+    once = sp_hooks.SequenceParallelSplitHook._prepare_sp_input
+    patches._patch_sp_split_clone_shard()
+    assert sp_hooks.SequenceParallelSplitHook._prepare_sp_input is once
 
 
 # --------------------------------------------------------------------------
@@ -107,26 +160,17 @@ def test_offset0_gives_every_batch2_rank_the_same_canonical_strides():
 # --------------------------------------------------------------------------
 
 
-def _offset0_by_offset_only(fn):
-    # PR #29's original _offset0 (storage offset only), for contrast.
-    def wrapper(**kwargs):
-        kwargs = {
-            k: v.clone(memory_format=torch.contiguous_format)
-            if v.storage_offset() != 0
-            else v
-            for k, v in kwargs.items()
-        }
-        return fn(**kwargs)
-
-    return wrapper
+def _offset_only_copy(x):
+    # PR #29's original block shim (copies by storage offset only), for contrast.
+    return x.clone(memory_format=torch.contiguous_format) if x.storage_offset() else x
 
 
-def _compiles_per_length(rank, wrap=patches._offset0_inputs):
+def _compiles_per_length(block_input):
     """New Dynamo compiles at each prompt length on one simulated SP rank.
 
-    Every rank is a separate process, so each run starts from an empty Dynamo
-    cache. Wrapping matches PR #29: the offset-0 shim sits outside the
-    compiled callable, so Dynamo guards on the tensors it passes in.
+    ``block_input(full)`` is what block 0 receives for the full hidden states;
+    blocks 1..11 get fresh canonical tensors. Every rank is a separate
+    process, so each run starts from an empty Dynamo cache.
     """
     torch._dynamo.reset()
     counter = CompileCounter()
@@ -134,13 +178,13 @@ def _compiles_per_length(rank, wrap=patches._offset0_inputs):
     def block_forward(hidden_states, temb):
         return hidden_states * 2 + temb
 
-    block = wrap(torch.compile(block_forward, backend=counter, dynamic=False))
+    block = torch.compile(block_forward, backend=counter, dynamic=False)
     temb = torch.zeros(1, 1, _HIDDEN)
     decisions = []
     for length in _LENGTHS:
         before = counter.frame_count
         full = torch.randn(1, _SP * length, _HIDDEN)
-        block(hidden_states=full.chunk(_SP, dim=1)[rank], temb=temb)
+        block(hidden_states=block_input(full), temb=temb)
         for _ in range(_BLOCKS - 1):
             block(hidden_states=torch.randn(1, length, _HIDDEN), temb=temb)
         decisions.append(counter.frame_count - before)
@@ -148,59 +192,48 @@ def _compiles_per_length(rank, wrap=patches._offset0_inputs):
 
 
 def test_one_compile_per_prompt_length_with_raised_limit(monkeypatch):
-    monkeypatch.delenv(patches.OMNI_COMPILE_RECOMPILE_LIMIT_ENV, raising=False)
     patches._raise_dynamo_recompile_limit()
-    assert dynamo_config.recompile_limit == 64
+    assert dynamo_config.recompile_limit == patches._DIT_RECOMPILE_LIMIT
+    patches._patch_sp_split_clone_shard()
     for rank in range(_SP):
         # Each length compiles exactly once and none falls back to eager.
-        assert _compiles_per_length(rank) == [1] * len(_LENGTHS), rank
+        split = _split(monkeypatch, rank)
+        assert _compiles_per_length(split) == [1] * len(_LENGTHS), rank
 
 
-def test_offset_only_shim_burns_two_entries_per_length_on_rank0(monkeypatch):
-    monkeypatch.delenv(patches.OMNI_COMPILE_RECOMPILE_LIMIT_ENV, raising=False)
+def test_offset_only_copy_burns_two_entries_per_length_on_rank0(monkeypatch):
     patches._raise_dynamo_recompile_limit()
-    assert _compiles_per_length(0, _offset0_by_offset_only) == [2] * len(_LENGTHS)
-    assert _compiles_per_length(1, _offset0_by_offset_only) == [1] * len(_LENGTHS)
+    rank0 = _split(monkeypatch, 0)
+    decisions0 = _compiles_per_length(lambda full: _offset_only_copy(rank0(full)))
+    assert decisions0 == [2] * len(_LENGTHS)
+    rank1 = _split(monkeypatch, 1)
+    decisions1 = _compiles_per_length(lambda full: _offset_only_copy(rank1(full)))
+    assert decisions1 == [1] * len(_LENGTHS)
 
 
-def test_ranks_make_identical_decisions_at_default_limit():
+def test_ranks_make_identical_decisions_at_default_limit(monkeypatch):
     assert dynamo_config.recompile_limit == 8
-    rank0 = _compiles_per_length(0)
-    rank1 = _compiles_per_length(1)
-    # Both ranks compile the first 8 lengths and fall back to eager on the
-    # rest, at the same lengths.
+    patches._patch_sp_split_clone_shard()
+    rank0 = _compiles_per_length(_split(monkeypatch, 0))
+    rank1 = _compiles_per_length(_split(monkeypatch, 1))
+    # Canonical shards alone keep the ranks in step: both compile the first 8
+    # lengths and fall back to eager on the rest, at the same lengths.
     assert rank0 == rank1 == [1] * 8 + [0] * (len(_LENGTHS) - 8)
-    # With the offset-only shim rank 0 runs out of entries first: it falls
+
+
+def test_ranks_diverge_at_default_limit_with_offset_only_copy(monkeypatch):
+    # Without the split-site clone, rank 0 runs out of entries first: it falls
     # back while rank 1 still compiles, so their collectives would diverge.
-    old0 = _compiles_per_length(0, _offset0_by_offset_only)
-    old1 = _compiles_per_length(1, _offset0_by_offset_only)
+    rank0 = _split(monkeypatch, 0)
+    old0 = _compiles_per_length(lambda full: _offset_only_copy(rank0(full)))
+    rank1 = _split(monkeypatch, 1)
+    old1 = _compiles_per_length(lambda full: _offset_only_copy(rank1(full)))
     assert [d > 0 for d in old0] != [d > 0 for d in old1]
 
 
 # --------------------------------------------------------------------------
-# VLLM_OMNI_COMPILE_RECOMPILE_LIMIT
+# tpu_compile_transformer
 # --------------------------------------------------------------------------
-
-
-def test_recompile_limit_env_parsing(monkeypatch):
-    env = patches.OMNI_COMPILE_RECOMPILE_LIMIT_ENV
-    monkeypatch.delenv(env, raising=False)
-    assert patches.omni_compile_recompile_limit() == 64
-    monkeypatch.setenv(env, "")
-    assert patches.omni_compile_recompile_limit() == 64
-    monkeypatch.setenv(env, "128")
-    assert patches.omni_compile_recompile_limit() == 128
-    monkeypatch.setenv(env, "8")
-    assert patches.omni_compile_recompile_limit() == 8
-    warning = MagicMock()
-    monkeypatch.setattr(patches.logger, "warning", warning)
-    monkeypatch.setenv(env, "4")
-    assert patches.omni_compile_recompile_limit() == 8
-    warning.assert_called_once()
-    assert env in warning.call_args.args
-    monkeypatch.setenv(env, "many")
-    with pytest.raises(ValueError, match=env):
-        patches.omni_compile_recompile_limit()
 
 
 @pytest.fixture
@@ -211,7 +244,6 @@ def runner(monkeypatch):
     monkeypatch.setattr(patches, "_register_tpu_dynamo_backend", lambda: None)
     monkeypatch.setattr(patches, "_build_dit_ops_eagerly", lambda: None)
     monkeypatch.delenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, raising=False)
-    monkeypatch.delenv(patches.OMNI_COMPILE_RECOMPILE_LIMIT_ENV, raising=False)
     model = torch.nn.Linear(2, 2)
     return SimpleNamespace(
         pipeline=SimpleNamespace(transformer=model),
@@ -220,8 +252,15 @@ def runner(monkeypatch):
     )
 
 
-def test_compile_off_leaves_dynamo_config_untouched(monkeypatch, runner):
-    monkeypatch.setenv(patches.OMNI_COMPILE_RECOMPILE_LIMIT_ENV, "128")
+def _split_hook_patched():
+    return getattr(
+        sp_hooks.SequenceParallelSplitHook._prepare_sp_input,
+        patches._SP_SPLIT_CLONE_PATCHED,
+        False,
+    )
+
+
+def test_compile_off_leaves_dynamo_config_and_split_hook_untouched(monkeypatch, runner):
     for mode in (None, "0"):
         if mode is None:
             monkeypatch.delenv(patches.OMNI_COMPILE_ENV, raising=False)
@@ -232,29 +271,28 @@ def test_compile_off_leaves_dynamo_config_untouched(monkeypatch, runner):
             assert dynamo_config.recompile_limit == 8
             assert dynamo_config.accumulated_recompile_limit == 16
     runner.regionally_compile.assert_not_called()
+    assert not _split_hook_patched()
 
 
 @pytest.mark.parametrize("mode", ["regional", "full"])
 def test_compile_on_raises_dynamo_limits(monkeypatch, runner, mode):
+    limit = patches._DIT_RECOMPILE_LIMIT
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, mode)
     runner.pipeline.transformer.compile = MagicMock()
     with dynamo_config.patch(recompile_limit=8, accumulated_recompile_limit=16):
         patches.tpu_compile_transformer(runner, "transformer")
-        assert dynamo_config.recompile_limit == 64
-        assert dynamo_config.accumulated_recompile_limit == 64
+        assert dynamo_config.recompile_limit == limit
+        assert dynamo_config.accumulated_recompile_limit == limit
     with dynamo_config.patch(recompile_limit=8, accumulated_recompile_limit=256):
         patches.tpu_compile_transformer(runner, "transformer")
-        assert dynamo_config.recompile_limit == 64
+        assert dynamo_config.recompile_limit == limit
         assert dynamo_config.accumulated_recompile_limit == 256
     # Never lowers a larger limit the user set.
     with dynamo_config.patch(recompile_limit=100, accumulated_recompile_limit=256):
         patches.tpu_compile_transformer(runner, "transformer")
         assert dynamo_config.recompile_limit == 100
-
-
-# --------------------------------------------------------------------------
-# Regional compile without VLLM_OMNI_COMPILE_SPMD_SAFE
-# --------------------------------------------------------------------------
+    # Only regional compile clones at the split hook.
+    assert _split_hook_patched() is (mode == "regional")
 
 
 class _PromptBlock(torch.nn.Module):
@@ -270,56 +308,40 @@ class _PromptDiT(torch.nn.Module):
         self.blocks = torch.nn.ModuleList([_PromptBlock()])
 
 
-def _regional_compiles_per_length(monkeypatch, runner, rank):
-    """_compiles_per_length through tpu_compile_transformer's regional path."""
-    torch._dynamo.reset()
-    counter = CompileCounter()
-
-    def regionally_compile(model, **kwargs):
-        # vLLM-Omni's regionally_compile with a counting backend.
-        assert kwargs == {"backend": "tpu", "dynamic": False}
-        for block in model.blocks:
-            block.forward = torch.compile(block.forward, backend=counter, dynamic=False)
-        return model
-
-    monkeypatch.setattr(sys.modules[_RUNNER], "regionally_compile", regionally_compile)
-    model = _PromptDiT()
-    runner.pipeline.transformer = model
-    patches.tpu_compile_transformer(runner, "transformer")
-    block = model.blocks[0]
-    temb = torch.zeros(1, 1, _HIDDEN)
-    decisions = []
-    for length in _LENGTHS:
-        before = counter.frame_count
-        full = torch.randn(1, _SP * length, _HIDDEN)
-        block(hidden_states=full.chunk(_SP, dim=1)[rank], temb=temb)
-        for _ in range(_BLOCKS - 1):
-            block(hidden_states=torch.randn(1, length, _HIDDEN), temb=temb)
-        decisions.append(counter.frame_count - before)
-    return decisions
-
-
-def test_regional_without_spmd_safe_compiles_once_per_length_on_every_rank(
+def test_regional_compile_keeps_every_rank_at_one_compile_per_length(
     monkeypatch, runner
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
     assert not patches.omni_compile_spmd_safe()
     for rank in range(_SP):
-        # Rank 0's chunk view is fed canonical strides like the other ranks'.
-        decisions = _regional_compiles_per_length(monkeypatch, runner, rank)
+        torch._dynamo.reset()
+        counter = CompileCounter()
+
+        def regionally_compile(model, counter=counter, **kwargs):
+            # vLLM-Omni's regionally_compile with a counting backend.
+            assert kwargs == {"backend": "tpu", "dynamic": False}
+            for block in model.blocks:
+                block.forward = torch.compile(
+                    block.forward, backend=counter, dynamic=False
+                )
+            return model
+
+        monkeypatch.setattr(
+            sys.modules[_RUNNER], "regionally_compile", regionally_compile
+        )
+        model = _PromptDiT()
+        runner.pipeline.transformer = model
+        patches.tpu_compile_transformer(runner, "transformer")
+        assert _split_hook_patched()
+        block = model.blocks[0]
+        split = _split(monkeypatch, rank)
+        temb = torch.zeros(1, 1, _HIDDEN)
+        decisions = []
+        for length in _LENGTHS:
+            before = counter.frame_count
+            full = torch.randn(1, _SP * length, _HIDDEN)
+            block(hidden_states=split(full), temb=temb)
+            for _ in range(_BLOCKS - 1):
+                block(hidden_states=torch.randn(1, length, _HIDDEN), temb=temb)
+            decisions.append(counter.frame_count - before)
         assert decisions == [1] * len(_LENGTHS), rank
-
-
-# --------------------------------------------------------------------------
-# OmniTpuPlatform.supports_strided_sp_shards
-# --------------------------------------------------------------------------
-
-
-def test_supports_strided_sp_shards_follows_compile_mode(monkeypatch):
-    monkeypatch.delenv(patches.OMNI_COMPILE_ENV, raising=False)
-    assert OmniTpuPlatform.supports_strided_sp_shards() is True
-    monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "0")
-    assert OmniTpuPlatform.supports_strided_sp_shards() is True
-    for mode in ("regional", "full"):
-        monkeypatch.setenv(patches.OMNI_COMPILE_ENV, mode)
-        assert OmniTpuPlatform.supports_strided_sp_shards() is False

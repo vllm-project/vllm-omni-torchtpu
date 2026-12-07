@@ -28,6 +28,7 @@ Larger patches live in their own submodule of this package:
 """
 
 import contextvars
+import dataclasses
 import functools
 import os
 from functools import cache as run_once
@@ -78,12 +79,15 @@ _EXTRA_REPEATED_BLOCKS: dict[str, tuple[str, ...]] = {
     "FluxTransformer2DModel": ("FluxSingleTransformerBlock",),
 }
 # Dynamo recompile budget per compiled DiT block while VLLM_OMNI_COMPILE is
-# set: each new prompt length (text sequence length) is one more static-shape
-# specialization of the block.
-OMNI_COMPILE_RECOMPILE_LIMIT_ENV = "VLLM_OMNI_COMPILE_RECOMPILE_LIMIT"
-_DEFAULT_RECOMPILE_LIMIT = 64
-# torch._dynamo's own default recompile_limit.
-_MIN_RECOMPILE_LIMIT = 8
+# set. Each new prompt length (text sequence length) is one more static-shape
+# compile of the blocks: ~19.5 s once, versus ~0.64 s more per denoising step
+# if that length runs eager, so a compile pays for itself after ~30 steps at
+# that length (about one request). Dynamo's default of 8 lengths is too few for
+# a server that sees varied prompts; 64 caps the worst-case compile time at
+# ~21 min (64 x 19.5 s). Canonical split shards (_patch_sp_split_clone_shard)
+# keep every sequence-parallel rank's compile/eager decisions identical at any
+# limit, so this is a cost choice only.
+_DIT_RECOMPILE_LIMIT = 64
 
 
 def omni_compile_mode() -> str:
@@ -97,37 +101,12 @@ def omni_compile_mode() -> str:
     return (mode or "0").lower()
 
 
-def omni_compile_recompile_limit() -> int:
-    """The VLLM_OMNI_COMPILE_RECOMPILE_LIMIT value (default 64, at least 8)."""
-    raw = os.environ.get(OMNI_COMPILE_RECOMPILE_LIMIT_ENV, "").strip()
-    if not raw:
-        return _DEFAULT_RECOMPILE_LIMIT
-    try:
-        limit = int(raw)
-    except ValueError:
-        raise ValueError(
-            f"{OMNI_COMPILE_RECOMPILE_LIMIT_ENV} must be an integer, got {raw!r}."
-        ) from None
-    if limit < _MIN_RECOMPILE_LIMIT:
-        logger.warning(
-            "%s=%d is below %d; using %d.",
-            OMNI_COMPILE_RECOMPILE_LIMIT_ENV,
-            limit,
-            _MIN_RECOMPILE_LIMIT,
-            _MIN_RECOMPILE_LIMIT,
-        )
-        limit = _MIN_RECOMPILE_LIMIT
-    return limit
-
-
 def _raise_dynamo_recompile_limit() -> None:
-    # Every rank of a sequence-parallel group must make the same compile or
-    # eager-fallback decision per prompt length: a rank that hits Dynamo's
-    # recompile_limit runs eager while the others run compiled programs, and
-    # their collectives no longer match. Only raises, never lowers.
+    # Raise Dynamo's recompile budget to _DIT_RECOMPILE_LIMIT; never lowers a
+    # larger limit the user set.
     import torch._dynamo.config as dynamo_config
 
-    limit = max(dynamo_config.recompile_limit, omni_compile_recompile_limit())
+    limit = max(dynamo_config.recompile_limit, _DIT_RECOMPILE_LIMIT)
     dynamo_config.recompile_limit = limit
     if dynamo_config.accumulated_recompile_limit < limit:
         dynamo_config.accumulated_recompile_limit = limit
@@ -265,8 +244,8 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
             _ensure_extra_repeated_blocks(model)
             _wrap_spmd_safe_regions(model, spmd_regions)
             compiled_model = regionally_compile(model, **compile_kwargs)
-            # Every compiled block, spmd_safe or not; full mode has no shim.
-            _feed_offset0_inputs(model)
+            _feed_offset0_inputs(spmd_regions)
+            _patch_sp_split_clone_shard()
         setattr(runner.pipeline, attr_name, compiled_model)
     except Exception as e:
         _unwrap_regions(spmd_regions)
@@ -387,38 +366,19 @@ def _unwrap_regions(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> No
             block.__dict__.pop(attr, None)
 
 
-def _has_canonical_strides(x: torch.Tensor) -> bool:
-    # Not is_contiguous(): it ignores the stride of size-1 dims, so SP rank
-    # 0's chunk view (1, S/sp, D) with the full tensor's batch stride passes.
-    expected = 1
-    for size, stride in zip(reversed(x.shape), reversed(x.stride())):
-        if stride != expected:
-            return False
-        expected *= size
-    return True
-
-
-# TODO(vllm-omni#11701): drop _offset0_inputs once the
-# vllm-omni pin has OmniPlatform.supports_strided_sp_shards (the split hook
-# then hands out contiguous shards).
 def _offset0(x: Any) -> Any:
-    if not isinstance(x, torch.Tensor) or x.numel() == 0:
-        return x
-    if x.storage_offset() != 0 or not _has_canonical_strides(x):
+    if isinstance(x, torch.Tensor) and x.storage_offset() != 0:
         return x.clone(memory_format=torch.contiguous_format)
     return x
 
 
 def _offset0_inputs(fn: Any) -> Any:
-    """Call ``fn`` with tensors at storage offset 0 with canonical strides.
+    """Call ``fn`` with tensors that start at storage offset 0.
 
     vLLM-Omni's sequence-parallel split hook hands Wan rank-dependent
     ``Tensor.chunk`` views (storage offset ``rank * shard numel`` on ranks
     1..sp-1), and torch_tpu keys compiled executables on input storage
-    offsets. On rank 0 the view starts at offset 0 but keeps the full
-    tensor's batch stride, which Dynamo guards on (one extra
-    specialization per shape on rank 0 only). Fresh copies let every rank
-    run the same block program.
+    offsets. Fresh copies let every rank run the same block program.
     """
     from torch.utils import _pytree
 
@@ -430,33 +390,52 @@ def _offset0_inputs(fn: Any) -> Any:
     return wrapper
 
 
-def _regionally_compiled_blocks(model: torch.nn.Module) -> list[torch.nn.Module]:
-    # The blocks vLLM-Omni's regionally_compile selects: _repeated_blocks
-    # class names or <_layerwise_offload_blocks_attrs entry>.<index>.
-    from vllm_omni.diffusion.compile import _matches_repeated_block
-
-    repeated_blocks = list(getattr(model, "_repeated_blocks", None) or ())
-    if not repeated_blocks:
-        return []
-    block_attrs = list(getattr(model, "_layerwise_offload_blocks_attrs", None) or ())
-    return [
-        block
-        for name, block in model.named_modules()
-        if _matches_repeated_block(name, block, repeated_blocks, block_attrs)
-    ]
-
-
-def _feed_offset0_inputs(model: torch.nn.Module) -> None:
-    """Wrap every regionally compiled block's forward in ``_offset0_inputs``.
-
-    Applies with and without VLLM_OMNI_COMPILE_SPMD_SAFE: without it, the SP
-    rank-0 chunk view still reaches block 0 and costs rank 0 two Dynamo
-    entries per prompt length where the other ranks use one.
-    """
+def _feed_offset0_inputs(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> None:
     # Outside the compiled callable: Dynamo guards on the caller's tensors.
-    for block in _regionally_compiled_blocks(model):
-        attr = _region_forward_attr(block)
+    for block, attr, _, _ in regions:
         _set_region_forward(block, attr, _offset0_inputs(getattr(block, attr)))
+
+
+_SP_SPLIT_CLONE_PATCHED = "_tpu_sp_split_clone_shard_patched"
+
+
+# TODO(vllm-omni#11701): Remove once the vllm-omni pin lets the platform ask the
+# split hook for contiguous shards (OmniPlatform.supports_strided_sp_shards).
+def _patch_sp_split_clone_shard() -> None:
+    """Clone each sequence-parallel shard once, at the split hook.
+
+    vLLM-Omni's split hook hands each rank a ``Tensor.chunk`` view: storage
+    offset ``rank * shard numel`` on ranks 1..sp-1, and on rank 0 offset 0
+    but the full tensor's batch stride. torch_tpu keys compiled executables on
+    storage offsets and Dynamo guards on strides, so with views rank 0 takes
+    an extra specialization per prompt length and the ranks stop making the
+    same compile or eager-fallback decisions. Installed for regional DiT
+    compile only: every ``SequenceParallelInput`` is split with
+    ``clone_shard=True``, so the hook copies each shard (hidden states, RoPE
+    tables split on output, ``modulate_index``) once per forward and every
+    compiled block sees canonical tensors.
+    """
+    from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput
+    from vllm_omni.diffusion.hooks.sequence_parallel import SequenceParallelSplitHook
+
+    orig = SequenceParallelSplitHook._prepare_sp_input
+    if getattr(orig, _SP_SPLIT_CLONE_PATCHED, False):
+        return
+
+    @functools.wraps(orig)
+    def _prepare_sp_input(
+        self: Any, x: torch.Tensor, sp_input: Any, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        if isinstance(sp_input, SequenceParallelInput) and not sp_input.clone_shard:
+            sp_input = dataclasses.replace(sp_input, clone_shard=True)
+        return orig(self, x, sp_input, *args, **kwargs)
+
+    setattr(_prepare_sp_input, _SP_SPLIT_CLONE_PATCHED, True)
+    cast(Any, SequenceParallelSplitHook)._prepare_sp_input = _prepare_sp_input
+    logger.info(
+        "Applied TPU patch: clone sequence-parallel shards at the split hook "
+        "for regional DiT compile."
+    )
 
 
 _optimization_barrier: Any = None

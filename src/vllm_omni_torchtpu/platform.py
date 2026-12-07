@@ -188,14 +188,6 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         return dit_compile_gate_open()
 
     @classmethod
-    def supports_strided_sp_shards(cls) -> bool:
-        # Strided sequence-parallel shard views are fine in eager. With DiT
-        # compile on, ask the split hook for contiguous shards: Dynamo guards
-        # on input strides, and SP rank 0's chunk view keeps the full tensor's
-        # batch stride. Not called by the vllm-omni 0.32.0rc1 pin.
-        return omni_compile_mode() == "0"
-
-    @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
         return False
 

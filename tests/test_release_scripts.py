@@ -823,13 +823,17 @@ def test_bootstrap_skip_ci_marker_only_skips_non_nightly(
 ) -> None:
     calls: list[tuple[tuple[str, ...], str | None]] = []
     monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
-    monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: ["README.md"])
+    monkeypatch.setattr(
+        bootstrap,
+        "_changed_files",
+        lambda *a, **kw: ["src/vllm_omni_torchtpu/platform.py"],
+    )
 
     rc = bootstrap.run_bootstrap(
         env={
             "BUILDKITE_BRANCH": "releases/v0.34.0",
             "BUILDKITE_COMMIT": "abc1234",
-            "BUILDKITE_MESSAGE": "[Docs] Release 0.34.0 docs [skip ci]",
+            "BUILDKITE_MESSAGE": "[Omni] Release 0.34.0 fix [skip ci]",
             "BUILDKITE_SOURCE": "ui",
             "BUILDKITE_PULL_REQUEST": "false",
             "NIGHTLY": nightly,

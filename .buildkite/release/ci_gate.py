@@ -83,8 +83,7 @@ def check(sha: str, all_statuses: list[dict]) -> tuple[str | None, str | None]:
     if build is None:
         return None, (
             f"no {CONTEXT} build of {sha}. Run a full build first: "
-            f"vllm-omni-torchtpu-ci on this commit with NIGHTLY=1 "
-            f"(or the run-full-ci label on a PR)."
+            f"vllm-omni-torchtpu-ci on the release branch with NIGHTLY=1."
         )
     print(f"{CONTEXT}: {build['state']} ({build['target_url']})")
     if build["state"] != "success":

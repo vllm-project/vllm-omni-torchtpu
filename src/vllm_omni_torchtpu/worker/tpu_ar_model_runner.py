@@ -13,6 +13,7 @@
 # limitations under the License.
 """TPU model runner for autoregressive vLLM-Omni stages."""
 
+import time
 from typing import Any
 
 import torch
@@ -22,17 +23,39 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
     needs_omni_connector,
 )
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.mm_static_rows import (
+    MIN_MM_ROW_BUCKET,
+    gather_rows_padded,
+    mm_row_buckets,
+)
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+    audio_encoder_output_rows,
     maybe_patch_qwen3_omni_thinker,
 )
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
+
+logger = init_logger(__name__)
 
 # Model capability flags that ``GPUARModelRunner`` reads (through
 # ``_model_omni_flag``) to drive the per-step preprocess / postprocess hooks.
 # vLLM-Omni models set them in ``__init__``: the Qwen3-Omni thinker sets both
 # to False, the talker sets both to True.
 _UNSUPPORTED_HOOK_FLAGS = ("has_preprocess", "has_postprocess")
+
+
+def _static_merge_active() -> bool:
+    """Whether vllm-torchtpu's static ``_merge_multimodal_embeddings`` is installed.
+
+    Only the static merge tolerates padded multimodal rows: its gather index is
+    bounded by the number of multimodal positions, while upstream's
+    ``inputs_embeds[is_multimodal] = mm_embeds`` requires an exact row count.
+    """
+    import vllm.model_executor.models.utils as vllm_model_utils
+
+    return bool(getattr(vllm_model_utils, "_tpu_static_merge_mm_patch", False))
 
 
 class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
@@ -93,6 +116,134 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
                 "talker's multi-token prediction), which TPUARModelRunner does not "
                 "run yet."
             )
+
+    def _pad_mm_rows(self, mm_embeds: list[torch.Tensor]) -> torch.Tensor | None:
+        """Gather ``mm_embeds`` into one power-of-2 row bucket, or ``None``.
+
+        Only single-width embeddings at the model hidden size are padded (the
+        audio path). DeepStack vision embeddings (wider rows that are split
+        downstream) keep the upstream path.
+        """
+        if not mm_embeds or self.device.type != "tpu":
+            return None
+        hidden_size = self.model_config.get_hidden_size()
+        if any(e.shape[-1] != hidden_size for e in mm_embeds):
+            return None
+        return gather_rows_padded(mm_embeds)
+
+    def _gather_mm_embeddings(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Return the step's multimodal rows as one bucket-shaped tensor.
+
+        Upstream: ``GPUModelRunner._gather_mm_embeddings`` returns one row slice
+        per scheduled item, which ``TPUModelRunner.execute_model`` then
+        ``torch.cat``s; that graph's shape is the sum of the item lengths, so it
+        recompiled for every new mix of clips. Here the items are gathered into
+        a ``mm_row_bucket`` tensor whose leading rows are the real ones;
+        ``execute_model`` slices per chunk with host-side offsets, which only
+        ever reach those leading rows.
+        """
+        mm_embeds, is_mm_embed = super()._gather_mm_embeddings(*args, **kwargs)
+        if _static_merge_active():
+            packed = self._pad_mm_rows(list(mm_embeds))
+            if packed is not None:
+                return [packed], is_mm_embed
+        return mm_embeds, is_mm_embed
+
+    def _get_model_inputs(
+        self,
+        input_ids: torch.Tensor,
+        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Feed the static merge a bucket-shaped multimodal tensor.
+
+        ``execute_model`` hands over per-chunk row slices whose length is the
+        chunk's multimodal token count. The merge graph (prefix sum, gather,
+        ``where``) is keyed on that length, so it is first gathered into a
+        ``mm_row_bucket`` tensor: the merge then only sees
+        (token bucket, row bucket) shapes, all compiled in ``capture_model``.
+        """
+        if mm_embed_inputs is not None and _static_merge_active():
+            chunk_embeds, is_mm_embed = mm_embed_inputs
+            packed = self._pad_mm_rows(list(chunk_embeds))
+            if packed is not None:
+                mm_embed_inputs = ([packed], is_mm_embed)
+        return super()._get_model_inputs(input_ids, mm_embed_inputs)
+
+    def capture_model(self) -> None:
+        super().capture_model()
+        if (
+            self.enforce_eager
+            or not self.supports_mm_inputs
+            or self.device.type != "tpu"
+            or not _static_merge_active()
+        ):
+            return
+        self._precompile_mm_row_buckets()
+
+    @torch.no_grad()
+    def _precompile_mm_row_buckets(self) -> None:
+        """Compile every multimodal row-bucket graph before serving.
+
+        Covers, for each power-of-2 row bucket up to the largest token bucket:
+        packing audio-encoder outputs into a bucket (``_padded_audio_forward``),
+        ``execute_model``'s ``torch.cat`` of the packed tensor, re-gathering
+        per-chunk slices of it, combining items from several sources, and the
+        static merge for every token bucket.
+        """
+        start = time.perf_counter()
+        hidden_size = self.model_config.get_hidden_size()
+        dtype = self.model_config.dtype
+        token_buckets = sorted(n for n in self.num_tokens_paddings if n > 0)
+        row_buckets = mm_row_buckets(token_buckets[-1])
+        num_graphs = 0
+        last: torch.Tensor | None = None
+
+        def zeros(rows: int) -> torch.Tensor:
+            return torch.zeros((rows, hidden_size), dtype=dtype).to(self.device)
+
+        # Audio encoder bucket outputs -> packed valid spans.
+        for rows in audio_encoder_output_rows(self.get_model()):
+            source = zeros(rows)
+            for bucket in mm_row_buckets(rows):
+                last = gather_rows_padded([source[: min(rows, bucket)]])
+                num_graphs += 1
+        for bucket in row_buckets:
+            # execute_model's torch.cat of the packed tensor, then per-chunk
+            # re-gathers into every smaller-or-equal bucket.
+            flat = torch.cat([zeros(bucket)])
+            synchronize_tensors(flat, wait=False)
+            for chunk_bucket in row_buckets:
+                if chunk_bucket > bucket:
+                    break
+                last = gather_rows_padded([flat[:chunk_bucket]])
+                num_graphs += 1
+            # Items from two sources are combined with host-built masks.
+            last = gather_rows_padded([zeros(bucket)[:1], zeros(bucket)[1:]])
+            num_graphs += 1
+        # Static merge for every (token bucket, row bucket).
+        for num_tokens in token_buckets:
+            input_ids = torch.zeros((num_tokens,), dtype=torch.int32).to(self.device)
+            for bucket in row_buckets:
+                if bucket > max(num_tokens, MIN_MM_ROW_BUCKET):
+                    break
+                is_multimodal = torch.zeros((num_tokens,), dtype=torch.bool)
+                is_multimodal[: min(num_tokens, bucket)] = True
+                _, last = self._get_model_inputs(
+                    input_ids, ([zeros(bucket)], is_multimodal)
+                )
+                if last is not None:
+                    synchronize_tensors(last, wait=False)
+                num_graphs += 1
+        if last is not None:
+            synchronize_tensors(last)
+        logger.info(
+            "Precompiled %d multimodal row-bucket graphs in %.1f s (row buckets %s).",
+            num_graphs,
+            time.perf_counter() - start,
+            row_buckets,
+        )
 
     def forward_model(
         self,

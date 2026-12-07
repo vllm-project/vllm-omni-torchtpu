@@ -51,6 +51,8 @@ from vllm.utils.math_utils import cdiv
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.mm_static_rows import gather_rows_padded
+
 logger = init_logger(__name__)
 
 _QWEN3_OMNI_ARCHS = frozenset(
@@ -451,7 +453,32 @@ def _padded_audio_forward(
 
         outputs.extend(hidden_states[start:end] for start, end in valid_spans)
 
-    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+    if len(outputs) == 1:
+        return outputs[0]
+    if is_tpu:
+        # One host-indexed gather into a power-of-2 row bucket instead of a
+        # torch.cat whose shape depends on every clip's length (see
+        # mm_static_rows); the real rows are a leading view of it.
+        packed = gather_rows_padded(outputs)
+        if packed is not None:
+            return packed[: sum(int(o.shape[0]) for o in outputs)]
+    return torch.cat(outputs, dim=0)
+
+
+def audio_encoder_output_rows(model: torch.nn.Module) -> list[int]:
+    """Row counts of the static-bucket audio encoder outputs in ``model``.
+
+    These are the source shapes ``_padded_audio_forward`` gathers its valid
+    spans from: ``tokens_per_chunk * bucket`` for every ``_AUDIO_CHUNK_BUCKETS``
+    entry. Empty when ``model`` has no patched audio encoder.
+    """
+    for module in model.modules():
+        if type(module).forward is not _padded_audio_forward:
+            continue
+        window = torch.tensor([module.n_window * 2], dtype=torch.long)
+        tokens_per_chunk = int(module._get_cnn_output_lengths(window)[0].item())
+        return [tokens_per_chunk * bucket for bucket in _AUDIO_CHUNK_BUCKETS]
+    return []
 
 
 def _patch_audio_encoder(

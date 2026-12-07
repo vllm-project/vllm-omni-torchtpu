@@ -14,6 +14,7 @@
 """TPU platform plugin for vllm-omni."""
 
 import os
+from typing import Any
 
 import torch
 from torch_tpu._internal.utils import hardware
@@ -106,6 +107,16 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         worker_cls: str = super().get_diffusion_worker_cls()
         _patch_diffusion_worker_init_device()
         return worker_cls
+
+    @classmethod
+    def apply_diffusion_model_patches(
+        cls, model: torch.nn.Module, od_config: Any
+    ) -> None:
+        # Runs once per pipeline after vLLM-Omni builds it (registry
+        # initialize_model), like ROCm's AITER GroupNorm swap.
+        from vllm_omni_torchtpu.patches.vae_group_norm import install_vae_group_norm
+
+        install_vae_group_norm(model)
 
     @classmethod
     def set_device(cls, device: torch.device | int) -> None:

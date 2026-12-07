@@ -59,7 +59,6 @@ from vllm_omni_torchtpu.attention import (
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
-    _OMNIVOICE_COPY_AUDIO_PATCHED,
     _SDPA_FALLBACK_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
     _WAIT_DEVICE_READY_PATCHED,
@@ -68,7 +67,6 @@ from vllm_omni_torchtpu.patches import (
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
     _patch_ltx2_vocoder_cpu_init,
-    _patch_omnivoice_copy_audio_to_cpu,
     _patch_sdpa_fallback_dispatch,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
@@ -2967,46 +2965,9 @@ def test_general_plugin_patches_wait_device_ready(monkeypatch):
     )
 
 
-def _import_pipeline_omnivoice():
-    try:
-        from vllm_omni.diffusion.models.omnivoice import pipeline_omnivoice
-    except Exception as e:  # torchaudio/tokenizers may not load on every host
-        pytest.skip(f"OmniVoice pipeline unavailable: {e}")
-    return pipeline_omnivoice
-
-
-def test_omnivoice_copy_audio_to_cpu_is_synchronous_on_tpu(monkeypatch):
-    # OmniVoice's chunked decode copies each chunk on a side stream and calls
-    # audio.record_stream(copy_stream); TPU audio must take the synchronous
-    # copy_stream=None path instead. Other devices keep the side stream.
-    pipeline_omnivoice = _import_pipeline_omnivoice()
-    calls = []
-
-    def _fake_copy(audio, copy_stream):
-        calls.append((audio, copy_stream))
-        if copy_stream is not None:
-            audio.record_stream(copy_stream)
-        return "host-audio"
-
-    monkeypatch.setattr(pipeline_omnivoice, "_copy_audio_to_cpu", _fake_copy)
-    _patch_omnivoice_copy_audio_to_cpu()
-    patched = pipeline_omnivoice._copy_audio_to_cpu
-    assert getattr(patched, _OMNIVOICE_COPY_AUDIO_PATCHED, False)
-    _patch_omnivoice_copy_audio_to_cpu()
-    assert pipeline_omnivoice._copy_audio_to_cpu is patched
-
-    tpu = _StreamRecordingTensor("tpu")
-    other = _StreamRecordingTensor("cuda")
-    assert patched(tpu, "copy-stream") == "host-audio"
-    assert patched(other, "copy-stream") == "host-audio"
-    assert calls == [(tpu, None), (other, "copy-stream")]
-    assert other.recorded_streams == ["copy-stream"]
-
-
-def test_omnivoice_copy_audio_to_cpu_cpu_tensor_unchanged():
-    # The real upstream function returns CPU audio as is; the patch must not
-    # change that.
-    pipeline_omnivoice = _import_pipeline_omnivoice()
-    _patch_omnivoice_copy_audio_to_cpu()
-    audio = torch.randn(1, 8)
-    assert pipeline_omnivoice._copy_audio_to_cpu(audio, None) is audio
+def test_tpu_reports_no_pinned_memory():
+    # OmniVoice's chunked decode creates its side copy stream, and calls the
+    # Tensor.record_stream that torch_tpu lacks, only when
+    # is_pin_memory_available(). TPU must keep reporting False so that
+    # _copy_audio_to_cpu stays on its synchronous path without a TPU patch.
+    assert TpuPlatform.is_pin_memory_available() is False

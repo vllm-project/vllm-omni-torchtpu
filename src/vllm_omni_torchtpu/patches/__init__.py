@@ -23,9 +23,6 @@ before startup warmup also run from the vllm_omni.general_plugins entry point
 (apply_omni_general_plugin_patches).
 
 Larger patches live in their own submodule of this package:
-- Patches for autoregressive stages served by TPUARWorker, one submodule per
-  model, applied from TPUARModelRunner.load_model() until Omni patches are
-  unified with patch_registry.py (tracked in #1862); see qwen3omni_thinker.py.
 - Process-wide library patches named by what they patch, applied from
   apply_omni_tpu_patches(); see safetensors_load.py.
 """
@@ -103,7 +100,6 @@ def apply_omni_model_specific_patches() -> None:
     _patch_diffusion_worker_d2h_stream()
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
-    _patch_omnivoice_copy_audio_to_cpu()
     _patch_wan_fused_qk_norm_rope()
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
@@ -124,7 +120,6 @@ def apply_omni_general_plugin_patches() -> None:
     """
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
-    _patch_omnivoice_copy_audio_to_cpu()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -305,9 +300,11 @@ class _CurrentDeviceWorkerProxy:
 _WARMUP_SYNC_PATCHED = "_tpu_warmup_sync_patched"
 
 
-# TODO(vllm-omni#9462): Remove once vLLM-Omni synchronizes the device at the
-# end of its startup warmup (e.g.
-# self.executor.collective_rpc("synchronize_device") in _dummy_run).
+# TODO(vllm-omni#11771): Remove once vLLM-Omni synchronizes every worker at
+# the end of its startup warmup (e.g. self.collective_rpc("synchronize_device")
+# after _dummy_run in DiffusionEngine.run_startup_warmup; still missing in
+# 0.34.0): https://github.com/vllm-project/vllm-omni/issues/11771
+# The earlier upstream fix, vllm-omni#9462, closed unmerged.
 def _patch_diffusion_startup_warmup_sync() -> None:
     """Synchronize every worker's device after vLLM-Omni's diffusion startup warmup.
 
@@ -385,52 +382,6 @@ def _patch_diffusion_output_wait_device_ready() -> None:
         "Applied TPU patch: no record_stream on TPU tensors in "
         "DiffusionOutput._wait_device_ready."
     )
-
-
-_OMNIVOICE_COPY_AUDIO_PATCHED = "_tpu_omnivoice_copy_audio_patched"
-
-
-def _patch_omnivoice_copy_audio_to_cpu() -> None:
-    # -------------------------------------------------------------------------
-    # TODO(vllm-omni#11718): Remove once vLLM-Omni's OmniVoice pipeline stops
-    # calling Tensor.record_stream in _copy_audio_to_cpu, or torch_tpu
-    # implements aten::record_stream.
-    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
-    # (it adds a third `pending` argument to _copy_audio_to_cpu, so this
-    # two-argument wrapper must be removed when the pin includes it).
-    #
-    # Problem: For chunked (long) texts, OmniVoicePipeline._decode_chunk copies
-    #   each audio chunk to the host through _copy_audio_to_cpu
-    #   (diffusion/models/omnivoice/pipeline_omnivoice.py). When pinned memory
-    #   is available, it copies on a side stream and calls
-    #   audio.record_stream(copy_stream), which torch_tpu does not implement.
-    # Fix: send TPU audio through the function's synchronous path
-    #   (copy_stream=None -> audio.detach().cpu()). _decode_chunk resolves the
-    #   function as a module global at call time, so replacing the module
-    #   attribute covers it.
-    # Effect: chunked OmniVoice requests decode on TPU. Non-TPU audio keeps the
-    #   upstream side-stream copy.
-    # -------------------------------------------------------------------------
-    try:
-        from vllm_omni.diffusion.models.omnivoice import pipeline_omnivoice
-    except (ImportError, OSError) as e:
-        # Optional audio deps (torchaudio, tokenizers); this patch must never
-        # stop the patches applied after it.
-        logger.debug("Skipping OmniVoice audio copy patch: %s", e)
-        return
-
-    orig_copy_audio_to_cpu = pipeline_omnivoice._copy_audio_to_cpu
-    if getattr(orig_copy_audio_to_cpu, _OMNIVOICE_COPY_AUDIO_PATCHED, False):
-        return
-
-    def _tpu_copy_audio_to_cpu(audio: torch.Tensor, copy_stream: Any) -> torch.Tensor:
-        if audio.device.type == "tpu":
-            return orig_copy_audio_to_cpu(audio, None)
-        return orig_copy_audio_to_cpu(audio, copy_stream)
-
-    setattr(_tpu_copy_audio_to_cpu, _OMNIVOICE_COPY_AUDIO_PATCHED, True)
-    pipeline_omnivoice._copy_audio_to_cpu = _tpu_copy_audio_to_cpu
-    logger.info("Applied TPU patch: synchronous OmniVoice audio copy on TPU.")
 
 
 def _patch_wan_fused_qk_norm_rope() -> None:

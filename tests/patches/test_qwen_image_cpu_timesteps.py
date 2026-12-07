@@ -365,113 +365,148 @@ def test_idempotent_single_wrap_and_single_log(
         assert inspect.signature(wrapped) == inspect.signature(orig)
 
 
-def test_signature_drift_warns_and_skips_only_drifted_module(
+def _renamed_device(scheduler, num_inference_steps=None, target_device=None):
+    return (scheduler, num_inference_steps, target_device)
+
+
+def _too_few_params(scheduler, num_inference_steps=None):
+    return (scheduler, num_inference_steps)
+
+
+def _kwonly_device(scheduler, num_inference_steps=None, *, device=None):
+    return (scheduler, num_inference_steps, device)
+
+
+def _positional_only_device(scheduler, num_inference_steps=None, device=None, /):
+    return (scheduler, num_inference_steps, device)
+
+
+@pytest.mark.parametrize(
+    ("mod", "drifted"),
+    [
+        (pipeline_qwen_image, _renamed_device),
+        (pipeline_qwen_image_edit, _too_few_params),
+        (pipeline_qwen_image_edit_plus, _kwonly_device),
+        (pipeline_qwen_image_layered, _positional_only_device),
+    ],
+    ids=[
+        "base-renamed-device",
+        "edit-too-few-params",
+        "edit_plus-kwonly-device",
+        "layered-positional-only-device",
+    ],
+)
+def test_signature_drift_raises(
     monkeypatch: pytest.MonkeyPatch,
     upstream_retrieve_timesteps: None,
+    mod: ModuleType,
+    drifted: Any,
 ) -> None:
     del upstream_retrieve_timesteps
     infos, warnings = _capture_logs(monkeypatch)
+    monkeypatch.setattr(mod, "retrieve_timesteps", drifted)
+    params = tuple(inspect.signature(drifted).parameters)
 
-    def _renamed_device(scheduler, num_inference_steps=None, target_device=None):
-        return (scheduler, num_inference_steps, target_device)
+    with pytest.raises(RuntimeError) as exc_info:
+        qwen_image_patches._patch_qwen_image_cpu_timesteps()
 
-    def _too_few_params(scheduler, num_inference_steps=None):
-        return (scheduler, num_inference_steps)
-
-    def _kwonly_device(scheduler, num_inference_steps=None, *, device=None):
-        return (scheduler, num_inference_steps, device)
-
-    monkeypatch.setattr(pipeline_qwen_image, "retrieve_timesteps", _renamed_device)
-    monkeypatch.setattr(pipeline_qwen_image_edit, "retrieve_timesteps", _too_few_params)
-    monkeypatch.setattr(
-        pipeline_qwen_image_edit_plus, "retrieve_timesteps", _kwonly_device
+    assert str(exc_info.value) == (
+        f"{mod.__name__}.retrieve_timesteps signature drifted "
+        f"(params={params}, expected 'device' at index 2 as a "
+        "positional-or-keyword parameter); cannot keep Qwen-Image scheduler "
+        "timesteps on the host."
     )
-
-    qwen_image_patches._patch_qwen_image_cpu_timesteps()
-
-    assert pipeline_qwen_image.retrieve_timesteps is _renamed_device
-    assert pipeline_qwen_image_edit.retrieve_timesteps is _too_few_params
-    assert pipeline_qwen_image_edit_plus.retrieve_timesteps is _kwonly_device
-    assert getattr(
-        pipeline_qwen_image_layered.retrieve_timesteps,
-        qwen_image_patches._QWEN_IMAGE_CPU_TIMESTEPS_PATCHED,
-        False,
-    )
-    assert len(warnings) == 3
-    for w in warnings:
-        assert w.startswith("Skipping TPU patch _patch_qwen_image_cpu_timesteps: ")
-        assert "signature drifted" in w
-    assert infos == ["Applied TPU patch: Qwen-Image CPU timesteps (1 pipeline)."]
+    assert mod.retrieve_timesteps is drifted
+    assert warnings == []
+    assert infos == []
 
 
-def test_import_error_and_non_callable_warn_and_skip(
+@pytest.mark.parametrize("missing_kind", ["none", "deleted", "non_callable"])
+@pytest.mark.parametrize(
+    "mod", _PIPELINE_MODULES, ids=["base", "edit", "edit_plus", "layered"]
+)
+def test_missing_or_non_callable_retrieve_timesteps_raises(
     monkeypatch: pytest.MonkeyPatch,
     upstream_retrieve_timesteps: None,
+    mod: ModuleType,
+    missing_kind: str,
+) -> None:
+    del upstream_retrieve_timesteps
+    infos, warnings = _capture_logs(monkeypatch)
+    replacement: Any = None
+    if missing_kind == "deleted":
+        monkeypatch.delattr(mod, "retrieve_timesteps")
+    else:
+        replacement = None if missing_kind == "none" else object()
+        monkeypatch.setattr(mod, "retrieve_timesteps", replacement)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        qwen_image_patches._patch_qwen_image_cpu_timesteps()
+
+    assert str(exc_info.value) == (
+        f"{mod.__name__} has no callable retrieve_timesteps; cannot keep "
+        "Qwen-Image scheduler timesteps on the host."
+    )
+    if missing_kind == "deleted":
+        assert not hasattr(mod, "retrieve_timesteps")
+    else:
+        assert mod.retrieve_timesteps is replacement
+    assert warnings == []
+    assert infos == []
+
+
+@pytest.mark.parametrize("signature_error", [ValueError, TypeError])
+def test_import_error_and_uninspectable_signature_warn_and_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    upstream_retrieve_timesteps: None,
+    signature_error: type[Exception],
 ) -> None:
     del upstream_retrieve_timesteps
     infos, warnings = _capture_logs(monkeypatch)
 
     real_import = importlib.import_module
-    missing_mod = "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_layered"
+    missing_mod = pipeline_qwen_image_layered.__name__
 
     def _failing_import(name: str, package: str | None = None) -> ModuleType:
         if name == missing_mod:
             raise ImportError("simulated missing pipeline")
         return real_import(name, package)
 
-    monkeypatch.setattr(importlib, "import_module", _failing_import)
-    monkeypatch.setattr(pipeline_qwen_image, "retrieve_timesteps", None)
+    def _uninspectable(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("must not be called")
 
     real_signature = inspect.signature
-    uninspectable = _UPSTREAM_RETRIEVE_TIMESTEPS[pipeline_qwen_image_edit]
 
     def _failing_signature(obj: Any, *args: Any, **kwargs: Any) -> inspect.Signature:
-        if obj is uninspectable:
-            raise ValueError("simulated uninspectable callable")
+        if obj is _uninspectable:
+            raise signature_error("simulated uninspectable callable")
         return real_signature(obj, *args, **kwargs)
 
-    # Give edit_plus a distinct valid callable so only edit hits signature error.
-    def _valid_edit_plus(
-        scheduler,
-        num_inference_steps=None,
-        device=None,
-        timesteps=None,
-        sigmas=None,
-        **kwargs,
-    ):
-        return (scheduler, num_inference_steps, device, timesteps, sigmas, kwargs)
-
-    monkeypatch.setattr(
-        pipeline_qwen_image_edit_plus, "retrieve_timesteps", _valid_edit_plus
-    )
+    monkeypatch.setattr(importlib, "import_module", _failing_import)
+    monkeypatch.setattr(pipeline_qwen_image_edit, "retrieve_timesteps", _uninspectable)
     monkeypatch.setattr(inspect, "signature", _failing_signature)
 
     qwen_image_patches._patch_qwen_image_cpu_timesteps()
 
-    assert pipeline_qwen_image.retrieve_timesteps is None
-    assert pipeline_qwen_image_edit.retrieve_timesteps is uninspectable
-    assert getattr(
-        pipeline_qwen_image_edit_plus.retrieve_timesteps,
-        qwen_image_patches._QWEN_IMAGE_CPU_TIMESTEPS_PATCHED,
-        False,
+    assert pipeline_qwen_image_edit.retrieve_timesteps is _uninspectable
+    assert (
+        pipeline_qwen_image_layered.retrieve_timesteps
+        is _UPSTREAM_RETRIEVE_TIMESTEPS[pipeline_qwen_image_layered]
     )
-    assert len(warnings) == 3
-    assert any(
-        w.startswith("Skipping TPU patch _patch_qwen_image_cpu_timesteps: ")
-        and "no callable retrieve_timesteps" in w
-        for w in warnings
-    )
-    assert any(
-        w.startswith("Skipping TPU patch _patch_qwen_image_cpu_timesteps: ")
-        and "could not inspect" in w
-        for w in warnings
-    )
-    assert any(
-        w.startswith("Skipping TPU patch _patch_qwen_image_cpu_timesteps: ")
-        and "simulated missing pipeline" in w
-        for w in warnings
-    )
-    assert infos == ["Applied TPU patch: Qwen-Image CPU timesteps (1 pipeline)."]
+    for mod in (pipeline_qwen_image, pipeline_qwen_image_edit_plus):
+        wrapped = mod.retrieve_timesteps
+        assert getattr(
+            wrapped, qwen_image_patches._QWEN_IMAGE_CPU_TIMESTEPS_PATCHED, False
+        )
+        assert wrapped.__wrapped__ is _UPSTREAM_RETRIEVE_TIMESTEPS[mod]
+
+    prefix = "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
+    assert warnings == [
+        f"{prefix}could not inspect {pipeline_qwen_image_edit.__name__}"
+        ".retrieve_timesteps (simulated uninspectable callable).",
+        f"{prefix}could not import {missing_mod} (simulated missing pipeline).",
+    ]
+    assert infos == ["Applied TPU patch: Qwen-Image CPU timesteps (2 pipelines)."]
 
 
 def test_all_modules_skipped_logs_no_applied_info(

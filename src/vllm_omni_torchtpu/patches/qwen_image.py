@@ -305,6 +305,11 @@ def _patch_qwen_image_cpu_timesteps() -> None:
     # Scope: pipeline_qwen_image, pipeline_qwen_image_edit,
     #   pipeline_qwen_image_edit_plus (own imported binding), and
     #   pipeline_qwen_image_layered.
+    # Drift: A missing/non-callable retrieve_timesteps or a signature without
+    #   `device` as the 3rd positional-or-keyword parameter raises, since
+    #   silently skipping would bring back the OOM. A pipeline module that
+    #   fails to import or a signature that cannot be inspected only warns, so
+    #   unrelated models are not blocked.
     # -------------------------------------------------------------------------
     import inspect
 
@@ -324,12 +329,10 @@ def _patch_qwen_image_cpu_timesteps() -> None:
 
         orig = getattr(mod, "retrieve_timesteps", None)
         if not callable(orig):
-            logger.warning(
-                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
-                "%s has no callable retrieve_timesteps.",
-                mod_name,
+            raise RuntimeError(
+                f"{mod_name} has no callable retrieve_timesteps; cannot keep "
+                "Qwen-Image scheduler timesteps on the host."
             )
-            continue
 
         if getattr(orig, _QWEN_IMAGE_CPU_TIMESTEPS_PATCHED, False):
             patched_count += 1
@@ -351,14 +354,12 @@ def _patch_qwen_image_cpu_timesteps() -> None:
             or params[2].name != "device"
             or params[2].kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD
         ):
-            logger.warning(
-                "Skipping TPU patch _patch_qwen_image_cpu_timesteps: "
-                "%s.retrieve_timesteps signature drifted "
-                "(params=%s, expected 'device' at index 2).",
-                mod_name,
-                tuple(p.name for p in params),
+            raise RuntimeError(
+                f"{mod_name}.retrieve_timesteps signature drifted "
+                f"(params={tuple(p.name for p in params)}, expected 'device' "
+                "at index 2 as a positional-or-keyword parameter); cannot keep "
+                "Qwen-Image scheduler timesteps on the host."
             )
-            continue
 
         mod.retrieve_timesteps = _wrap_cpu_retrieve_timesteps(orig)
         newly_patched += 1

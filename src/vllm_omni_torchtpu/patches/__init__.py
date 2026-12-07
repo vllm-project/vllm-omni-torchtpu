@@ -110,6 +110,8 @@ def _raise_dynamo_recompile_limit() -> None:
     dynamo_config.recompile_limit = limit
     if dynamo_config.accumulated_recompile_limit < limit:
         dynamo_config.accumulated_recompile_limit = limit
+
+
 def set_compile_cache_tag(tag: str, prefix: str | None = None) -> None:
     """Add ``tag`` to torch.compiler.config.cache_key_tag ('|'-joined).
 

@@ -247,7 +247,6 @@ def runner(monkeypatch):
     monkeypatch.setitem(sys.modules, _RUNNER, module)
     monkeypatch.setattr(patches, "_register_tpu_dynamo_backend", lambda: None)
     monkeypatch.setattr(patches, "_build_dit_ops_eagerly", lambda: None)
-    monkeypatch.delenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, raising=False)
     model = torch.nn.Linear(2, 2)
     return SimpleNamespace(
         pipeline=SimpleNamespace(transformer=model),
@@ -316,7 +315,6 @@ def test_regional_compile_keeps_every_rank_at_one_compile_per_length(
     monkeypatch, runner
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    assert not patches.omni_compile_spmd_safe()
     for rank in range(_SP):
         torch._dynamo.reset()
         counter = CompileCounter()

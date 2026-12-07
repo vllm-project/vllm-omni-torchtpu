@@ -113,6 +113,9 @@ def _compiler_flags_tag() -> str:
     from vllm_torchtpu.compilation.tpu_compiler import _NATIVE_TPU_COMPILE_ENV_VARS
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
+    # TODO: Call a shared toolchain-hash helper from vllm_torchtpu once core
+    # exposes the toolchain half of compute_tpu_compilation_hash, so these
+    # factors cannot drift from core's list.
     # The compiler builds and the native flags read when torch_tpu compiles a
     # graph (the same factors the LLM compile hash uses), plus the chip and
     # topology; persisted executables built under other values are stale.

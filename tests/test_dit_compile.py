@@ -256,9 +256,10 @@ def test_patch_is_idempotent(monkeypatch, runner_module):
 # --------------------------------------------------------------------------
 
 
-def test_regional_compile_uses_tpu_backend(monkeypatch, runner_module):
+def test_regional_compile_uses_tpu_backend(
+    monkeypatch, runner_module, spmd_util, cache_tag
+):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.delenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, raising=False)
     patches._patch_dit_compile()
     model = _dit_cls("FluxTransformer2DModel")()
     model.compile = MagicMock()
@@ -283,7 +284,9 @@ def test_full_compile_uses_tpu_backend(monkeypatch, runner_module):
     runner_module.regionally_compile.assert_not_called()
 
 
-def test_regional_compile_passes_kwargs_to_torch_compile(monkeypatch, runner_module):
+def test_regional_compile_passes_kwargs_to_torch_compile(
+    monkeypatch, runner_module, spmd_util, cache_tag
+):
     # The kwargs reach torch.compile (mocked) through regionally_compile.
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
     compile_calls = []
@@ -311,7 +314,6 @@ def test_compile_failure_keeps_eager_model(
     monkeypatch, runner_module, spmd_util, cache_tag
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
     runner_module.regionally_compile = MagicMock(side_effect=RuntimeError("boom"))
     model = _dit_cls("WanTransformer3DModel")()
     pipeline = _pipeline(model)
@@ -329,7 +331,6 @@ def test_spmd_safe_midway_failure_restores_partial_state(
     monkeypatch, runner_module, spmd_util, cache_tag
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
 
     class FluxTransformerBlock(_Block):
         pass
@@ -404,7 +405,6 @@ def test_spmd_safe_wraps_allow_listed_wan_blocks(
     monkeypatch, runner_module, spmd_util, cache_tag
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
     model = _dit_cls("WanTransformer3DModel")(n_blocks=3)
     _compile_regional(runner_module, model)
     assert spmd_util.spmd_safe.call_count == 3
@@ -428,7 +428,6 @@ def test_spmd_safe_wraps_hook_registry_original_forward(
     monkeypatch, runner_module, spmd_util, cache_tag
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
     model = _dit_cls("WanTransformer3DModel")(n_blocks=1)
     block = model.blocks[0]
     original = block.forward
@@ -461,7 +460,6 @@ def test_spmd_safe_wraps_allow_listed_models(
     monkeypatch, runner_module, spmd_util, cache_tag, model_cls
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
     model = _dit_cls(model_cls)(n_blocks=2)
     _compile_regional(runner_module, model)
     assert spmd_util.spmd_safe.call_count == 2
@@ -475,7 +473,6 @@ def test_flux_regional_compile_includes_single_transformer_blocks(
     monkeypatch, runner_module, spmd_util, cache_tag
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
 
     class FluxTransformerBlock(_Block):
         pass
@@ -610,7 +607,6 @@ def test_spmd_safe_only_for_allow_listed_models(
     monkeypatch, runner_module, spmd_util, cache_tag, model_cls
 ):
     monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, "1")
     model = _dit_cls(model_cls)()
     _compile_regional(runner_module, model)
     spmd_util.spmd_safe.assert_not_called()
@@ -621,12 +617,8 @@ def test_spmd_safe_only_for_allow_listed_models(
     assert model.blocks[0].seen_offsets == [12]
 
 
-@pytest.mark.parametrize("mode, spmd", [("regional", "0"), ("full", "1")])
-def test_spmd_safe_off_without_flag_or_for_full(
-    monkeypatch, runner_module, spmd_util, cache_tag, mode, spmd
-):
-    monkeypatch.setenv(patches.OMNI_COMPILE_ENV, mode)
-    monkeypatch.setenv(patches.OMNI_COMPILE_SPMD_SAFE_ENV, spmd)
+def test_spmd_safe_off_for_full(monkeypatch, runner_module, spmd_util, cache_tag):
+    monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "full")
     model = _dit_cls("WanTransformer3DModel")()
     model.compile = MagicMock()
     _compile_regional(runner_module, model)

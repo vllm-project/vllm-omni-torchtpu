@@ -34,7 +34,7 @@ from functools import cache as run_once
 from typing import Any, cast
 
 import torch
-from vllm_torchtpu.envs import env_bool, env_with_choices
+from vllm_torchtpu.envs import env_with_choices
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
@@ -58,9 +58,6 @@ logger = init_logger(__name__)
 # Opt-in DiT torch.compile with the torch_tpu "tpu" dynamo backend:
 # "0" (default, eager), "regional" (each repeated block) or "full" (whole DiT).
 OMNI_COMPILE_ENV = "VLLM_OMNI_COMPILE"
-# Opt-in: run each regionally compiled block as one torch_tpu SPMD-safe region,
-# so its sequence-parallel collectives stay inside the compiled program.
-OMNI_COMPILE_SPMD_SAFE_ENV = "VLLM_OMNI_COMPILE_SPMD_SAFE"
 SPMD_SAFE_CACHE_TAG = "spmd-safe-regions-v1"
 # DiTs whose repeated blocks issue the same TPU ops and collectives, in the
 # same order and with the same shapes, on every TP or sequence-parallel rank.
@@ -89,10 +86,6 @@ def omni_compile_mode() -> str:
         case_sensitive=False,
     )()
     return (mode or "0").lower()
-
-
-def omni_compile_spmd_safe() -> bool:
-    return env_bool(OMNI_COMPILE_SPMD_SAFE_ENV, False)()
 
 
 def set_compile_cache_tag(tag: str, prefix: str | None = None) -> None:
@@ -221,12 +214,6 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
     orig_repeated_blocks = model.__dict__.get("_repeated_blocks")
     try:
         if mode == "full":
-            if omni_compile_spmd_safe():
-                logger.warning_once(
-                    "%s=1 applies to regional compile only; ignored for %s=full.",
-                    OMNI_COMPILE_SPMD_SAFE_ENV,
-                    OMNI_COMPILE_ENV,
-                )
             model.compile(**compile_kwargs)
             compiled_model = model
         else:
@@ -309,16 +296,8 @@ def _wrap_spmd_safe_regions(
     Returns (block, attribute, had instance attribute, original) entries.
     """
     wrapped = out if out is not None else []
-    if not omni_compile_spmd_safe():
-        return wrapped
     model_cls = type(model).__name__
     if model_cls not in _SPMD_SAFE_DIT_CLASSES:
-        logger.warning_once(
-            "%s=1 is ignored for %s: only %s are allow-listed.",
-            OMNI_COMPILE_SPMD_SAFE_ENV,
-            model_cls,
-            sorted(_SPMD_SAFE_DIT_CLASSES),
-        )
         return wrapped
     repeated_blocks = set(getattr(model, "_repeated_blocks", None) or ())
     if not repeated_blocks:

@@ -42,6 +42,12 @@ dependencies = [
     "torchaudio==2.11.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/vllm-project/vllm-omni-torchtpu"
+Repository = "https://github.com/vllm-project/vllm-omni-torchtpu"
+Documentation = "https://github.com/vllm-project/vllm-omni-torchtpu/tree/main/docs"
+Issues = "https://github.com/vllm-project/vllm-omni-torchtpu/issues"
+
 # vLLM's own platform comes from vllm-torchtpu-core's `torchtpu` entry under
 # `vllm.platform_plugins`; this package registers no vLLM platform plugin.
 # Both vLLM and vllm-omni filter every plugin group by entry-point name via

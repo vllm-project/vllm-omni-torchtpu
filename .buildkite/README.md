@@ -20,7 +20,8 @@ steps:
 ```
 
 `bootstrap.py` skips builds when a commit message contains `[skip ci]` or
-`[ci skip]`, or when a change touches only documentation files.
+`[ci skip]`, or when a change touches only documentation files (unless
+`NIGHTLY=1` or the `run-full-ci` PR label is set).
 
 ## Pipeline Steps (`pipeline.yml`)
 

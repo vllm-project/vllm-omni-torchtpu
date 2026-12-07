@@ -22,14 +22,15 @@ pytest tests -sv --timeout=1800 -m 'not multichip'
 pytest tests -sv --timeout=1800 -m 'multichip'
 
 # CPU checks (no TPU required)
-pytest tests/test_packaging.py
+pytest tests/test_packaging.py tests/test_release_scripts.py
 pytest tests --collect-only -q
 ```
 
 `tests/conftest.py` also sets the `VLLM_PLUGINS` default automatically
-before `pytest` imports `vllm`. Apart from `tests/test_packaging.py`, the
-tests in [`tests/`](../tests/) call `torch.accelerator.synchronize()`
-during fixture setup and require TPU hardware to execute.
+before `pytest` imports `vllm`. Apart from `tests/test_packaging.py` and
+`tests/test_release_scripts.py`, the tests in [`tests/`](../tests/) call
+`torch.accelerator.synchronize()` during fixture setup and require TPU hardware
+to execute.
 
 The FLUX and Qwen-Image tests compare outputs against golden files under
 `$HF_HOME/golden`. Upstream CI stages those files from

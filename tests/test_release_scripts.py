@@ -54,6 +54,12 @@ plan_publish = _load(_BUILDKITE / "release/plan_publish.py")
 wheel_utils = _load(_BUILDKITE / "scripts/wheel_utils.py")
 check_prod_deps = _load(_DOCKER / "check_prod_deps.py")
 
+# bootstrap.py imports its sibling module by plain name.
+sys.modules["cap_pr_tpu_concurrency"] = _load(
+    _BUILDKITE / "scripts/cap_pr_tpu_concurrency.py"
+)
+bootstrap = _load(_BUILDKITE / "scripts/bootstrap.py")
+
 
 # The tests/conftest.py autouse fixtures touch the TPU and vllm_torchtpu;
 # these tests are pure CPU, so override them with no-ops.
@@ -738,3 +744,100 @@ def test_release_and_nightly_scripts_do_not_reinstall_core_from_git() -> None:
         "reinstalls\n`vllm-torchtpu-core` at the `vllm-torchtpu` `main`" not in readme
     )
     assert "/workspace/vllm-torchtpu/src:/workspace/vllm-torchtpu" in dockerfile
+
+
+# --- bootstrap.py -------------------------------------------------------------
+
+
+def _fake_agent_recorder(
+    calls: list[tuple[tuple[str, ...], str | None]],
+):
+    def _agent(
+        *args: str,
+        input_text: str | None = None,
+        check: bool = True,
+        env: object = None,
+        cwd: object = None,
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((args, input_text))
+        return subprocess.CompletedProcess(
+            args=["buildkite-agent", *args], returncode=0, stdout="", stderr=""
+        )
+
+    return _agent
+
+
+def test_bootstrap_skips_docs_only_on_normal_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
+    monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: ["README.md"])
+
+    rc = bootstrap.run_bootstrap(
+        env={
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_COMMIT": "abc1234",
+            "BUILDKITE_MESSAGE": "[Docs] Update README",
+            "BUILDKITE_SOURCE": "webhook",
+            "BUILDKITE_PULL_REQUEST": "false",
+        }
+    )
+
+    assert rc == 0
+    assert not any(args[:2] == ("pipeline", "upload") for args, _ in calls)
+
+
+def test_bootstrap_runs_nightly_on_docs_only_release_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
+    monkeypatch.setattr(
+        bootstrap,
+        "_changed_files",
+        lambda *a, **kw: ["README.md", "docs/installation.md"],
+    )
+
+    rc = bootstrap.run_bootstrap(
+        env={
+            "BUILDKITE_BRANCH": "releases/v0.34.0",
+            "BUILDKITE_COMMIT": "abc1234",
+            "BUILDKITE_MESSAGE": "[Docs] Release 0.34.0 docs",
+            "BUILDKITE_SOURCE": "ui",
+            "BUILDKITE_PULL_REQUEST": "false",
+            "NIGHTLY": "1",
+        }
+    )
+
+    assert rc == 0
+    uploads = [payload for args, payload in calls if args[:2] == ("pipeline", "upload")]
+    assert len(uploads) == 1, "NIGHTLY=1 build must upload the pipeline"
+    assert uploads[0] is not None
+    assert 'build.env("NIGHTLY")' not in uploads[0], "NIGHTLY was not substituted"
+
+
+def test_bootstrap_runs_full_ci_pr_on_docs_only_diff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
+    monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: ["README.md"])
+
+    rc = bootstrap.run_bootstrap(
+        env={
+            "BUILDKITE_BRANCH": "mehdy/release-docs",
+            "BUILDKITE_COMMIT": "abc1234",
+            "BUILDKITE_MESSAGE": "[Docs] Release 0.34.0 docs",
+            "BUILDKITE_SOURCE": "webhook",
+            "BUILDKITE_PULL_REQUEST": "99",
+            "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "main",
+            "BUILDKITE_PULL_REQUEST_LABELS": "ready,run-full-ci",
+        }
+    )
+
+    assert rc == 0
+    uploads = [payload for args, payload in calls if args[:2] == ("pipeline", "upload")]
+    assert len(uploads) == 1, "run-full-ci build must upload the pipeline"
+    assert uploads[0] is not None
+    assert 'build.env("NIGHTLY")' not in uploads[0], "NIGHTLY was not substituted"

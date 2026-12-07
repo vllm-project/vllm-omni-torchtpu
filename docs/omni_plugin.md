@@ -24,8 +24,8 @@ See [ROADMAP.md](ROADMAP.md).
 Before you work on a new feature, bug fix, or model in `vllm-omni-torchtpu`:
 
 1. Open an issue in this repository first to propose the change.
-2. Wait for a repository maintainer to confirm the scope on the issue before
-   starting work (standalone `CODEOWNERS` and `CONTRIBUTING.md` policies are
-   pending post-split setup).
+2. Wait for a repository maintainer (see
+   [`.github/CODEOWNERS`](../.github/CODEOWNERS)) to confirm the scope on the
+   issue before starting work.
 3. Link the issue in your pull request and run the local verification commands
    in [testing.md](testing.md).

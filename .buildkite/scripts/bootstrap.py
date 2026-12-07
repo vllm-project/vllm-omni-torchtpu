@@ -443,18 +443,23 @@ def run_bootstrap(
         )
 
     # 2. Skip checks ([skip ci], docs-only).
+    # NIGHTLY=1 and run-full-ci builds never skip on docs-only diffs: a
+    # release-branch cut after a docs PR still needs the full TPU suite for
+    # ci_gate.py.
+    nightly = ctx.nightly_env or ctx.is_full_ci
     print("--- :git: Checking if CI build should be skipped")
     if has_skip_ci_marker(ctx.message):
         print("Commit message contains [skip ci]. Skipping build.")
         return 0
-    changed_files = _changed_files(ctx, env=child_env, cwd=repo_root)
-    if changed_files:
-        print("Files changed:")
-        print("\n".join(changed_files))
-        if only_docs_changed(changed_files):
-            print("Only documentation/non-code files changed. Skipping CI build.")
-            return 0
-        print("Code files changed. Proceeding with pipeline upload.")
+    if not nightly:
+        changed_files = _changed_files(ctx, env=child_env, cwd=repo_root)
+        if changed_files:
+            print("Files changed:")
+            print("\n".join(changed_files))
+            if only_docs_changed(changed_files):
+                print("Only documentation/non-code files changed. Skipping CI build.")
+                return 0
+            print("Code files changed. Proceeding with pipeline upload.")
 
     # 3. vLLM commit.
     print("--- Starting Buildkite Bootstrap")
@@ -471,7 +476,6 @@ def run_bootstrap(
     print(f"Using vLLM commit: {vllm_commit_hash}")
 
     # 4. Suite policy, NIGHTLY export, and concurrency group.
-    nightly = ctx.nightly_env or ctx.is_full_ci
     if nightly:
         suite_name = (
             "pr+nightly-suite" if ctx.is_full_ci else ("pr" if ctx.is_pr else "full")

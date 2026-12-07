@@ -1,7 +1,5 @@
 # vllm-omni-torchtpu
 
-**This repository is in migration from [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu). During the migration, please continue to use [vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu).**
-
 `vllm-omni-torchtpu` (`vllm_omni_torchtpu`) is the Google Cloud TPU platform
 plugin for [vLLM-Omni](https://github.com/vllm-project/vllm-omni). Maintainers
 extracted this repository from
@@ -10,31 +8,42 @@ and preserved the commit history with `Upstream-commit` trailers.
 
 This package provides `OmniTpuPlatform`, TPU diffusion attention backends, RoPE
 helpers, multimodal autoregressive workers, and runtime model patches. The
-diffusion-attention Pallas kernels now live in this package
+diffusion-attention Pallas kernels live in this package
 (`vllm_omni_torchtpu.kernels.diffusion_attention`), while `TpuPlatform` and the
 other core TPU kernels stay in `vllm-torchtpu-core`. See the
-[plugin overview](docs/omni_plugin.md), [installation guide](docs/installation.md),
-[testing guide](docs/testing.md), [v7x serving recipes](docs/v7x_recipes.md),
-and [roadmap](docs/ROADMAP.md) for details.
+[plugin overview](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/omni_plugin.md),
+[installation guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/installation.md),
+[testing guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/testing.md),
+[v7x serving recipes](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/v7x_recipes.md),
+and
+[roadmap](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/ROADMAP.md)
+for details.
 
 ## Quickstart (Python 3.12)
 
-Clone the repository, create a Python 3.12 virtual environment with `uv`
-(`>= 0.6`), install the prebuilt `vllm-torchtpu==0.34.0` runtime and this
-repository, and set the `VLLM_PLUGINS` allowlist:
+Create a Python 3.12 virtual environment with `uv` (`>= 0.6`), install the
+matching `vllm-torchtpu==0.34.0` runtime and `vllm-omni-torchtpu==0.34.0` from
+PyPI using the PyTorch CPU index, and set the `VLLM_PLUGINS` allowlist:
 
 ```bash
-git clone https://github.com/vllm-project/vllm-omni-torchtpu.git
-cd vllm-omni-torchtpu
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --torch-backend cpu "vllm-torchtpu==0.34.0"
-uv pip install --torch-backend cpu -e .
+uv pip install --torch-backend cpu "vllm-torchtpu==0.34.0" "vllm-omni-torchtpu==0.34.0"
 export VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models
 ```
 
-See the [installation guide](docs/installation.md) for the `test` group and
-building `vllm` from source.
+Or pull a pre-built container from
+[Docker Hub (`vllm/vllm-omni-torchtpu`)](https://hub.docker.com/r/vllm/vllm-omni-torchtpu/tags)
+(`:v0.34.0` for the release image, `:nightly` for the developer image):
+
+```bash
+docker pull vllm/vllm-omni-torchtpu:v0.34.0
+```
+
+See the
+[installation guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/installation.md)
+for `pip`, editable source installs, the `test` group, and building `vllm` from
+source.
 
 ## Required `VLLM_PLUGINS` Setting
 
@@ -61,11 +70,12 @@ and fails to import without it.
 
 `tests/conftest.py` sets the `VLLM_PLUGINS` default automatically before
 `pytest` imports `vllm`. On a CPU host without TPU devices, install the `test`
-group, run the packaging entry-point test, and verify full test collection:
+group from a source checkout, run the CPU packaging and release-tooling tests,
+and verify full test collection:
 
 ```bash
 uv pip install --torch-backend cpu -e . --group test
-pytest tests/test_packaging.py
+pytest tests/test_packaging.py tests/test_release_scripts.py
 pytest tests --collect-only -q
 ```
 

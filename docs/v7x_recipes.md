@@ -3,10 +3,11 @@
 Image and video generation models are served through
 [vLLM-Omni](https://github.com/vllm-project/vllm-omni) with
 `vllm serve <model> --omni`. Follow [installation.md](installation.md) for a
-local Python 3.12 install, or build
+PyPI or local Python 3.12 install, pull the published container
+(`docker pull vllm/vllm-omni-torchtpu:v0.34.0`), or build
 [`docker/Dockerfile`](../docker/Dockerfile) from the repository root with
 `DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --target omni -t vllm-omni-torchtpu:dev .`
-(which sets
+(both images set
 `ENV VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models`).
 When `VLLM_PLUGINS` selects `torchtpu_omni`, the `vllm_omni.platform_plugins`
 entry point `torchtpu_omni`
@@ -53,7 +54,7 @@ Defaults that apply to every recipe below:
 
 | Model Checkpoint | Task | Slice / Devices | Parallelism Layout | Validated Resolution / Steps | Validation Test |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `black-forest-labs/FLUX.1-dev` | Text-to-image | Any `v7x` slice (1 device) | Single device | `512×512` / 10 steps | [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py) |
+| `black-forest-labs/FLUX.1-dev` | Text-to-image | Any `v7x` slice (1 device) or `v7x-8` (8 devices) | Single device; `TP=8` or `CFG=2, TP=4` | `512×512` / 10 steps (1 device); `512×512` / 4 steps (multichip parity) | [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py), [`test_flux_multirank.py`](../tests/models/flux/test_flux_multirank.py) |
 | `black-forest-labs/FLUX.2-klein-4B` | Text-to-image | Any `v7x` slice (1 device) | Single device | `512×512` / 4 steps | [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py) |
 | `Qwen/Qwen-Image` | Text-to-image | Any `v7x` slice (1 device) | Single device | `512×512` / 10 steps | [`test_qwen_image_nightly.py`](../tests/models/qwen_image/test_qwen_image_nightly.py) |
 | `Qwen/Qwen-Image-Edit-2511` | Image editing | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `1024×1024` / 20 steps ([vllm-torchtpu#1432](https://github.com/vllm-project/vllm-torchtpu/pull/1432), [vllm-torchtpu#1748](https://github.com/vllm-project/vllm-torchtpu/pull/1748)); `512×512` / 10 steps (nightly, 1 device) | [`test_qwen_image_nightly.py`](../tests/models/qwen_image/test_qwen_image_nightly.py) |

@@ -27,9 +27,21 @@ EXPECTED_ENTRY_POINTS = {
 }
 
 
+# The tests/conftest.py autouse fixtures touch the TPU and vllm_torchtpu;
+# packaging metadata tests are pure CPU, so override them with no-ops.
 @pytest.fixture(autouse=True)
 def _sync_tpu() -> None:
     """Packaging metadata tests run on CPU without a TPU accelerator."""
+
+
+@pytest.fixture(autouse=True)
+def _omni_model_patches() -> None:
+    """No model patches needed."""
+
+
+@pytest.fixture(autouse=True)
+def _torchtpu_eager_mode() -> None:
+    """No torch_tpu eager mode needed."""
 
 
 def test_distribution_entry_points() -> None:

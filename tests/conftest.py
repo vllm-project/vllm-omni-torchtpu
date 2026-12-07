@@ -11,15 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared pytest configuration for the Omni tests.
+"""Shared pytest configuration for ``vllm-omni-torchtpu`` tests.
 
-tests/ holds tests that need the real vllm-omni package, which only the
-``-omni`` CI image installs. It sits outside tests/ so the general CI lanes,
-which glob ``tests/**`` in the dev image, never collect it; only the Omni lanes
-in .buildkite/pipeline_tests.yml run it.
-
-tests/conftest.py does not apply here, so the environment defaults that
-engine-starting tests rely on are repeated below. Keep them in sync with it.
+Sets the default ``VLLM_PLUGINS`` allowlist and TPU runtime environment
+variables before ``vllm`` is imported, provides the ``omni_runner`` and
+``omni_ctx`` fixtures, and installs TPU model patches, eager mode, and device
+synchronization for in-process TPU tests.
 """
 
 from __future__ import annotations

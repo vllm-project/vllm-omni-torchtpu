@@ -30,6 +30,7 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
     needs_omni_connector,
 )
+from vllm_omni.worker_v2.warmup import is_warmup_request
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
 
 from vllm_omni_torchtpu.patches import (
@@ -39,6 +40,7 @@ from vllm_omni_torchtpu.patches import (
 from vllm_omni_torchtpu.worker.inter_stage_payload import (
     ChunkReqSpan,
     decode_additional_info,
+    gather_talker_buffers,
     merge_chunk_payload,
     slice_inter_stage_payload,
 )
@@ -49,10 +51,6 @@ from vllm_omni_torchtpu.worker.tpu_model_runner import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-
-# Model capability flags set in vLLM-Omni model ``__init__`` methods to drive
-# per-step preprocess / postprocess hooks (False on Thinker, True on Talker).
-_UNSUPPORTED_HOOK_FLAGS = ("has_preprocess", "has_postprocess")
 
 
 class _OmniAsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
@@ -78,20 +76,20 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
     """TPU runner for autoregressive stages (``vllm-omni@0.34.0``).
 
     Counterpart of ``OmniARModelRunner`` in
-    ``vllm_omni/worker_v2/omni_ar_model_runner.py``. Wires the legacy
-    ``OmniConnectorModelRunnerMixin`` full-payload inter-stage connector path
-    (with ``OmniKVTransferManager``), per-request ``model_intermediate_buffer``
-    lifecycle updates, and lazy multi-chunk ``inter_stage_outputs`` extraction
-    on ``AsyncModelRunnerOutput.get_output()``.
+    ``vllm_omni/worker_v2/omni_ar_model_runner.py``. Serves Thinker and Talker
+    stages on TPU by wiring the legacy ``OmniConnectorModelRunnerMixin``
+    full-payload inter-stage connector path (with ``OmniKVTransferManager``),
+    per-request ``model_intermediate_buffer`` lifecycle updates, Talker
+    ``preprocess`` / ``talker_mtp`` / ``postprocess`` / ``make_omni_output``
+    hooks, and lazy multi-chunk ``inter_stage_outputs`` extraction on
+    ``AsyncModelRunnerOutput.get_output()``.
 
     Features not yet wired are refused with ``NotImplementedError`` before
     initializing parent state or connector threads:
 
     - at construction, speculative decoding (``speculative_config``);
     - at construction, ``async_chunk=True`` multi-stage pipelines (requires the
-      MRv2 native ``OmniRunnerDataPlane``, tracked in a follow-up PR);
-    - at ``load_model``, models declaring ``has_preprocess`` / ``has_postprocess``
-      (wired in the follow-up Talker hooks PR).
+      MRv2 native ``OmniRunnerDataPlane``, tracked in a follow-up PR).
     """
 
     _omni_connector_initialized: bool = False
@@ -139,26 +137,12 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             super().shutdown()
 
     def load_model(self) -> None:
-        """Load the stage model, then refuse one whose hooks nobody would call."""
+        """Apply AR stage patches and load the stage model."""
         apply_omni_ar_model_patches(
             self.model_config.architectures,
             enforce_eager=self.enforce_eager,
         )
         super().load_model()
-        model = self.get_model()
-        has_unsupported_flags = [
-            flag
-            for flag in _UNSUPPORTED_HOOK_FLAGS
-            if bool(getattr(model, flag, False))
-        ]
-        if len(has_unsupported_flags) > 0:
-            raise NotImplementedError(
-                f"Stage {self.stage_id} ({self.model_stage!r}): "
-                f"{type(model).__name__} declares {', '.join(has_unsupported_flags)}, "
-                "so it relies on the per-step preprocess/postprocess hooks (the "
-                "talker's multi-token prediction), which TPUARModelRunner does not "
-                "run yet."
-            )
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> bool:
         """Update Omni buffers and connector state alongside TPU batch state.
@@ -239,7 +223,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
     def capture_model(self) -> None:
         """Precompile backbone and reachable static encoder buckets on TPU."""
         super().capture_model()
-        if self.enforce_eager or not self._pp_is_first:
+        if self.enforce_eager or not self._pp_is_first or not self.supports_mm_inputs:
             return
         max_encoder_tokens = (
             self.mm_budget.get_encoder_budget()
@@ -253,6 +237,133 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             timed=self._precompile_timed,
         )
 
+    def _get_model_inputs(
+        self,
+        input_ids: torch.Tensor,
+        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Run base multimodal input prep plus Talker ``preprocess`` / ``talker_mtp``.
+
+        Counterpart of ``OmniModelState.run_preprocess`` in ``vllm-omni@0.34.0``
+        (``vllm_omni/worker_v2/model_states/omni_model_state.py``): syncs newly
+        received full-payload stage inputs, calls ``model.preprocess`` per
+        active non-warmup request on a shallow copy of ``req_info`` (so
+        transient ``_omni_*`` metadata does not pollute persistent buffers),
+        updates ``model_intermediate_buffer``, and on decode steps runs
+        ``model.talker_mtp`` to fold residual acoustic embeddings into
+        ``inputs_embeds`` and record CPU ``codes["audio"]``.
+        """
+        model_input_ids, inputs_embeds = super()._get_model_inputs(
+            input_ids, mm_embed_inputs
+        )
+        orig_model = _unwrap_model(self.model)
+        chunk_spans = self._chunk_req_spans()
+        if getattr(orig_model, "has_preprocess", False) and chunk_spans:
+            if self._omni_connector_initialized:
+                self._sync_local_stage_payloads()
+            preprocess_ids = (
+                model_input_ids if model_input_ids is not None else input_ids
+            )
+            cloned_needed = inputs_embeds is not None
+            if inputs_embeds is None and preprocess_ids is not None:
+                embed_fn = getattr(
+                    orig_model,
+                    "embed_input_ids",
+                    getattr(self.model, "embed_input_ids", None),
+                )
+                if callable(embed_fn):
+                    inputs_embeds = embed_fn(preprocess_ids)
+            elif cloned_needed and inputs_embeds is not None:
+                # Avoid mutating a buffer returned by super()._get_model_inputs.
+                inputs_embeds = inputs_embeds.clone()
+            num_computed_arr = self.input_batch.num_computed_tokens_cpu
+            num_prompt_arr = self.input_batch.num_prompt_tokens
+            mtp_fn = getattr(orig_model, "talker_mtp", None)
+            for span in chunk_spans:
+                if span.tok_start >= span.tok_end or is_warmup_request(span.req_id):
+                    continue
+                req_info = self.model_intermediate_buffer.setdefault(span.req_id, {})
+                num_computed = int(num_computed_arr[span.batch_idx])
+                prompt_len = int(num_prompt_arr[span.batch_idx])
+                is_prefill = (
+                    (num_computed < prompt_len)
+                    if prompt_len > 0
+                    else (num_computed == 0)
+                )
+                call_info = {
+                    **req_info,
+                    "_omni_prompt_len": prompt_len,
+                    "_omni_num_computed_tokens": num_computed,
+                    "_omni_is_prefill": is_prefill,
+                }
+                tok_start = span.tok_start
+                tok_end = span.tok_end
+                req_ids = (
+                    preprocess_ids[tok_start:tok_end]
+                    if preprocess_ids is not None
+                    else None
+                )
+                req_embeds = (
+                    inputs_embeds[tok_start:tok_end]
+                    if inputs_embeds is not None
+                    else None
+                )
+                proc_ids, proc_embeds, update_dict = orig_model.preprocess(
+                    input_ids=req_ids, input_embeds=req_embeds, **call_info
+                )
+                mtp_inputs = None
+                if isinstance(update_dict, dict) and "mtp_inputs" in update_dict:
+                    update_dict = dict(update_dict)
+                    mtp_inputs = update_dict.pop("mtp_inputs")
+                self._update_intermediate_buffer(span.req_id, update_dict)
+                if isinstance(proc_embeds, torch.Tensor):
+                    if inputs_embeds is None:
+                        total_tokens = (
+                            preprocess_ids.shape[0]
+                            if preprocess_ids is not None
+                            else tok_end
+                        )
+                        inputs_embeds = torch.zeros(
+                            (total_tokens, proc_embeds.shape[-1]),
+                            dtype=proc_embeds.dtype,
+                            device=proc_embeds.device,
+                        )
+                    copy_len = min(tok_end - tok_start, proc_embeds.shape[0])
+                    inputs_embeds[tok_start : tok_start + copy_len] = proc_embeds[
+                        :copy_len
+                    ].to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+                if (
+                    not is_prefill
+                    and callable(mtp_fn)
+                    and mtp_inputs is not None
+                    and inputs_embeds is not None
+                ):
+                    last_talker_hidden, text_step = mtp_inputs
+                    mtp_embeds, code_predictor_codes = mtp_fn(
+                        proc_ids,
+                        inputs_embeds[tok_start:tok_end],
+                        last_talker_hidden.to(
+                            device=inputs_embeds.device, dtype=inputs_embeds.dtype
+                        ),
+                        text_step.to(
+                            device=inputs_embeds.device, dtype=inputs_embeds.dtype
+                        ),
+                    )
+                    inputs_embeds[tok_start:tok_end] = mtp_embeds.reshape(
+                        -1, inputs_embeds.shape[-1]
+                    )
+                    # TPU: _detach_talker_preprocess stores prefill codes["audio"]
+                    # on CPU, so decode codes must also stay on CPU for torch.cat
+                    # in make_omni_output across mixed prefill/decode batches.
+                    if isinstance(code_predictor_codes, torch.Tensor):
+                        code_predictor_codes = code_predictor_codes.detach().cpu()
+                    self._update_intermediate_buffer(
+                        span.req_id, {"codes": {"audio": code_predictor_codes}}
+                    )
+            if inputs_embeds is not None:
+                return None, inputs_embeds
+        return model_input_ids, inputs_embeds
+
     def forward_model(
         self,
         input_ids: torch.Tensor | None,
@@ -260,7 +371,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
         inputs_embeds: torch.Tensor | None = None,
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> tuple[torch.Tensor | IntermediateTensors, torch.Tensor | None]:
-        """Run the stage model and record per-chunk inter-stage sidecar outputs.
+        """Run the stage model, execute postprocess hooks, and record chunk outputs.
 
         Normalises Omni stage outputs through ``model.make_omni_output`` into an
         ``OmniOutput`` and records per-chunk ``multimodal_outputs`` in
@@ -289,21 +400,64 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
         if isinstance(out, (list, tuple)) and len(out) == 1:
             out = out[0]
         orig_model = _unwrap_model(self.model)
+        has_postprocess = getattr(orig_model, "has_postprocess", False)
+        if has_postprocess and chunk_spans and isinstance(out, torch.Tensor):
+            for span in chunk_spans:
+                if span.tok_start >= span.tok_end or is_warmup_request(span.req_id):
+                    continue
+                req_info = self.model_intermediate_buffer.get(span.req_id, {})
+                post_kwargs = {
+                    k: v for k, v in req_info.items() if k != "hidden_states"
+                }
+                update_dict = orig_model.postprocess(
+                    out[span.tok_start : span.tok_end], **post_kwargs
+                )
+                self._update_intermediate_buffer(span.req_id, update_dict)
+
+        has_active_spans = any(not is_warmup_request(s.req_id) for s in chunk_spans)
         make_fn = getattr(orig_model, "make_omni_output", None)
         aux_hidden: torch.Tensor | None = None
         if isinstance(out, OmniOutput):
             omni_out: OmniOutput | None = out
             text_hidden = out.text_hidden_states
-        elif callable(make_fn):
-            res = make_fn(out)
+        elif callable(make_fn) and (has_active_spans or not has_postprocess):
+            make_kwargs: dict[str, Any] = {}
+            if chunk_spans and has_postprocess:
+                num_code_groups = getattr(
+                    getattr(orig_model, "talker", None), "num_code_groups", None
+                )
+                make_kwargs["model_intermediate_buffer"] = gather_talker_buffers(
+                    self.model_intermediate_buffer, chunk_spans, num_code_groups
+                )
+                make_kwargs["request_token_spans"] = [
+                    (s.tok_start, s.tok_end) for s in chunk_spans
+                ]
+            res = make_fn(out, **make_kwargs)
             omni_out = res if isinstance(res, OmniOutput) else None
-            text_hidden = omni_out.text_hidden_states if omni_out is not None else res
-        else:
+            # Talker's make_omni_output slices talker_hidden[:span_len] to match
+            # unpadded audio codes, whereas TPUModelRunner.execute_model indexes
+            # the full padded bucket tensor at logits_indices.
+            if (
+                has_postprocess
+                and isinstance(out, torch.Tensor)
+                and omni_out is not None
+                and isinstance(omni_out.text_hidden_states, torch.Tensor)
+                and omni_out.text_hidden_states.shape[0] < out.shape[0]
+            ):
+                text_hidden = out
+            else:
+                text_hidden = (
+                    omni_out.text_hidden_states if omni_out is not None else res
+                )
+        elif not callable(make_fn):
             omni_out = None
             if isinstance(out, (list, tuple)) and len(out) == 2:
                 text_hidden, aux_hidden = out[0], out[1]
             else:
                 text_hidden = out
+        else:
+            omni_out = None
+            text_hidden = out[0] if isinstance(out, (list, tuple)) else out
 
         if (
             chunk_spans

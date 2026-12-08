@@ -123,20 +123,39 @@ class BuildContext:
 
 
 # Build kind -> (Buildkite job priority, Kueue workload priority class).
-# Nightly builds are unclassed on kube, level with the tpu-inference nightlies.
+# Adapted from vllm-project/vllm-torchtpu `.buildkite/scripts/bootstrap.py` at
+# commit 833f1e07497a5b2f563bee2d11a8e435fae3e3b4 (PRIORITIES and build_kind).
+# Change from upstream: a NIGHTLY=1 build of a release branch is a `nightly`
+# build like the one on main, because ci_gate.py needs its nightly steps.
+# A kube step waits twice: for a Buildkite agent pod, which Buildkite fills by
+# job priority, and then for TPU chips, which Kueue hands out by class. Equal
+# priorities go in order of age. The `nightly` kind ties with pull requests at
+# job priority 6 and takes the fleet's `nightly` Kueue class, so it waits only
+# for the pull requests queued before it. Unclassed, it waits behind every pull
+# request. Other NIGHTLY=1 builds and TORCHTPU_NIGHTLY canaries stay unclassed.
 PRIORITIES: dict[str, tuple[int, str | None]] = {
     "oncall-fix": (12, "oncall-fix"),
     "post-merge": (11, "post-merge"),
     "pre-merge": (6, "pre-merge"),
     "other": (2, None),
-    "nightly": (1, None),
+    "nightly": (6, "nightly"),
+    "unclassed-nightly": (1, None),
 }
+
+# Keep in sync with RELEASE_BRANCH_REGEX in .buildkite/release/lib.sh.
+_RELEASE_BRANCH_RE = re.compile(
+    r"^releases/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
 
 
 def build_kind(ctx: BuildContext) -> str:
     """Classify the build into one of the `PRIORITIES` keys."""
-    if ctx.nightly_env or ctx.torchtpu_nightly_env:
-        return "nightly"
+    if ctx.torchtpu_nightly_env:
+        return "unclassed-nightly"
+    if ctx.nightly_env:
+        if ctx.branch == "main" or _RELEASE_BRANCH_RE.match(ctx.branch):
+            return "nightly"
+        return "unclassed-nightly"
     if ctx.is_oncall_fix:
         return "oncall-fix"
     if ctx.is_pr:

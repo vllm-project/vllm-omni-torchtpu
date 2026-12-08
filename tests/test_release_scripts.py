@@ -788,6 +788,53 @@ def test_bootstrap_skips_docs_only_on_normal_commit(
     assert not any(args[:2] == ("pipeline", "upload") for args, _ in calls)
 
 
+@pytest.mark.parametrize(
+    ("branch", "extra_env", "kind"),
+    [
+        ("releases/v0.34.0", {"NIGHTLY": "1"}, "nightly"),
+        ("main", {"NIGHTLY": "1"}, "nightly"),
+        ("mehdy/full-suite", {"NIGHTLY": "1"}, "unclassed-nightly"),
+        ("releases/v0.34", {"NIGHTLY": "1"}, "unclassed-nightly"),
+        ("releases/v0.34.0", {"TORCHTPU_NIGHTLY": "1"}, "unclassed-nightly"),
+        ("releases/v0.34.0", {}, "other"),
+        ("main", {}, "post-merge"),
+    ],
+)
+def test_build_kind(branch: str, extra_env: dict[str, str], kind: str) -> None:
+    ctx = bootstrap.BuildContext.from_env(
+        {"BUILDKITE_BRANCH": branch, "BUILDKITE_PULL_REQUEST": "false", **extra_env}
+    )
+    assert bootstrap.build_kind(ctx) == kind
+
+
+def test_bootstrap_release_nightly_gets_nightly_priority_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
+    monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: [])
+
+    rc = bootstrap.run_bootstrap(
+        env={
+            "BUILDKITE_BRANCH": "releases/v0.34.0",
+            "BUILDKITE_COMMIT": "abc1234",
+            "BUILDKITE_MESSAGE": "pre-release nightly run",
+            "BUILDKITE_SOURCE": "ui",
+            "BUILDKITE_PULL_REQUEST": "false",
+            "NIGHTLY": "1",
+        }
+    )
+
+    assert rc == 0
+    meta = {args[2]: args[3] for args, _ in calls if args[:2] == ("meta-data", "set")}
+    assert meta["JOB_PRIORITY"] == "6", meta
+    assert meta["WORKLOAD_PRIORITY"] == "nightly", meta
+    uploads = [payload for args, payload in calls if args[:2] == ("pipeline", "upload")]
+    assert len(uploads) == 1
+    assert uploads[0] is not None
+    assert uploads[0].startswith("priority: 6\n"), uploads[0][:40]
+
+
 def test_bootstrap_runs_nightly_on_docs_only_release_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

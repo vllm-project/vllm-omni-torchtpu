@@ -14,17 +14,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU static-shape bucketing patch for ``Qwen3OmniMoeAudioEncoder``.
+"""TPU static-shape bucketing patches for Qwen3-Omni Thinker audio and vision encoders.
 
-Hooks ``forward_with_encoder_metadata`` using host ``chunk_lengths`` and
-``aftercnn_lens`` from ``prepare_encoder_metadata`` so both
-``_process_audio_input`` and ``forward`` split clips along 128-window
-boundaries, pack into power-of-2 buckets ``(8, 16, 32, 64, 128)``, and execute
-one ``torch.compile(backend="tpu", fullgraph=True, dynamic=False)`` graph per
-bucket.
+1. **Audio encoder (``Qwen3OmniMoeAudioEncoder``)**:
+   Hooks ``forward_with_encoder_metadata`` using host ``chunk_lengths`` and
+   ``aftercnn_lens`` from ``prepare_encoder_metadata`` so both
+   ``_process_audio_input`` and ``forward`` split along 128-window boundaries,
+   pack into power-of-2 buckets ``(8, 16, 32, 64, 128)``, and execute one
+   ``torch.compile(backend="tpu", fullgraph=True, dynamic=False)`` graph each.
+2. **Vision encoder (``Qwen3Omni_VisionTransformer``)**:
+   Packs consecutive image/video items into ViT passes of at most ``16,384``
+   patches, splits larger videos along the frame axis, and pads each pass and
+   its ``cu_seqlens`` to a static ``(2048, 4096, 8192, 16384)``-patch bucket.
 
 TODO(vllm-project/vllm-omni#7452): remove once ``MMEncoderManager`` supports
-native TPU audio bucketing (also tracked in vllm-project/vllm-omni#9566).
+native TPU audio and vision bucketing (also tracked in
+vllm-project/vllm-omni#9566).
 """
 
 from __future__ import annotations
@@ -56,6 +61,12 @@ _AUDIO_CHUNK_BUCKETS: tuple[int, ...] = (8, 16, 32, 64, 128)
 # Fixed 128-entry int32 buffer (512 B); reserves leading 0 + trailing sentinel.
 _CU_SEQLENS_BLOCK_SIZE = 128
 _CU_SEQLENS_RESERVED_ENTRIES = 2
+# Static ViT patch buckets (512, 1024, 2048, 4096 merged tokens at
+# spatial_merge_size=2). In vllm-omni@0.34.0, MMEncoderManager pads/chunks on
+# CUDA, but _enable_image_encoder_cudagraph requires _FLASH_BACKENDS, video
+# still routes through embed_multimodal -> self.visual, and the default auto
+# budget caps at 256 tokens.
+_VISION_PATCH_BUCKETS: tuple[int, ...] = (2048, 4096, 8192, 16384)
 
 
 class _AudioSlice(NamedTuple):
@@ -65,6 +76,20 @@ class _AudioSlice(NamedTuple):
     frame_len: int
     num_chunks: int
     valid_tokens: int
+
+
+def _select_bucket(val: int, buckets: tuple[int, ...], align: int) -> int:
+    for b in buckets:
+        if val <= b:
+            return b
+    return cdiv(val, align) * align
+
+
+def _pad_rows(x: torch.Tensor, target_rows: int) -> torch.Tensor:
+    pad = target_rows - x.shape[0]
+    if pad <= 0:
+        return x
+    return F.pad(x, (0, 0, 0, pad))
 
 
 def _pad_cu_seqlens(
@@ -179,27 +204,26 @@ def _extract_audio_slices(
     return slices, frame_offset
 
 
-def _group_audio_slices(
-    slices: Sequence[_AudioSlice], max_bucket: int, window_aftercnn: int
-) -> list[list[_AudioSlice]]:
-    """Greedily pack slices into groups fitting ``max_bucket`` and ``cu_seqlens``."""
-    groups: list[list[_AudioSlice]] = []
-    current_group: list[_AudioSlice] = []
-    current_chunks = 0
+def _group_slices(
+    slices: Sequence[Any], costs: Sequence[tuple[int, int]], max_bucket: int
+) -> list[list[Any]]:
+    """Greedily pack slices fitting ``max_bucket`` and ``cu_seqlens``."""
+    groups: list[list[Any]] = []
+    current_group: list[Any] = []
+    current_units = 0
     current_cu_entries = _CU_SEQLENS_RESERVED_ENTRIES
-    for item in slices:
-        item_cu_entries = cdiv(item.valid_tokens, window_aftercnn) + 1
+    for item, (units, cu_entries) in zip(slices, costs, strict=True):
         if current_group and (
-            current_chunks + item.num_chunks > max_bucket
-            or current_cu_entries + item_cu_entries > _CU_SEQLENS_BLOCK_SIZE
+            current_units + units > max_bucket
+            or current_cu_entries + cu_entries > _CU_SEQLENS_BLOCK_SIZE
         ):
             groups.append(current_group)
             current_group = []
-            current_chunks = 0
+            current_units = 0
             current_cu_entries = _CU_SEQLENS_RESERVED_ENTRIES
         current_group.append(item)
-        current_chunks += item.num_chunks
-        current_cu_entries += item_cu_entries
+        current_units += units
+        current_cu_entries += cu_entries
     if current_group:
         groups.append(current_group)
     return groups
@@ -386,7 +410,11 @@ def _padded_audio_forward_with_encoder_metadata(
     cpu_features = input_features.to(device="cpu", dtype=dtype).detach().contiguous()
     feats_u8_np = cpu_features.view(torch.uint8).numpy()
     window_aftercnn = tokens_per_chunk * chunks_per_window
-    groups = _group_audio_slices(slices, max_bucket, window_aftercnn)
+    groups = _group_slices(
+        slices,
+        [(s.num_chunks, cdiv(s.valid_tokens, window_aftercnn) + 1) for s in slices],
+        max_bucket,
+    )
     is_tpu = device.type == "tpu"
     use_compiled = is_tpu and not self._tpu_enforce_eager
     outputs: list[torch.Tensor] = []
@@ -411,6 +439,145 @@ def _padded_audio_forward_with_encoder_metadata(
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
+def _patch_audio_encoder(
+    encoder_cls: type[Any], *, enforce_eager: bool = False
+) -> bool:
+    """Install static-bucketed ``forward_with_encoder_metadata`` on audio encoder."""
+    encoder_cls._tpu_enforce_eager = enforce_eager
+    if (
+        encoder_cls.forward_with_encoder_metadata
+        is _padded_audio_forward_with_encoder_metadata
+        and encoder_cls.prepare_encoder_metadata is _prepare_audio_encoder_metadata
+    ):
+        return False
+    encoder_cls.prepare_encoder_metadata = _prepare_audio_encoder_metadata
+    encoder_cls.forward_with_encoder_metadata = (
+        _padded_audio_forward_with_encoder_metadata
+    )
+    return True
+
+
+def _padded_vit_forward(
+    self: Any,
+    x: torch.Tensor,
+    grid_thw: torch.Tensor | list[list[int]] | None,
+    *,
+    encoder_metadata: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Run ``Qwen3Omni_VisionTransformer.forward`` over static patch buckets.
+
+    Upstream ``prepare_encoder_metadata`` and ``forward_with_encoder_metadata``
+    still do all the encoding (and explicit ``encoder_metadata`` bypasses
+    bucketing, matching ``vllm-omni@0.34.0``). Follows the audio forward:
+    - Splits each item along the frame axis into pieces that fit the largest
+      bucket and the ``cu_seqlens`` budget (exact: each frame is its own
+      attention segment), then packs consecutive pieces with ``_group_slices``.
+    - Pads each pass's patches, ``grid_thw``, and host-built ``cu_seqlens`` to
+      a ``_VISION_PATCH_BUCKETS`` shape and slices the valid tokens afterwards.
+    """
+    if encoder_metadata is not None:
+        return self.forward_with_encoder_metadata(x, encoder_metadata)
+    if grid_thw is None:
+        raise ValueError("grid_thw is required when encoder_metadata is None.")
+    grid_tensor = (
+        grid_thw
+        if isinstance(grid_thw, torch.Tensor)
+        else torch.as_tensor(grid_thw, dtype=torch.int32)
+    )
+
+    x_dev = x.to(device=self.device, dtype=self.dtype)
+    merge_size = self.spatial_merge_size
+    merge_unit = merge_size**2
+    max_bucket = _VISION_PATCH_BUCKETS[-1]
+    max_frames = _CU_SEQLENS_BLOCK_SIZE - _CU_SEQLENS_RESERVED_ENTRIES
+
+    pieces: list[list[int]] = []
+    covered = 0
+    for raw_t, raw_h, raw_w in (
+        grid_tensor.detach().to(device="cpu", dtype=torch.int64).tolist()
+    ):
+        frames, height, width = int(raw_t), int(raw_h), int(raw_w)
+        frame_tokens = height * width
+        if frames <= 0 or frame_tokens <= 0:
+            continue
+        covered += frames * frame_tokens
+        chunk_t = min(max(1, max_bucket // frame_tokens), max_frames)
+        pieces.extend(
+            [min(chunk_t, frames - t0), height, width]
+            for t0 in range(0, frames, chunk_t)
+        )
+    if covered != x.shape[0]:
+        raise RuntimeError(
+            f"vision grid covers {covered} patches, input has {x.shape[0]}"
+        )
+    groups = _group_slices(pieces, [(t * h * w, t) for t, h, w in pieces], max_bucket)
+    if not groups:
+        num_levels = 1 + len(self.deepstack_visual_indexes or ())
+        out_dim = self.merger.mlp[-1].output_size * num_levels
+        return torch.empty((0, out_dim), device=x_dev.device, dtype=x_dev.dtype)
+
+    outputs: list[torch.Tensor] = []
+    px = 0
+    for group in groups:
+        valid_tokens = sum(t * h * w for t, h, w in group)
+        # The processor's max_pixels keeps one frame <= 16384 patches; align=512
+        # is a bounded fallback if a caller overrides max_pixels.
+        target_tokens = _select_bucket(
+            valid_tokens, _VISION_PATCH_BUCKETS, align=max(512, merge_unit)
+        )
+        pad_tokens = target_tokens - valid_tokens
+        if valid_tokens % merge_unit != 0 or pad_tokens % merge_unit != 0:
+            raise ValueError(
+                f"Vision pass tokens (valid={valid_tokens}, pad={pad_tokens}) "
+                f"must be divisible by spatial_merge_size**2 ({merge_unit})."
+            )
+        pad_grid = [[pad_tokens // merge_unit, merge_size, merge_size]]
+        metadata = self.prepare_encoder_metadata(
+            torch.tensor(group + pad_grid * (pad_tokens > 0), dtype=torch.int32)
+        )
+        # Build cu_seqlens directly from the host group instead of pulling
+        # metadata["cu_seqlens"] back from TPU (blocking D2H sync).
+        cu_list = [0]
+        running = 0
+        for t, h, w in group:
+            frame_tokens = h * w
+            for _ in range(t):
+                running += frame_tokens
+                cu_list.append(running)
+        metadata["cu_seqlens"] = _pad_cu_seqlens(cu_list, target_tokens, x_dev.device)
+        metadata["max_seqlen"] = None
+
+        x_pass = _pad_rows(x_dev[px : px + valid_tokens], target_tokens)
+        # TPU: fence padded inputs before ViT forward and output before slicing
+        # so deferred TorchTPU traces stay keyed on static target_tokens rather
+        # than the upstream valid_tokens slice shape.
+        if x_pass.device.type == "tpu":
+            sync_inputs = [
+                x_pass,
+                metadata["cu_seqlens"],
+                metadata["rotary_pos_emb_cos"],
+                metadata["rotary_pos_emb_sin"],
+            ]
+            if "pos_embeds" in metadata:
+                sync_inputs.append(metadata["pos_embeds"])
+            synchronize_tensors(sync_inputs, wait=False)
+        merged_all = self.forward_with_encoder_metadata(x_pass, metadata)
+        if merged_all.device.type == "tpu":
+            synchronize_tensors(merged_all, wait=False)
+        outputs.append(merged_all[: valid_tokens // merge_unit])
+        px += valid_tokens
+
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+
+def _patch_vision_encoder(vit_cls: type[Any]) -> bool:
+    """Install frame chunking and static bucketing on Qwen3Omni_VisionTransformer."""
+    if vit_cls.forward is _padded_vit_forward:
+        return False
+    vit_cls.forward = _padded_vit_forward
+    return True
+
+
 def maybe_patch_qwen3_omni_thinker(
     architectures: Sequence[str] | None = None, *, enforce_eager: bool = False
 ) -> bool:
@@ -425,22 +592,17 @@ def maybe_patch_qwen3_omni_thinker(
     """
     if not architectures or not _QWEN3_OMNI_ARCHS.intersection(architectures):
         return False
-    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_moe_thinker
-
-    encoder_cls = qwen3_omni_moe_thinker.Qwen3OmniMoeAudioEncoder
-    encoder_cls._tpu_enforce_eager = enforce_eager
-    if (
-        encoder_cls.forward_with_encoder_metadata
-        is _padded_audio_forward_with_encoder_metadata
-        and encoder_cls.prepare_encoder_metadata is _prepare_audio_encoder_metadata
-    ):
-        return False
-    encoder_cls.prepare_encoder_metadata = _prepare_audio_encoder_metadata
-    encoder_cls.forward_with_encoder_metadata = (
-        _padded_audio_forward_with_encoder_metadata
+    from vllm_omni.model_executor.models.qwen3_omni import (
+        qwen3_omni_moe_thinker as thinker_mod,
     )
-    logger.info("Applied TPU patch: Qwen3-Omni Thinker audio encoder static bucketing.")
-    return True
+
+    patched = _patch_audio_encoder(
+        thinker_mod.Qwen3OmniMoeAudioEncoder, enforce_eager=enforce_eager
+    )
+    patched = _patch_vision_encoder(thinker_mod.Qwen3Omni_VisionTransformer) or patched
+    if patched:
+        logger.info("Applied TPU patch: Qwen3-Omni Thinker audio and vision encoders.")
+    return patched
 
 
 def _reachable_audio_buckets(

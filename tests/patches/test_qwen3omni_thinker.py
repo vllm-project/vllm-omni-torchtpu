@@ -11,30 +11,37 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for src/vllm_omni_torchtpu/patches/qwen3omni_thinker.py."""
+"""CPU unit tests for Qwen3-Omni Thinker audio and vision encoder patches."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
+import torch.nn as nn
 from transformers import Qwen3OmniMoeAudioEncoderConfig
-from vllm.model_executor.custom_op import CustomOp
-from vllm.model_executor.layers.attention import mm_encoder_attention
-from vllm.v1.attention.ops.vit_attn_wrappers import torch_sdpa_wrapper
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeVisionEncoderConfig,
+)
 from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_moe_thinker
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+    Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeAudioEncoder,
     Qwen3OmniMoeConditionalGenerationMixin,
     _get_feat_extract_output_lengths,
 )
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 
-from tests.omni_test_utils import restore_class_attrs
+from tests.omni_test_utils import (
+    init_test_weights,
+    isolate_thinker_patch_targets,
+    native_ops_on_cpu,
+    restore_class_attrs,
+)
 from vllm_omni_torchtpu.patches import (
     apply_omni_ar_model_patches,
     precompile_omni_ar_encoders,
@@ -44,15 +51,20 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _AUDIO_CHUNK_BUCKETS,
     _CU_SEQLENS_BLOCK_SIZE,
     _QWEN3_OMNI_ARCHS,
+    _VISION_PATCH_BUCKETS,
     _chunks_per_attn_window,
     _extract_audio_slices,
     _get_compiled_bucket_fn,
     _padded_audio_forward_with_encoder_metadata,
+    _padded_vit_forward,
     _prepare_audio_encoder_metadata,
     _reachable_audio_buckets,
+    _select_bucket,
     maybe_patch_qwen3_omni_thinker,
     maybe_precompile_qwen3_omni_audio_encoder,
 )
+
+THINKER_ARCHS = ["Qwen3OmniMoeForConditionalGeneration"]
 
 TINY_AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     num_mel_bins=16,
@@ -70,6 +82,33 @@ _PATCHED_ATTRS = (
     "prepare_encoder_metadata",
     "_tpu_enforce_eager",
 )
+
+TINY_VISION_CONFIG = Qwen3OmniMoeVisionEncoderConfig(
+    depth=2,
+    hidden_size=64,
+    intermediate_size=128,
+    num_heads=4,
+    in_channels=3,
+    image_size=256,
+    patch_size=16,
+    spatial_merge_size=2,
+    temporal_patch_size=2,
+    out_hidden_size=64,
+    num_position_embeddings=256,
+    apply_vit_abs_pos_embed=True,
+    deepstack_visual_indexes=[0, 1],
+)
+
+
+def _forbid_module_cpu(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("Unexpected Module.cpu() host mutation")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_thinker_patch_targets() -> Iterator[None]:
+    """Snapshot and restore Thinker patch targets across each test."""
+    with isolate_thinker_patch_targets():
+        yield
 
 
 def _make_timed_recorder(
@@ -98,8 +137,8 @@ def _record_conv_buckets(encoder: Qwen3OmniMoeAudioEncoder) -> Iterator[list[int
 
 @pytest.fixture
 def patched_audio_encoder() -> Iterator[None]:
-    with restore_class_attrs(Qwen3OmniMoeAudioEncoder, _PATCHED_ATTRS):
-        maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
+    with isolate_thinker_patch_targets():
+        maybe_patch_qwen3_omni_thinker(THINKER_ARCHS)
         yield
 
 
@@ -107,11 +146,7 @@ def patched_audio_encoder() -> Iterator[None]:
 def tiny_audio_encoder(omni_ctx: None) -> Iterator[Qwen3OmniMoeAudioEncoder]:
     torch.manual_seed(0)
     enc = Qwen3OmniMoeAudioEncoder(TINY_AUDIO_CONFIG).eval()
-    for module in enc.modules():
-        if isinstance(module, CustomOp):
-            module._forward_method = module.forward_native
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(mm_encoder_attention, "vit_torch_sdpa_wrapper", torch_sdpa_wrapper)
+    with native_ops_on_cpu(enc):
         yield enc
 
 
@@ -135,9 +170,10 @@ def test_maybe_patch_qwen3_omni_thinker_scoping(
         "vllm_omni_torchtpu.patches.qwen3omni_talker.maybe_patch_qwen3_omni_talker",
         lambda *_: False,
     )
-    with restore_class_attrs(Qwen3OmniMoeAudioEncoder, _PATCHED_ATTRS):
-        orig_forward = Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata
+    with isolate_thinker_patch_targets():
+        orig_audio = Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata
         orig_prepare = Qwen3OmniMoeAudioEncoder.prepare_encoder_metadata
+        orig_vit = Qwen3Omni_VisionTransformer.forward
         assert maybe_patch_qwen3_omni_thinker(architectures) is expected
         if expected:
             assert (
@@ -148,16 +184,16 @@ def test_maybe_patch_qwen3_omni_thinker_scoping(
                 Qwen3OmniMoeAudioEncoder.prepare_encoder_metadata
                 is _prepare_audio_encoder_metadata
             )
+            assert Qwen3Omni_VisionTransformer.forward is _padded_vit_forward
             assert Qwen3OmniMoeAudioEncoder._tpu_enforce_eager is False
             assert (
                 apply_omni_ar_model_patches(architectures, enforce_eager=True) is False
             )
             assert Qwen3OmniMoeAudioEncoder._tpu_enforce_eager is True
         else:
-            assert (
-                Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata is orig_forward
-            )
+            assert Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata is orig_audio
             assert Qwen3OmniMoeAudioEncoder.prepare_encoder_metadata is orig_prepare
+            assert Qwen3Omni_VisionTransformer.forward is orig_vit
 
 
 def test_qwen3_omni_archs_pinned_to_omni_registry() -> None:
@@ -377,7 +413,9 @@ def test_cu_seqlens_grouping_respects_block_size() -> None:
         )
         for idx in range(70)
     ]
-    groups = qwen3omni_thinker._group_audio_slices(slices, _AUDIO_CHUNK_BUCKETS[-1], 52)
+    groups = qwen3omni_thinker._group_slices(
+        slices, [(s.num_chunks, 2) for s in slices], _AUDIO_CHUNK_BUCKETS[-1]
+    )
     assert len(groups) == 2
     assert all(len(group) * 2 + 2 <= _CU_SEQLENS_BLOCK_SIZE for group in groups)
 
@@ -508,3 +546,166 @@ def test_precompile_omni_ar_encoders_respects_audio_limit(
     timed = _make_timed_recorder([])
     precompile_omni_ar_encoders(sentinel, 512, multimodal_config=mm_config, timed=timed)
     assert calls == ([(sentinel, 512, timed)] if expect_called else [])
+
+
+@pytest.mark.parametrize(
+    ("val", "expected"),
+    [
+        (2048, 2048),
+        (2049, 4096),
+        (16384, 16384),
+        (16385, 16896),
+    ],
+)
+def test_select_bucket_falls_back_to_aligned_size(val: int, expected: int) -> None:
+    assert _select_bucket(val, _VISION_PATCH_BUCKETS, align=512) == expected
+
+
+@pytest.mark.parametrize(
+    ("grid", "expected_chunks"),
+    [
+        pytest.param([[1, 20, 30]], [2048], id="small_image_600"),
+        pytest.param([[1, 50, 60]], [4096], id="medium_image_3000"),
+        pytest.param([[8, 20, 30]], [8192], id="video_4800"),
+        pytest.param([[5, 64, 64]], [16384, 4096], id="video_split_4_plus_1"),
+        pytest.param([[1, 20, 30]] * 30, [16384, 2048], id="pack_30_images"),
+        pytest.param(
+            [[5, 64, 64], [1, 20, 30]],
+            [16384, 8192],
+            id="split_video_tail_packed_with_image",
+        ),
+        pytest.param([[130, 8, 8]], [8192, 2048], id="cu_seqlens_126_frame_split"),
+    ],
+)
+@torch.no_grad()
+def test_qwen3_omni_vit_frame_chunking_and_parity(
+    omni_ctx: None,
+    monkeypatch: pytest.MonkeyPatch,
+    grid: list[list[int]],
+    expected_chunks: list[int],
+) -> None:
+    """Verify ViT bucketing, greedy item packing, frame chunking, and parity."""
+    orig_vit_forward = Qwen3Omni_VisionTransformer.forward
+    assert maybe_patch_qwen3_omni_thinker(THINKER_ARCHS) is True
+
+    torch.manual_seed(0)
+    cfg = TINY_VISION_CONFIG
+    vit_patched = Qwen3Omni_VisionTransformer(cfg, norm_eps=1e-6).eval()
+    init_test_weights(vit_patched, seed=0)
+    vit_ref = Qwen3Omni_VisionTransformer(cfg, norm_eps=1e-6).eval()
+    vit_ref.load_state_dict(vit_patched.state_dict())
+    vit_ref.forward = MethodType(orig_vit_forward, vit_ref)
+
+    seen_shapes: list[int] = []
+    seen_meta: list[tuple[tuple[int, ...], Any]] = []
+    orig_fwd_meta = vit_patched.forward_with_encoder_metadata
+
+    def _spy_fwd_meta(x_in: torch.Tensor, meta: dict[str, Any]) -> torch.Tensor:
+        seen_meta.append((tuple(meta["cu_seqlens"].shape), meta["max_seqlen"]))
+        return orig_fwd_meta(x_in, meta)
+
+    monkeypatch.setattr(vit_patched, "forward_with_encoder_metadata", _spy_fwd_meta)
+    handle = vit_patched.blocks[0].register_forward_hook(
+        lambda _mod, args, _out: seen_shapes.append(int(args[0].shape[0]))
+    )
+    total_patches = sum(t * h * w for t, h, w in grid)
+    patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size**2
+    generator = torch.Generator().manual_seed(total_patches)
+    x = torch.randn(total_patches, patch_dim, generator=generator)
+    grid_tensor = torch.tensor(grid, dtype=torch.int32)
+
+    monkeypatch.setattr(nn.Module, "cpu", _forbid_module_cpu)
+    try:
+        with native_ops_on_cpu(vit_patched, vit_ref):
+            out_patched = vit_patched(x, grid_tensor)
+            out_ref = vit_ref(x, grid_tensor)
+    finally:
+        handle.remove()
+
+    assert seen_shapes == expected_chunks
+    assert seen_meta == [((_CU_SEQLENS_BLOCK_SIZE,), None)] * len(expected_chunks)
+    assert out_patched.shape == out_ref.shape
+    assert torch.allclose(out_patched, out_ref, atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_qwen3_omni_vit_edge_cases(
+    omni_ctx: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify encoder_metadata passthrough, list grid, empty grid, and validation."""
+    assert maybe_patch_qwen3_omni_thinker(THINKER_ARCHS) is True
+    cfg = TINY_VISION_CONFIG
+    vit = Qwen3Omni_VisionTransformer(cfg, norm_eps=1e-6).eval()
+    init_test_weights(vit, seed=0)
+    patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size**2
+
+    # 1. Explicit encoder_metadata bypasses bucketing directly.
+    sentinel_meta = {"cu_seqlens": torch.tensor([0, 4], dtype=torch.int32)}
+    sentinel_out = torch.ones(1, cfg.out_hidden_size * 3)
+    seen_passthrough: list[dict[str, Any]] = []
+    orig_fwd_meta = vit.forward_with_encoder_metadata
+
+    def _record_passthrough(_x_in: torch.Tensor, meta: dict[str, Any]) -> torch.Tensor:
+        seen_passthrough.append(meta)
+        return sentinel_out
+
+    monkeypatch.setattr(vit, "forward_with_encoder_metadata", _record_passthrough)
+    assert vit(torch.zeros(4, patch_dim), None, encoder_metadata=sentinel_meta) is (
+        sentinel_out
+    )
+    assert seen_passthrough == [sentinel_meta]
+
+    # 2. Oversized single frame (> 16384) falls back to 512-aligned bucket.
+    oversized_shapes: list[int] = []
+    monkeypatch.setattr(vit, "prepare_encoder_metadata", lambda _grid: {})
+
+    def _record_oversized(x_in: torch.Tensor, _meta: dict[str, Any]) -> torch.Tensor:
+        oversized_shapes.append(x_in.shape[0])
+        return torch.zeros(x_in.shape[0] // 4, cfg.out_hidden_size * 3)
+
+    monkeypatch.setattr(vit, "forward_with_encoder_metadata", _record_oversized)
+    out_over = vit(torch.zeros(16900, patch_dim), [[1, 130, 130]])
+    assert oversized_shapes == [17408]
+    assert out_over.shape == (16900 // 4, cfg.out_hidden_size * 3)
+
+    # Restore real forward_with_encoder_metadata for remaining checks.
+    monkeypatch.setattr(vit, "forward_with_encoder_metadata", orig_fwd_meta)
+
+    # 3. Missing grid_thw without encoder_metadata raises ValueError.
+    with pytest.raises(ValueError, match="grid_thw is required"):
+        vit(torch.zeros(4, patch_dim), None)
+
+    # 4. Mismatched grid coverage raises RuntimeError matching upstream.
+    with pytest.raises(
+        RuntimeError, match="vision grid covers 16 patches, input has 8"
+    ):
+        vit(torch.zeros(8, patch_dim), [[1, 4, 4]])
+
+    # 5. Empty grid returns empty tensor with DeepStack output width.
+    empty_out = vit(torch.empty(0, patch_dim), torch.empty((0, 3), dtype=torch.int32))
+    assert empty_out.shape == (0, cfg.out_hidden_size * 3)
+
+    # 6. Thinker mixin _process_image_input / _process_video_input reach patched ViT.
+    holder = SimpleNamespace(visual=vit)
+    with native_ops_on_cpu(vit):
+        img_out = Qwen3OmniMoeConditionalGenerationMixin._process_image_input(
+            holder,
+            {
+                "type": "pixel_values",
+                "pixel_values": torch.randn(16, patch_dim),
+                "image_grid_thw": torch.tensor([[1, 4, 4]], dtype=torch.int32),
+            },
+        )
+        vid_out = Qwen3OmniMoeConditionalGenerationMixin._process_video_input(
+            holder,
+            {
+                "type": "pixel_values_videos",
+                "pixel_values_videos": torch.randn(32, patch_dim),
+                "video_grid_thw": torch.tensor([[2, 4, 4]], dtype=torch.int32),
+            },
+        )
+    assert len(img_out) == 1
+    assert img_out[0].shape == (4, cfg.out_hidden_size * 3)
+    assert len(vid_out) == 1
+    assert vid_out[0].shape == (8, cfg.out_hidden_size * 3)

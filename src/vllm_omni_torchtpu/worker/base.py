@@ -22,10 +22,11 @@ class OmniTPUWorkerBase(TPUWorker):
     """Base TPU worker for vLLM-Omni stages, counterpart of ``OmniGPUWorkerBase``.
 
     Extends ``TPUWorker`` with the vLLM-Omni orchestrator ``collective_rpc``
-    interface (``handle_sleep_task``, ``handle_wake_task``, and
-    ``encoder_loaded``) while inheriting TPU device initialization, model
-    loading, XLA compilation, and HBM KV-cache profiling
-    (``determine_available_memory``) from ``TPUWorker``.
+    interface (``handle_sleep_task``, ``handle_wake_task``,
+    ``encoder_loaded``, and ``get_stage_post_warmup_memory_stats``) while
+    inheriting TPU device initialization, model loading, XLA compilation, and
+    HBM KV-cache profiling (``determine_available_memory``) from
+    ``TPUWorker``.
     """
 
     def handle_sleep_task(self, task: Any) -> Any:
@@ -41,3 +42,23 @@ class OmniTPUWorkerBase(TPUWorker):
             "Querying encoder availability (reference-audio voice cloning) is not "
             "supported for Omni stages on TPU."
         )
+
+    def get_stage_post_warmup_memory_stats(self) -> dict[str, int] | None:
+        """Return optional post-warmup model memory stats on rank 0.
+
+        Mirrors ``OmniGPUWorkerBase.get_stage_post_warmup_memory_stats`` for
+        the vLLM-Omni orchestrator's post-warmup ``collective_rpc``.
+        """
+        if self.rank != 0:
+            return None
+        model = self.model_runner.get_model()
+        get_stats = getattr(model, "get_stage_post_warmup_memory_stats", None)
+        if get_stats is None:
+            return None
+        stats = get_stats()
+        if stats is None:
+            return None
+        return {
+            "allocated_bytes": stats.allocated_bytes,
+            "reserved_bytes": stats.reserved_bytes,
+        }

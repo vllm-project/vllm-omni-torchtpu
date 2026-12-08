@@ -46,10 +46,11 @@ This pipeline shares infrastructure and scheduling rules with
   on `cpu_64_core`, and TPU steps run on `kube` (`podTemplate: tpu-launcher`)
   using `tpu7x-standard-1t/1x1x1` and `tpu7x-standard-4t/2x2x1`.
 - **Priority classes**: `bootstrap.py` sets `priority:` (`JOB_PRIORITY`) and
-  Kueue `WORKLOAD_PRIORITY` to `oncall-fix` (`12`), `post-merge` (`11`),
-  `pre-merge` (`6`), `nightly` (`6`, for `NIGHTLY=1` builds of `main` and
-  `releases/vX.Y.Z`), `other` (`2`, unclassed), or `unclassed-nightly` (`1`,
-  other `NIGHTLY=1` builds and `TORCHTPU_NIGHTLY=1`).
+  Kueue `WORKLOAD_PRIORITY` to `release` (`12`, Kueue `oncall-fix`, for any
+  non-PR build on `releases/vX.Y.Z`, nightly or not), `oncall-fix` (`12`),
+  `post-merge` (`11`, `main`), `pre-merge` (`6`), `nightly` (`6`, `NIGHTLY=1`
+  on `main`), `other` (`2`, unclassed), or `unclassed-nightly` (`1`, other
+  `NIGHTLY=1` builds and `TORCHTPU_NIGHTLY=1`).
 - **Per-author PR cap**: `cap_pr_tpu_concurrency.py` puts PR TPU steps in
   `tpu-pr/<author-email>` (`concurrency: 40`, `eager`), sharing one 40-job cap
   across `vllm-torchtpu` and `vllm-omni-torchtpu` PRs.

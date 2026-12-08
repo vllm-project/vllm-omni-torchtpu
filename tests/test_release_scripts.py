@@ -791,12 +791,15 @@ def test_bootstrap_skips_docs_only_on_normal_commit(
 @pytest.mark.parametrize(
     ("branch", "extra_env", "kind"),
     [
-        ("releases/v0.34.0", {"NIGHTLY": "1"}, "nightly"),
+        ("releases/v0.34.0", {"NIGHTLY": "1"}, "release"),
+        ("releases/v0.34.0", {}, "release"),
+        ("releases/v0.34.0", {"TORCHTPU_NIGHTLY": "1"}, "release"),
+        ("releases/v0.34.0", {"BUILDKITE_PULL_REQUEST": "99"}, "pre-merge"),
         ("main", {"NIGHTLY": "1"}, "nightly"),
+        ("main", {"TORCHTPU_NIGHTLY": "1"}, "unclassed-nightly"),
         ("mehdy/full-suite", {"NIGHTLY": "1"}, "unclassed-nightly"),
         ("releases/v0.34", {"NIGHTLY": "1"}, "unclassed-nightly"),
-        ("releases/v0.34.0", {"TORCHTPU_NIGHTLY": "1"}, "unclassed-nightly"),
-        ("releases/v0.34.0", {}, "other"),
+        ("releases/v0.34", {}, "other"),
         ("main", {}, "post-merge"),
     ],
 )
@@ -807,9 +810,14 @@ def test_build_kind(branch: str, extra_env: dict[str, str], kind: str) -> None:
     assert bootstrap.build_kind(ctx) == kind
 
 
-def test_bootstrap_release_nightly_gets_nightly_priority_class(
+@pytest.mark.parametrize("extra_env", [{"NIGHTLY": "1"}, {}])
+def test_bootstrap_release_branch_gets_higher_priority_than_main(
     monkeypatch: pytest.MonkeyPatch,
+    extra_env: dict[str, str],
 ) -> None:
+    assert bootstrap.PRIORITIES["release"][0] > bootstrap.PRIORITIES["post-merge"][0], (
+        bootstrap.PRIORITIES
+    )
     calls: list[tuple[tuple[str, ...], str | None]] = []
     monkeypatch.setattr(bootstrap, "_agent", _fake_agent_recorder(calls))
     monkeypatch.setattr(bootstrap, "_changed_files", lambda *a, **kw: [])
@@ -818,21 +826,24 @@ def test_bootstrap_release_nightly_gets_nightly_priority_class(
         env={
             "BUILDKITE_BRANCH": "releases/v0.34.0",
             "BUILDKITE_COMMIT": "abc1234",
-            "BUILDKITE_MESSAGE": "pre-release nightly run",
+            "BUILDKITE_MESSAGE": "release branch run",
             "BUILDKITE_SOURCE": "ui",
             "BUILDKITE_PULL_REQUEST": "false",
-            "NIGHTLY": "1",
+            **extra_env,
         }
     )
 
     assert rc == 0
     meta = {args[2]: args[3] for args, _ in calls if args[:2] == ("meta-data", "set")}
-    assert meta["JOB_PRIORITY"] == "6", meta
-    assert meta["WORKLOAD_PRIORITY"] == "nightly", meta
+    assert meta["JOB_PRIORITY"] == "12", meta
+    assert meta["WORKLOAD_PRIORITY"] == "oncall-fix", meta
     uploads = [payload for args, payload in calls if args[:2] == ("pipeline", "upload")]
     assert len(uploads) == 1
     assert uploads[0] is not None
-    assert uploads[0].startswith("priority: 6\n"), uploads[0][:40]
+    assert uploads[0].startswith("priority: 12\n"), uploads[0][:40]
+    assert not any(
+        args[:1] == ("annotate",) and "oncall-fix" in args for args, _ in calls
+    ), calls
 
 
 def test_bootstrap_runs_nightly_on_docs_only_release_commit(

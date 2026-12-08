@@ -125,15 +125,20 @@ class BuildContext:
 # Build kind -> (Buildkite job priority, Kueue workload priority class).
 # Adapted from vllm-project/vllm-torchtpu `.buildkite/scripts/bootstrap.py` at
 # commit 833f1e07497a5b2f563bee2d11a8e435fae3e3b4 (PRIORITIES and build_kind).
-# Change from upstream: a NIGHTLY=1 build of a release branch is a `nightly`
-# build like the one on main, because ci_gate.py needs its nightly steps.
+# Change from upstream: any non-PR build on a release branch (`releases/vX.Y.Z`,
+# whether `NIGHTLY=1` or not) takes the `release` kind, above `main`
+# (`post-merge`: 11 / `post-merge`) at job priority 12 and the fleet's highest
+# Kueue class (`oncall-fix`), because ci_gate.py and release validation should
+# not queue behind `main` or PR traffic.
 # A kube step waits twice: for a Buildkite agent pod, which Buildkite fills by
 # job priority, and then for TPU chips, which Kueue hands out by class. Equal
-# priorities go in order of age. The `nightly` kind ties with pull requests at
-# job priority 6 and takes the fleet's `nightly` Kueue class, so it waits only
-# for the pull requests queued before it. Unclassed, it waits behind every pull
-# request. Other NIGHTLY=1 builds and TORCHTPU_NIGHTLY canaries stay unclassed.
+# priorities go in order of age. The `nightly` kind on `main` ties with pull
+# requests at job priority 6 and takes the fleet's `nightly` Kueue class, so it
+# waits only for the pull requests queued before it. Unclassed, it waits behind
+# every pull request. Other NIGHTLY=1 builds and TORCHTPU_NIGHTLY canaries stay
+# unclassed.
 PRIORITIES: dict[str, tuple[int, str | None]] = {
+    "release": (12, "oncall-fix"),
     "oncall-fix": (12, "oncall-fix"),
     "post-merge": (11, "post-merge"),
     "pre-merge": (6, "pre-merge"),
@@ -150,12 +155,12 @@ _RELEASE_BRANCH_RE = re.compile(
 
 def build_kind(ctx: BuildContext) -> str:
     """Classify the build into one of the `PRIORITIES` keys."""
+    if not ctx.is_pr and _RELEASE_BRANCH_RE.match(ctx.branch):
+        return "release"
     if ctx.torchtpu_nightly_env:
         return "unclassed-nightly"
     if ctx.nightly_env:
-        if ctx.branch == "main" or _RELEASE_BRANCH_RE.match(ctx.branch):
-            return "nightly"
-        return "unclassed-nightly"
+        return "nightly" if ctx.branch == "main" else "unclassed-nightly"
     if ctx.is_oncall_fix:
         return "oncall-fix"
     if ctx.is_pr:

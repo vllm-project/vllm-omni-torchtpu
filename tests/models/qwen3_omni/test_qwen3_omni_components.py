@@ -29,6 +29,7 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder as HfQwen3OmniMoeAudioEncoder,
 )
+from vllm.multimodal.utils import set_mm_embedding_modality
 from vllm_omni.model_executor.models.common.qwen3_code_predictor import (
     CodePredictorWrapper,
     CodePredictorWrapperConfig,
@@ -47,6 +48,7 @@ from tests.models.qwen3_omni.utils import (
 from tests.omni_test_utils import (
     assert_all_loaded,
     assert_parity,
+    build_qwen3_omni_thinker_stub,
     init_test_weights,
     isolate_thinker_patch_targets,
     native_ops_on_cpu,
@@ -59,7 +61,9 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_vit_forward,
     maybe_patch_qwen3_omni_thinker,
     maybe_precompile_qwen3_omni_audio_encoder,
+    maybe_precompile_qwen3_omni_vision_encoder,
 )
+from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
 
 AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     num_mel_bins=128,
@@ -647,3 +651,219 @@ def test_vision_encoder_reuses_compiled_graph_within_bucket(
         f"Unexpected XLA cache growth within 2048 vision bucket: "
         f"{xla_before} -> {xla_after}"
     )
+
+
+@torch.no_grad()
+def test_vision_precompile_warms_reachable_buckets_on_tpu(
+    vision_encoders: tuple[Qwen3Omni_VisionTransformer, Qwen3Omni_VisionTransformer],
+) -> None:
+    """Precompiling reachable vision buckets avoids recompiles on a real TPU probe."""
+    vit_tpu, _ = vision_encoders
+    warmed = maybe_precompile_qwen3_omni_vision_encoder(
+        SimpleNamespace(thinker=SimpleNamespace(visual=vit_tpu)), 512
+    )
+    assert warmed == (2048,)
+    torch.accelerator.synchronize()
+    xla_before = len(torch.tpu._get_cache_stats().per_entry_stats)
+    patch_dim = (
+        VISION_CONFIG.in_channels
+        * VISION_CONFIG.temporal_patch_size
+        * VISION_CONFIG.patch_size**2
+    )
+    pixels = torch.randn(16 * 24, patch_dim, device="tpu", dtype=torch.bfloat16)
+    out = vit_tpu(pixels, torch.tensor([[1, 16, 24]], dtype=torch.int32))
+    assert out.shape[0] == (16 * 24) // (VISION_CONFIG.spatial_merge_size**2)
+    torch.accelerator.synchronize()
+    xla_after = len(torch.tpu._get_cache_stats().per_entry_stats)
+    assert xla_after == xla_before
+
+
+@pytest.mark.parametrize(
+    (
+        "input_ids_list",
+        "vis_positions",
+        "aud_positions",
+        "vis_modality",
+        "wrap_thinker",
+    ),
+    [
+        pytest.param(
+            [1, 10, 10, 11, 10, 11, 2, 3],
+            [1, 2, 4],
+            [3, 5],
+            "video",
+            False,
+            id="interleaved_video_audio",
+        ),
+        pytest.param(
+            [1, 12, 12, 2, 11, 11, 3, 4],
+            [1, 2],
+            [4, 5],
+            "image",
+            False,
+            id="non_interleaved_image_audio",
+        ),
+        pytest.param(
+            [1, 12, 12, 2, 11, 11, 3, 4],
+            [1, 2],
+            [4, 5],
+            "image",
+            True,
+            id="wrapped_non_interleaved_image_audio",
+        ),
+    ],
+)
+@torch.no_grad()
+def test_multimodal_merge_and_embed_input_ids_on_tpu(
+    encoders,
+    input_ids_list: list[int],
+    vis_positions: list[int],
+    aud_positions: list[int],
+    vis_modality: str,
+    wrap_thinker: bool,
+) -> None:
+    """Verify runner mixed-dim slicing, embed_input_ids, and DeepStack clear on TPU."""
+    del encoders
+    tpu_dev = torch.device("tpu")
+    hidden_size = 16
+    deepstack_layers = 2
+    num_tokens = len(input_ids_list)
+    vis_width = hidden_size * (1 + deepstack_layers)
+
+    input_ids_cpu = torch.tensor(input_ids_list, dtype=torch.long)
+    is_mm_cpu = torch.zeros(num_tokens, dtype=torch.bool)
+    is_mm_cpu[vis_positions + aud_positions] = True
+    vis_cpu = torch.arange(len(vis_positions) * vis_width, dtype=torch.float32).reshape(
+        len(vis_positions), vis_width
+    )
+    aud_cpu = torch.arange(
+        100, 100 + len(aud_positions) * hidden_size, dtype=torch.float32
+    ).reshape(len(aud_positions), hidden_size)
+
+    thinker = build_qwen3_omni_thinker_stub(
+        hidden_size=hidden_size,
+        deepstack_layers=deepstack_layers,
+        max_tokens=num_tokens,
+        device=tpu_dev,
+    )
+    for buf in thinker.deepstack_input_embeds:
+        buf.fill_(99.0)
+    thinker.deepstack_input_embeds_num_tokens = num_tokens
+
+    runner = TPUARModelRunner.__new__(TPUARModelRunner)
+    runner.supports_mm_inputs = True
+    runner.model = (
+        SimpleNamespace(thinker=thinker, embed_input_ids=thinker.embed_input_ids)
+        if wrap_thinker
+        else thinker
+    )
+    runner._omni_mm_embeds_list = [
+        set_mm_embedding_modality(vis_cpu.to(tpu_dev), vis_modality),
+        set_mm_embedding_modality(aud_cpu.to(tpu_dev), "audio"),
+    ]
+    row_indices = torch.arange(len(vis_positions) + len(aud_positions))
+    out_ids, merged_tpu = runner._get_model_inputs(
+        input_ids_cpu.to(tpu_dev), ([row_indices], is_mm_cpu[:-2])
+    )
+
+    expected_main = input_ids_cpu.float().unsqueeze(-1).expand(-1, hidden_size) * 0.1
+    expected_main = expected_main.clone()
+    expected_main[vis_positions] = vis_cpu[:, :hidden_size]
+    expected_main[aud_positions] = aud_cpu
+    assert (
+        out_ids is None and merged_tpu is not None and merged_tpu.device.type == "tpu"
+    )
+    assert torch.allclose(merged_tpu.cpu(), expected_main)
+    assert thinker.deepstack_input_embeds_num_tokens == num_tokens
+    for layer_idx in range(deepstack_layers):
+        expected_ds = torch.zeros((num_tokens, hidden_size))
+        c = (layer_idx + 1) * hidden_size
+        expected_ds[vis_positions] = vis_cpu[:, c : c + hidden_size]
+        assert torch.allclose(
+            thinker.deepstack_input_embeds[layer_idx][:num_tokens].cpu(), expected_ds
+        )
+
+    # Follow-up text-only step clears stale DeepStack buffers.
+    runner._omni_mm_embeds_list = None
+    text_ids = torch.arange(1, num_tokens + 1, dtype=torch.long)
+    _, text_out = runner._get_model_inputs(
+        text_ids.to(tpu_dev), ([], torch.zeros(num_tokens, dtype=torch.bool))
+    )
+    assert text_out is not None
+    assert torch.allclose(
+        text_out.cpu(), text_ids.float().unsqueeze(-1).expand(-1, hidden_size) * 0.1
+    )
+    assert thinker.deepstack_input_embeds_num_tokens == 0
+    for buf in thinker.deepstack_input_embeds:
+        assert torch.equal(
+            buf[:num_tokens].cpu(), torch.zeros((num_tokens, hidden_size))
+        )
+
+
+@pytest.mark.parametrize(
+    ("step_kind", "stale_tokens", "expect_ds_sync"),
+    [
+        pytest.param("vision", 0, True, id="vision_clean_updates_and_syncs"),
+        pytest.param("vision", 4, True, id="vision_stale_clears_and_syncs"),
+        pytest.param("text_only", 4, True, id="text_clears_stale_and_syncs"),
+        pytest.param("text_only", 0, False, id="text_clean_no_sync"),
+    ],
+)
+@torch.no_grad()
+def test_deepstack_async_sync_gating_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+    encoders,
+    step_kind: str,
+    stale_tokens: int,
+    expect_ds_sync: bool,
+) -> None:
+    """Verify async synchronize_tensors gating on real TPU DeepStack buffers."""
+    del encoders
+    tpu_dev = torch.device("tpu")
+    hidden_size = 8
+    thinker = build_qwen3_omni_thinker_stub(
+        hidden_size=hidden_size, max_tokens=8, device=tpu_dev
+    )
+    if stale_tokens:
+        for buf in thinker.deepstack_input_embeds:
+            buf[:stale_tokens].fill_(7.0)
+    thinker.deepstack_input_embeds_num_tokens = stale_tokens
+    runner = TPUARModelRunner.__new__(TPUARModelRunner)
+    runner.supports_mm_inputs = True
+    runner.model = SimpleNamespace(
+        thinker=thinker, embed_input_ids=thinker.embed_input_ids
+    )
+
+    from vllm_torchtpu.utils import synchronize_tensors as real_sync
+
+    sync_calls: list[bool] = []
+
+    def _spy_sync(tensors: Any, wait: bool = True) -> None:
+        sync_calls.append(wait)
+        real_sync(tensors, wait=wait)
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.synchronize_tensors", _spy_sync
+    )
+    gen = torch.Generator().manual_seed(23)
+    vis_cpu = torch.randn(2, hidden_size * 3, generator=gen)
+    if step_kind == "vision":
+        ids = torch.tensor([1, 12, 12, 2], dtype=torch.long, device=tpu_dev)
+        mm_in: Any = (
+            [set_mm_embedding_modality(vis_cpu.to(tpu_dev), "image")],
+            torch.tensor([False, True, True, False]),
+        )
+    else:
+        ids = torch.tensor([1, 2, 3, 4], dtype=torch.long, device=tpu_dev)
+        mm_in = ([], torch.zeros(4, dtype=torch.bool))
+
+    runner._get_model_inputs(ids, mm_in)
+    torch.accelerator.synchronize()
+    assert sync_calls == ([False] if expect_ds_sync else [])
+    if step_kind == "vision":
+        for layer_idx, buf in enumerate(thinker.deepstack_input_embeds):
+            col = (layer_idx + 1) * hidden_size
+            assert torch.allclose(buf[[0, 3]].cpu(), torch.zeros(2, hidden_size))
+            assert torch.allclose(
+                buf[[1, 2]].cpu(), vis_cpu[:, col : col + hidden_size]
+            )

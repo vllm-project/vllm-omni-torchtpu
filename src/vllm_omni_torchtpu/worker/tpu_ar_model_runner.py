@@ -23,6 +23,10 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     needs_omni_connector,
 )
 
+from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+    maybe_patch_qwen3_omni_thinker,
+    maybe_precompile_qwen3_omni_audio_encoder,
+)
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
 
 # Model capability flags that ``GPUARModelRunner`` reads (through
@@ -71,6 +75,10 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
 
     def load_model(self) -> None:
         """Load the stage model, then refuse one whose hooks nobody would call."""
+        maybe_patch_qwen3_omni_thinker(
+            self.model_config.architectures,
+            enforce_eager=self.enforce_eager,
+        )
         super().load_model()
         model = self.get_model()
         has_unsupported_flags = [
@@ -86,6 +94,28 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
                 "talker's multi-token prediction), which TPUARModelRunner does not "
                 "run yet."
             )
+
+    def capture_model(self) -> None:
+        """Precompile backbone and reachable static audio encoder buckets on TPU."""
+        super().capture_model()
+        if self.enforce_eager or not self._pp_is_first:
+            return
+        mm_config = getattr(self.model_config, "multimodal_config", None)
+        if mm_config is not None and mm_config.get_limit_per_prompt("audio") == 0:
+            return
+        max_audio_tokens = (
+            self.mm_budget.get_encoder_budget()
+            if self.mm_budget is not None
+            else self.scheduler_config.max_num_encoder_input_tokens
+        )
+        max_model_len = getattr(self.model_config, "max_model_len", None)
+        if max_model_len is not None:
+            max_audio_tokens = min(max_audio_tokens, max_model_len)
+        maybe_precompile_qwen3_omni_audio_encoder(
+            self.model,
+            max_audio_tokens,
+            timed=self._precompile_timed,
+        )
 
     def forward_model(
         self,

@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU vs. float32 CPU parity tests for the Qwen3-Omni Audio Encoder."""
+"""TPU vs. float32 CPU parity and recompile tests for the Qwen3-Omni Audio Encoder."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -31,6 +33,12 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
 from tests.omni_test_utils import (
     assert_all_loaded,
     assert_parity,
+    restore_class_attrs,
+)
+from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+    _padded_audio_forward_with_encoder_metadata,
+    maybe_patch_qwen3_omni_thinker,
+    maybe_precompile_qwen3_omni_audio_encoder,
 )
 
 AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
@@ -45,21 +53,20 @@ AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     n_window_infer=400,
 )
 
-# Sub-second odd/even CNN widths ([50], [79]), exact and off-by-one window
-# multiples ([800], [801]), multi-clip packing ([800, 801], [801, 800],
-# [2000, 2000]) and long multi-window clips ([12800], [12801, 200],
-# [25601, 200]).
+# Exercises all 5 buckets (8, 16, 32, 64, 128), sub-second odd/even CNN widths
+# ([50], [79]), multi-clip packing ([800, 801], [801, 800], [2000, 2000]), and
+# >128 multi-pass splits with dead-segment isolation ([12801, 200], [25601, 200]).
 PARITY_CASES = [
-    pytest.param([50], id="50"),
-    pytest.param([79], id="79"),
-    pytest.param([800], id="800"),
-    pytest.param([801], id="801"),
-    pytest.param([800, 801], id="800_801"),
-    pytest.param([801, 800], id="801_800"),
-    pytest.param([2000, 2000], id="2000_2000"),
-    pytest.param([12800], id="12800"),
-    pytest.param([12801, 200], id="12801_200"),
-    pytest.param([25601, 200], id="25601_200"),
+    pytest.param([50], [8], id="50"),
+    pytest.param([79], [8], id="79"),
+    pytest.param([800], [8], id="800"),
+    pytest.param([801], [16], id="801"),
+    pytest.param([800, 801], [32], id="800_801"),
+    pytest.param([801, 800], [32], id="801_800"),
+    pytest.param([2000, 2000], [64], id="2000_2000"),
+    pytest.param([12800], [128], id="12800"),
+    pytest.param([12801, 200], [128, 8], id="12801_200"),
+    pytest.param([25601, 200], [128, 128, 8], id="25601_200"),
 ]
 
 # (max relative L2, max abs) vs float32 HF CPU reference on TPU v6e and v7x.
@@ -67,32 +74,92 @@ ATTN_LIMITS = (1.0e-2, 3.0e-3)
 LAYER_LIMITS = (8.0e-3, 5.5e-2)
 END_TO_END_LIMITS = (1.5e-2, 3.5e-3)
 
+_PATCHED_ATTRS = ("forward_with_encoder_metadata", "_tpu_enforce_eager")
+
+
+class _TrackingBuckets(dict[int, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]]):
+    """Dict subclass recording each compiled bucket key used during a forward call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.used: list[int] = []
+
+    def get(self, key: int, default: Any = None) -> Any:
+        val = super().get(key, default)
+        if val is not None:
+            self.used.append(key)
+        return val
+
+    def __setitem__(
+        self,
+        key: int,
+        value: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> None:
+        self.used.append(key)
+        super().__setitem__(key, value)
+
 
 def _make_mel_features(n_frames: int, seed: int = 0) -> torch.Tensor:
     generator = torch.Generator().manual_seed(seed)
     return torch.randn(AUDIO_CONFIG.num_mel_bins, n_frames, generator=generator)
 
 
+def _run_tpu_audio_with_metadata(
+    encoder: Qwen3OmniMoeAudioEncoder,
+    clip_lengths: list[int],
+) -> torch.Tensor:
+    features = torch.cat(
+        [_make_mel_features(n, seed=idx) for idx, n in enumerate(clip_lengths)],
+        dim=1,
+    )
+    feats_tpu = features.to(device="tpu", dtype=torch.bfloat16)
+    metadata = encoder.prepare_encoder_metadata(clip_lengths)
+    out = encoder.forward_with_encoder_metadata(feats_tpu, metadata)
+    torch.accelerator.synchronize()
+    return out
+
+
 @pytest.fixture(scope="module")
 def encoders(
     omni_ctx: None,
-) -> Iterator[tuple[Qwen3OmniMoeAudioEncoder, HfQwen3OmniMoeAudioEncoder]]:
+) -> Iterator[
+    tuple[
+        Qwen3OmniMoeAudioEncoder,
+        HfQwen3OmniMoeAudioEncoder,
+        Callable[..., torch.Tensor],
+    ]
+]:
     if not torch.accelerator.is_available():
         pytest.fail("Needs a TPU.")
 
-    torch.manual_seed(0)
-    ref = HfQwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
+    cls = Qwen3OmniMoeAudioEncoder
+    upstream_forward_with_metadata = cls.forward_with_encoder_metadata
+    assert (
+        upstream_forward_with_metadata
+        is not _padded_audio_forward_with_encoder_metadata
+    )
 
-    tpu = Qwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
-    loaded = tpu.load_weights(ref.named_parameters())
-    assert_all_loaded(loaded, tpu)
-    tpu = tpu.to(device="tpu", dtype=torch.bfloat16)
-    yield tpu, ref
+    with restore_class_attrs(cls, _PATCHED_ATTRS):
+        maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
+        assert (
+            cls.forward_with_encoder_metadata
+            is _padded_audio_forward_with_encoder_metadata
+        )
+
+        torch.manual_seed(0)
+        ref = HfQwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
+
+        tpu = cls(AUDIO_CONFIG).eval()
+        loaded = tpu.load_weights(ref.named_parameters())
+        assert_all_loaded(loaded, tpu)
+        tpu = tpu.to(device="tpu", dtype=torch.bfloat16)
+        tpu._tpu_compiled_buckets = _TrackingBuckets()
+        yield tpu, ref, upstream_forward_with_metadata
 
 
 @torch.no_grad()
 def test_audio_encoder_layer_matches_cpu_reference(encoders) -> None:
-    tpu, ref = encoders
+    tpu, ref, _ = encoders
     generator = torch.Generator().manual_seed(0)
     hidden = torch.randn(105, AUDIO_CONFIG.d_model, generator=generator)
     cu_seqlens_cpu = torch.tensor([0, 104, 105], dtype=torch.int32)
@@ -128,13 +195,14 @@ def test_audio_encoder_layer_matches_cpu_reference(encoders) -> None:
     )
 
 
-@pytest.mark.parametrize("clip_lengths", PARITY_CASES)
+@pytest.mark.parametrize(("clip_lengths", "expected_buckets"), PARITY_CASES)
 @torch.no_grad()
 def test_audio_encoder_matches_cpu_reference(
     encoders,
     clip_lengths: list[int],
+    expected_buckets: list[int],
 ) -> None:
-    tpu, ref = encoders
+    tpu, ref, _ = encoders
     features = torch.cat(
         [_make_mel_features(n, seed=idx) for idx, n in enumerate(clip_lengths)],
         dim=1,
@@ -142,18 +210,166 @@ def test_audio_encoder_matches_cpu_reference(
     ref_lens = torch.tensor(clip_lengths, dtype=torch.long)
     reference = ref(features, ref_lens).last_hidden_state
 
+    tracking = tpu._tpu_compiled_buckets
+    tracking.used.clear()
     feats_tpu = features.to(device="tpu", dtype=torch.bfloat16)
-    feature_lens = torch.tensor(clip_lengths, dtype=torch.long, device="tpu")
-    aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)
-    out = tpu(feats_tpu, feature_lens, aftercnn_lens)
+    metadata = tpu.prepare_encoder_metadata(clip_lengths)
+    out = tpu.forward_with_encoder_metadata(feats_tpu, metadata)
 
     expected_tokens = int(_get_feat_extract_output_lengths(ref_lens).sum())
     assert out.device.type == "tpu"
     assert out.shape == (expected_tokens, AUDIO_CONFIG.output_dim)
+    assert tracking.used == expected_buckets
     assert_parity(
         out,
         reference,
         name=f"audio encoder ({clip_lengths} frames)",
+        max_rel_l2=END_TO_END_LIMITS[0],
+        max_abs=END_TO_END_LIMITS[1],
+    )
+
+
+@torch.no_grad()
+def test_audio_encoder_empty_inputs_on_tpu(encoders) -> None:
+    tpu, _, _ = encoders
+    feats_tpu = torch.zeros(
+        (AUDIO_CONFIG.num_mel_bins, 0), device="tpu", dtype=torch.bfloat16
+    )
+    out = tpu.forward_with_encoder_metadata(
+        feats_tpu,
+        {"chunk_lengths": [], "aftercnn_lens": []},
+    )
+    assert out.device.type == "tpu"
+    assert out.dtype == torch.bfloat16
+    assert out.shape == (0, AUDIO_CONFIG.output_dim)
+
+
+@torch.no_grad()
+def test_audio_encoder_enforce_eager_on_tpu(
+    encoders,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify enforce_eager=True skips bucket compilation while preserving parity."""
+    tpu, ref, _ = encoders
+    features = _make_mel_features(250)
+    ref_lens = torch.tensor([250], dtype=torch.long)
+    reference = ref(features, ref_lens).last_hidden_state
+
+    monkeypatch.setattr(Qwen3OmniMoeAudioEncoder, "_tpu_enforce_eager", True)
+    monkeypatch.setattr(tpu, "_tpu_compiled_buckets", {})
+
+    feats_tpu = features.to(device="tpu", dtype=torch.bfloat16)
+    metadata = tpu.prepare_encoder_metadata([250])
+    out = tpu.forward_with_encoder_metadata(feats_tpu, metadata)
+
+    assert out.device.type == "tpu"
+    assert out.shape == (33, AUDIO_CONFIG.output_dim)
+    assert tpu._tpu_compiled_buckets == {}
+    assert_parity(
+        out,
+        reference,
+        name="audio encoder eager (250 frames)",
+        max_rel_l2=END_TO_END_LIMITS[0],
+        max_abs=END_TO_END_LIMITS[1],
+    )
+
+
+@torch.no_grad()
+def test_audio_encoder_static_bucketing_avoids_tpu_recompiles(
+    encoders,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify varied clip lengths within each bucket trigger 0 TPU recompiles.
+
+    Also verifies unpatched upstream ``forward_with_encoder_metadata`` compiles
+    new XLA graphs on distinct lengths within the same bucket, ensuring this
+    check fails if static bucketing is bypassed.
+    """
+    tpu, _, upstream_forward_with_metadata = encoders
+
+    # Warm bucket 8 and bucket 16 with one clip each.
+    _run_tpu_audio_with_metadata(tpu, [420])
+    _run_tpu_audio_with_metadata(tpu, [920])
+
+    xla_before = len(torch.tpu._get_cache_stats().per_entry_stats)
+    dynamo_before = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+
+    # Varied unseen lengths staying inside bucket 8 and bucket 16.
+    for clip_lengths in ([520], [620], [720], [1120], [1320], [1520]):
+        _run_tpu_audio_with_metadata(tpu, clip_lengths)
+
+    xla_after = len(torch.tpu._get_cache_stats().per_entry_stats)
+    dynamo_after = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    assert xla_after == xla_before, (
+        f"Patched static bucketing compiled {xla_after - xla_before} unexpected "
+        "XLA graphs across varied clip lengths within warmed buckets."
+    )
+    assert dynamo_after == dynamo_before, (
+        f"Patched static bucketing traced {dynamo_after - dynamo_before} "
+        "unexpected Dynamo graphs across varied clip lengths within warmed buckets."
+    )
+
+    # Confirm unpatched upstream forward_with_encoder_metadata recompiles on a
+    # different clip length in the same bucket (guarding against vacuous pass).
+    monkeypatch.setattr(
+        Qwen3OmniMoeAudioEncoder,
+        "forward_with_encoder_metadata",
+        upstream_forward_with_metadata,
+    )
+    _run_tpu_audio_with_metadata(tpu, [420])
+    unpatched_before = len(torch.tpu._get_cache_stats().per_entry_stats)
+    _run_tpu_audio_with_metadata(tpu, [620])
+    unpatched_after = len(torch.tpu._get_cache_stats().per_entry_stats)
+    assert unpatched_after > unpatched_before, (
+        "Expected unpatched upstream forward_with_encoder_metadata to compile "
+        "new XLA graphs for distinct clip lengths (420 vs 620 frames)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_audio_tokens", "expected_buckets", "probe_frames", "probe_bucket"),
+    [
+        (512, [8, 16, 32, 64], 250, 8),
+        (8192, [8, 16, 32, 64, 128], 12800, 128),
+    ],
+    ids=["budget_512", "budget_8192"],
+)
+@torch.no_grad()
+def test_audio_encoder_precompile_warms_reachable_buckets_on_tpu(
+    encoders,
+    monkeypatch: pytest.MonkeyPatch,
+    max_audio_tokens: int,
+    expected_buckets: list[int],
+    probe_frames: int,
+    probe_bucket: int,
+) -> None:
+    """Verify runner audio precompile warms reachable TPU buckets upfront."""
+    tpu, ref, _ = encoders
+    tracking = _TrackingBuckets()
+    monkeypatch.setattr(tpu, "_tpu_compiled_buckets", tracking)
+
+    warmed = maybe_precompile_qwen3_omni_audio_encoder(
+        SimpleNamespace(audio_tower=tpu), max_audio_tokens
+    )
+    assert list(warmed) == expected_buckets
+    assert tracking.used == expected_buckets
+    assert sorted(tracking) == expected_buckets
+
+    compiled_fn_before = tracking[probe_bucket]
+    tracking.used.clear()
+    features = _make_mel_features(probe_frames)
+    ref_lens = torch.tensor([probe_frames], dtype=torch.long)
+    reference = ref(features, ref_lens).last_hidden_state
+    metadata = tpu.prepare_encoder_metadata([probe_frames])
+    out = tpu.forward_with_encoder_metadata(
+        features.to(device="tpu", dtype=torch.bfloat16), metadata
+    )
+    assert tracking.used == [probe_bucket]
+    assert tracking[probe_bucket] is compiled_fn_before
+    assert_parity(
+        out,
+        reference,
+        name=f"precompiled audio encoder ({probe_frames} frames)",
         max_rel_l2=END_TO_END_LIMITS[0],
         max_abs=END_TO_END_LIMITS[1],
     )

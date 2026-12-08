@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for src/vllm_omni_torchtpu/worker/tpu_ar_model_runner.py."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -52,6 +53,10 @@ def _stub_tpu_model_runner(monkeypatch: pytest.MonkeyPatch) -> None:
         self.enforce_eager = bool(getattr(self.model_config, "enforce_eager", False))
 
     monkeypatch.setattr(TPUModelRunner, "__init__", _fake_init)
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.maybe_patch_qwen3_omni_thinker",
+        lambda *_, **__: False,
+    )
 
 
 @pytest.fixture
@@ -182,6 +187,41 @@ def test_load_model_checks_per_step_hook_capabilities(
             tpu_ar_model_runner.load_model()
 
 
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_load_model_forwards_enforce_eager_to_thinker_patch(
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_eager: bool,
+) -> None:
+    seen: list[tuple[Any, bool]] = []
+
+    def _record_patch(archs: Any, *, enforce_eager: bool = False) -> bool:
+        seen.append((archs, enforce_eager))
+        return False
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.maybe_patch_qwen3_omni_thinker",
+        _record_patch,
+    )
+    model = _StageModel(torch.zeros(1, 4))
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "load_model",
+        lambda self: setattr(self, "model", model),
+    )
+    vllm_config = SimpleNamespace(
+        model_config=_stage_config(enforce_eager=enforce_eager),
+        speculative_config=None,
+    )
+    runner = TPUARModelRunner(
+        vllm_config,
+        torch.device("tpu"),
+        profiler_rank=0,
+        profiler_world_size=1,
+    )
+    runner.load_model()
+    assert seen == [(["Qwen3OmniMoeForConditionalGeneration"], enforce_eager)]
+
+
 _HIDDEN = torch.arange(8.0).reshape(2, 4)
 _AUX = torch.ones(2, 4)
 _STAGED = (_HIDDEN, {"layer_0": torch.zeros(2, 4)})
@@ -258,3 +298,110 @@ def test_forward_model_supports_plain_vllm_models(
     out, aux = tpu_ar_model_runner.forward_model(ids, pos)
     assert out is expected_out
     assert aux is expected_aux
+
+
+@pytest.mark.parametrize(
+    ("mm_budget_tokens", "max_model_len", "expected_budget"),
+    [
+        (512, 8192, 512),
+        (None, 416, 416),
+        (8192, 8192, 8192),
+    ],
+    ids=["mm_budget_512", "scheduler_cap_model_len_416", "all_5_buckets"],
+)
+def test_capture_model_forwards_audio_budget_to_precompile(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    mm_budget_tokens: int | None,
+    max_model_len: int,
+    expected_budget: int,
+) -> None:
+    events: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "capture_model",
+        lambda self: events.append(("super_capture",)),
+    )
+
+    def _record_precompile(
+        model: Any,
+        max_audio_tokens: int,
+        *,
+        timed: Any = None,
+    ) -> tuple[int, ...]:
+        events.append(("precompile", model, max_audio_tokens, timed))
+        return ()
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner."
+        "maybe_precompile_qwen3_omni_audio_encoder",
+        _record_precompile,
+    )
+
+    def _timed(_label: str) -> Any:
+        return nullcontext()
+
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda _m: 1)
+    model = SimpleNamespace()
+    tpu_ar_model_runner._pp_is_first = True
+    tpu_ar_model_runner._precompile_timed = _timed
+    tpu_ar_model_runner.model = model
+    tpu_ar_model_runner.model_config = _stage_config(
+        max_model_len=max_model_len,
+        multimodal_config=mm_config,
+    )
+    tpu_ar_model_runner.mm_budget = (
+        SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
+        if mm_budget_tokens is not None
+        else None
+    )
+    tpu_ar_model_runner.scheduler_config = SimpleNamespace(
+        max_num_encoder_input_tokens=4096
+    )
+
+    tpu_ar_model_runner.capture_model()
+
+    assert events == [
+        ("super_capture",),
+        ("precompile", model, expected_budget, _timed),
+    ]
+
+
+@pytest.mark.parametrize(
+    "skip_reason",
+    ["enforce_eager", "not_pp_first", "audio_disabled"],
+)
+def test_capture_model_skips_audio_warmup_when_not_applicable(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    skip_reason: str,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "capture_model",
+        lambda self: events.append("super_capture"),
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner."
+        "maybe_precompile_qwen3_omni_audio_encoder",
+        lambda *_, **__: events.append("precompile") or (),
+    )
+
+    mm_limit = 0 if skip_reason == "audio_disabled" else 1
+    tpu_ar_model_runner.enforce_eager = skip_reason == "enforce_eager"
+    tpu_ar_model_runner._pp_is_first = skip_reason != "not_pp_first"
+    tpu_ar_model_runner._precompile_timed = lambda _label: nullcontext()
+    tpu_ar_model_runner.model = SimpleNamespace()
+    tpu_ar_model_runner.model_config = _stage_config(
+        max_model_len=8192,
+        multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda _m: mm_limit),
+    )
+    tpu_ar_model_runner.mm_budget = SimpleNamespace(get_encoder_budget=lambda: 2048)
+    tpu_ar_model_runner.scheduler_config = SimpleNamespace(
+        max_num_encoder_input_tokens=4096
+    )
+
+    tpu_ar_model_runner.capture_model()
+
+    assert events == ["super_capture"]

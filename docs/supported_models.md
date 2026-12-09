@@ -23,8 +23,8 @@ The lanes are defined in
 
 | Model | Validation | Test | Recipe |
 | :--- | :--- | :--- | :--- |
-| `black-forest-labs/FLUX.1-schnell` | PR CI, Nightly | [`test_flux_pr.py`](../tests/models/flux/test_flux_pr.py), [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py) | [FLUX.1-dev recipe](v7x_recipes.md#black-forest-labsflux1-dev-1-device-tp8-cfg2-tp4) (same flags) |
 | `black-forest-labs/FLUX.1-dev` | Nightly, Multichip | [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py), [`test_flux_multirank.py`](../tests/models/flux/test_flux_multirank.py) | [FLUX.1-dev](v7x_recipes.md#black-forest-labsflux1-dev-1-device-tp8-cfg2-tp4) |
+| `black-forest-labs/FLUX.1-schnell` | PR CI, Nightly | [`test_flux_pr.py`](../tests/models/flux/test_flux_pr.py), [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py) | [FLUX.1-dev recipe](v7x_recipes.md#black-forest-labsflux1-dev-1-device-tp8-cfg2-tp4) (same flags) |
 | `black-forest-labs/FLUX.2-klein-4B` | Nightly | [`test_flux_nightly.py`](../tests/models/flux/test_flux_nightly.py) | [FLUX.2-klein-4B](v7x_recipes.md#black-forest-labsflux2-klein-4b-1-device) |
 | `Qwen/Qwen-Image` | Nightly | [`test_qwen_image_nightly.py`](../tests/models/qwen_image/test_qwen_image_nightly.py) | [Qwen-Image](v7x_recipes.md#qwenqwen-image-1-device) |
 
@@ -39,9 +39,9 @@ The lanes are defined in
 
 | Model | Validation | Test | Recipe |
 | :--- | :--- | :--- | :--- |
+| `Lightricks/LTX-2` (video with audio) | Nightly, Multichip | [`test_ltx2_nightly.py`](../tests/models/ltx2/test_ltx2_nightly.py) | [LTX-2](v7x_recipes.md#lightricksltx-2-cfg2-ulysses4) |
 | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | PR CI, Multichip | [`test_wan_pr.py`](../tests/models/wan/test_wan_pr.py), [`test_wan_multirank.py`](../tests/models/wan/test_wan_multirank.py) | |
 | `Wan-AI/Wan2.1-T2V-14B-Diffusers` | Nightly, Multichip | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py), [`test_wan_multirank.py`](../tests/models/wan/test_wan_multirank.py) | |
-| `Lightricks/LTX-2` (video with audio) | Nightly, Multichip | [`test_ltx2_nightly.py`](../tests/models/ltx2/test_ltx2_nightly.py) | [LTX-2](v7x_recipes.md#lightricksltx-2-cfg2-ulysses4) |
 
 ### Image-to-video
 
@@ -49,16 +49,14 @@ The lanes are defined in
 | :--- | :--- | :--- | :--- |
 | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | |
 | `Wan-AI/Wan2.1-I2V-14B-720P-Diffusers` | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | |
-| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` (text-image-to-video) | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | |
 | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | [Wan2.2-I2V-A14B](v7x_recipes.md#wan-aiwan22-i2v-a14b-diffusers-cfg2-ulysses4) |
+| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` (text-image-to-video) | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | |
 
 ### Reference-conditioned video (VACE)
 
 | Model | Validation | Test | Recipe |
 | :--- | :--- | :--- | :--- |
 | `Wan-AI/Wan2.1-VACE-1.3B-diffusers` | Nightly | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) | |
-
-The nightly VACE test conditions generation on a reference image.
 
 ## Feature Support
 
@@ -68,7 +66,7 @@ The nightly VACE test conditions generation on a reference image.
 | Fused q/k RMSNorm + RoPE Pallas kernel for Wan | Automatic for bf16 Wan self-attention with equal q/kv heads and `head_dim` divisible by 128 | [`test_wan_qk_norm_rope.py`](../tests/kernels/test_wan_qk_norm_rope.py), Wan model tests |
 | Opt-in DiT `torch.compile` | `VLLM_OMNI_COMPILE=regional` or `full` (default `0`, eager); requires `enforce_eager=False`. Regional mode wraps FLUX, FLUX.2, Qwen-Image, and Wan blocks as SPMD-safe regions. The LTX-2 recipe runs eager (`--enforce-eager`). See [omni_plugin.md](omni_plugin.md#environment-variables). | CPU unit tests of the compile gate and SPMD-safe wrapping ([`test_dit_compile.py`](../tests/test_dit_compile.py), [`test_dit_compile_prompt_length.py`](../tests/test_dit_compile_prompt_length.py), [`test_dit_compile_graph_breaks.py`](../tests/test_dit_compile_graph_breaks.py)). No CI model test runs with `VLLM_OMNI_COMPILE` set; the model tests above run eager. |
 | [Tensor parallelism](parallelism.md) | `--tensor-parallel-size N` | FLUX.1-dev, Wan2.1-T2V-1.3B (Multichip) |
-| [CFG parallelism](parallelism.md) | `--cfg-parallel-size 2` | FLUX.1-dev, Wan2.1-T2V, LTX-2 (Multichip) |
+| [CFG parallelism](parallelism.md) | `--cfg-parallel-size N` | FLUX.1-dev, Wan2.1-T2V, LTX-2 (Multichip) |
 | [Ulysses sequence parallelism](parallelism.md) | `--ulysses-degree N` (or `--usp N`) | Wan2.1-T2V, LTX-2 (Multichip) |
 | [Ring attention](parallelism.md) (Pallas kernel) | `--ring-degree N` | Wan2.1-T2V (Multichip) |
 

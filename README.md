@@ -15,6 +15,8 @@ other core TPU kernels stay in `vllm-torchtpu-core`. See the
 [installation guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/installation.md),
 [testing guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/testing.md),
 [v7x serving recipes](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/v7x_recipes.md),
+[supported models and features](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/supported_models.md),
+[parallelism guide](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/parallelism.md),
 and
 [roadmap](https://github.com/vllm-project/vllm-omni-torchtpu/blob/main/docs/ROADMAP.md)
 for details.

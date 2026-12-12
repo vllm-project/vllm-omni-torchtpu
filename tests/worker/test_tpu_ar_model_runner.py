@@ -62,6 +62,7 @@ def _stub_tpu_model_runner(monkeypatch: pytest.MonkeyPatch) -> None:
         self.model_config = vllm_config.model_config
         self.speculative_config = vllm_config.speculative_config
         self.enforce_eager = bool(getattr(self.model_config, "enforce_eager", False))
+        self.supports_mm_inputs = True
         self.requests = {}
         self.model = SimpleNamespace()
 
@@ -245,21 +246,18 @@ def test_tpu_ar_model_runner_shutdown_closes_connectors(
 
 
 @pytest.mark.parametrize(
-    ("has_preprocess", "has_postprocess", "error_match"),
+    ("has_preprocess", "has_postprocess"),
     [
-        (False, False, None),
-        (True, False, "has_preprocess"),
-        (False, True, "has_postprocess"),
-        (True, True, "has_preprocess, has_postprocess"),
+        (False, False),
+        (True, True),
     ],
-    ids=["thinker", "preprocess_only", "postprocess_only", "talker_both"],
+    ids=["thinker", "talker"],
 )
-def test_load_model_checks_per_step_hook_capabilities(
+def test_load_model_loads_thinker_and_talker_stages(
     monkeypatch: pytest.MonkeyPatch,
     tpu_ar_model_runner: TPUARModelRunner,
     has_preprocess: bool,
     has_postprocess: bool,
-    error_match: str | None,
 ) -> None:
     model = _StageModel(
         torch.zeros(1, 4),
@@ -271,12 +269,13 @@ def test_load_model_checks_per_step_hook_capabilities(
         "load_model",
         lambda self: setattr(self, "model", model),
     )
-    if error_match is None:
-        tpu_ar_model_runner.load_model()
-        assert tpu_ar_model_runner.get_model() is model
-    else:
-        with pytest.raises(NotImplementedError, match=error_match):
-            tpu_ar_model_runner.load_model()
+    tpu_ar_model_runner.load_model()
+    loaded = tpu_ar_model_runner.get_model()
+    assert loaded is model
+    assert (loaded.has_preprocess, loaded.has_postprocess) == (
+        has_preprocess,
+        has_postprocess,
+    )
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -388,12 +387,22 @@ def test_forward_model_supports_plain_vllm_models(
 
 
 @pytest.mark.parametrize(
-    ("mm_budget_tokens", "max_model_len", "enforce_eager", "pp_is_first", "expected"),
+    (
+        "mm_budget_tokens",
+        "max_model_len",
+        "enforce_eager",
+        "pp_is_first",
+        "supports_mm_inputs",
+        "expected",
+    ),
     [
-        pytest.param(512, 8192, False, True, 512, id="mm_budget_512"),
-        pytest.param(None, 416, False, True, 4096, id="unclamped_scheduler_budget"),
-        pytest.param(2048, 8192, True, True, None, id="skip_enforce_eager"),
-        pytest.param(2048, 8192, False, False, None, id="skip_not_pp_first"),
+        pytest.param(512, 8192, False, True, True, 512, id="mm_budget_512"),
+        pytest.param(
+            None, 416, False, True, True, 4096, id="unclamped_scheduler_budget"
+        ),
+        pytest.param(2048, 8192, True, True, True, None, id="skip_enforce_eager"),
+        pytest.param(2048, 8192, False, False, True, None, id="skip_not_pp_first"),
+        pytest.param(2048, 8192, False, True, False, None, id="skip_no_mm_inputs"),
     ],
 )
 def test_capture_model_audio_warmup(
@@ -403,6 +412,7 @@ def test_capture_model_audio_warmup(
     max_model_len: int,
     enforce_eager: bool,
     pp_is_first: bool,
+    supports_mm_inputs: bool,
     expected: int | None,
 ) -> None:
     events: list[tuple[Any, ...]] = []
@@ -431,6 +441,7 @@ def test_capture_model_audio_warmup(
     model = SimpleNamespace()
     tpu_ar_model_runner.enforce_eager = enforce_eager
     tpu_ar_model_runner._pp_is_first = pp_is_first
+    tpu_ar_model_runner.supports_mm_inputs = supports_mm_inputs
     tpu_ar_model_runner._precompile_timed = _timed
     tpu_ar_model_runner.model = model
     tpu_ar_model_runner.model_config = _stage_config(
@@ -843,3 +854,287 @@ def test_decode_additional_info_unflattens_dotted_keys() -> None:
     decoded = decode_additional_info({"meta.speaker": "serena", "embed.prefill": [1]})
     assert decoded == {"meta": {"speaker": "serena"}, "embed": {"prefill": [1]}}
     assert decode_additional_info(None) == {}
+
+
+class _DummyTalkerStage:
+    has_preprocess = True
+    has_postprocess = True
+    gpu_resident_buffer_keys = {("hidden_states", "last"), ("codes", "audio")}
+
+    def __init__(
+        self,
+        *,
+        out: Any | None = None,
+        truncate_output: bool = True,
+        num_code_groups: int = 16,
+    ) -> None:
+        self._out = out if out is not None else torch.full((16, 8), 9.0)
+        self._truncate_output = truncate_output
+        self.talker = SimpleNamespace(num_code_groups=num_code_groups)
+        self.preprocess_calls: list[dict[str, Any]] = []
+        self.mtp_calls: list[tuple[torch.dtype, torch.dtype]] = []
+        self.postprocess_spans: list[int] = []
+        self.make_kwargs: list[dict[str, Any]] = []
+
+    def __call__(self, **kwargs: Any) -> Any:
+        return self._out
+
+    def preprocess(
+        self, input_ids: Any, input_embeds: Any = None, **req_info: Any
+    ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
+        self.preprocess_calls.append(dict(req_info))
+        n = input_ids.shape[0]
+        if req_info["_omni_is_prefill"]:
+            return (
+                input_ids,
+                torch.full((n, 8), 4.0),
+                {"codes": {"audio": torch.zeros((n, 16), dtype=torch.long)}},
+            )
+        return (
+            input_ids,
+            torch.ones((n, 8), dtype=torch.bfloat16),
+            {
+                "mtp_inputs": (
+                    torch.full((n, 8), 2.0, dtype=torch.float32),
+                    torch.full((n, 8), 3.0, dtype=torch.float32),
+                )
+            },
+        )
+
+    def talker_mtp(
+        self,
+        input_ids: Any,
+        input_embeds: torch.Tensor,
+        last_hidden: torch.Tensor,
+        text_step: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.mtp_calls.append((last_hidden.dtype, text_step.dtype))
+        return (
+            input_embeds + last_hidden + text_step,
+            torch.arange(16, dtype=torch.long).unsqueeze(0),
+        )
+
+    def postprocess(self, hidden_states: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+        self.postprocess_spans.append(hidden_states.shape[0])
+        return {"hidden_states": {"last": hidden_states[-1].detach()}}
+
+    def make_omni_output(
+        self, model_outputs: torch.Tensor, **kwargs: Any
+    ) -> OmniOutput:
+        self.make_kwargs.append(kwargs)
+        bufs = kwargs["model_intermediate_buffer"]
+        audio_codes = torch.cat([b["codes"]["audio"] for b in bufs], dim=0)
+        text_hidden = (
+            model_outputs[: audio_codes.shape[0]]
+            if self._truncate_output
+            else model_outputs * 2.0
+        )
+        return OmniOutput(
+            text_hidden_states=text_hidden,
+            multimodal_outputs={"codes": {"audio": audio_codes}},
+        )
+
+
+@pytest.mark.parametrize(
+    ("num_computed", "prompt_len", "n_tok", "expect_prefill"),
+    [
+        (0, 6, 6, True),
+        (2, 6, 4, True),
+        (6, 6, 1, False),
+    ],
+    ids=["full_prefill", "chunked_prefill", "decode"],
+)
+def test_talker_get_model_inputs_prefill_chunked_and_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    num_computed: int,
+    prompt_len: int,
+    n_tok: int,
+    expect_prefill: bool,
+) -> None:
+    """Verify prompt_embeds-only prompt_len, transient key hygiene, and mtp_inputs."""
+    runner = tpu_ar_model_runner
+    runner.supports_mm_inputs = False
+    # No prompt_token_ids attribute on req_state (prompt_embeds-only request).
+    runner.requests = {"req-0": SimpleNamespace()}
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req-0"],
+        num_computed_tokens_cpu=[num_computed],
+        num_prompt_tokens=[prompt_len],
+    )
+    runner.query_start_loc_np = [0, n_tok]
+    runner._omni_chunk_req_slice = (0, 1)
+    model = _DummyTalkerStage()
+    runner.model = model
+
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm: (ids, None),
+    )
+    out_ids, out_embeds = runner._get_model_inputs(
+        torch.arange(n_tok, dtype=torch.long), None
+    )
+    assert out_ids is None
+    assert out_embeds is not None
+    assert model.preprocess_calls == [
+        {
+            "_omni_prompt_len": prompt_len,
+            "_omni_num_computed_tokens": num_computed,
+            "_omni_is_prefill": expect_prefill,
+        }
+    ]
+    buf = runner.model_intermediate_buffer["req-0"]
+    # Transient _omni_* metadata and mtp_inputs must not leak into persistent buffers.
+    assert not any(k.startswith("_omni_") for k in buf)
+    assert "mtp_inputs" not in buf
+    if expect_prefill:
+        assert model.mtp_calls == []
+        assert torch.equal(out_embeds, torch.full((n_tok, 8), 4.0))
+    else:
+        assert model.mtp_calls == [(torch.bfloat16, torch.bfloat16)]
+        assert torch.equal(out_embeds, torch.full((1, 8), 6.0, dtype=torch.bfloat16))
+        assert torch.equal(
+            buf["codes"]["audio"], torch.arange(16, dtype=torch.long).unsqueeze(0)
+        )
+
+
+def test_talker_get_model_inputs_skips_clone_for_fresh_embed_input_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    runner.supports_mm_inputs = False
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req-0"],
+        num_computed_tokens_cpu=[0],
+        num_prompt_tokens=[2],
+    )
+    runner.query_start_loc_np = [0, 2]
+    runner._omni_chunk_req_slice = (0, 1)
+    fresh = torch.zeros((2, 8))
+    model = _DummyTalkerStage()
+    model.embed_input_ids = lambda ids: fresh  # type: ignore[attr-defined]
+    runner.model = model
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm: (ids, None),
+    )
+    _, out_embeds = runner._get_model_inputs(torch.tensor([1, 2]), None)
+    assert out_embeds is fresh
+
+
+def test_talker_skips_warmup_and_empty_spans_and_zero_fills_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    runner.supports_mm_inputs = False
+    runner.input_batch = SimpleNamespace(
+        num_reqs=3,
+        req_ids=["_warmup_0", "req-empty", "req-real"],
+        num_computed_tokens_cpu=[0, 0, 4],
+        num_prompt_tokens=[2, 0, 4],
+    )
+    runner.query_start_loc_np = [0, 2, 2, 3]
+    runner._omni_chunk_req_slice = (0, 3)
+    model = _DummyTalkerStage()
+    runner.model = model
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm: (ids, None),
+    )
+    _, out_embeds = runner._get_model_inputs(torch.arange(3, dtype=torch.long), None)
+    assert len(model.preprocess_calls) == 1
+
+    fwd_out, fwd_aux = runner.forward_model(None, torch.arange(16), out_embeds)
+    assert fwd_aux is None
+    assert fwd_out.shape == (16, 8)
+    assert model.postprocess_spans == [1]
+    assert len(model.make_kwargs) == 1
+    assert model.make_kwargs[0]["request_token_spans"] == [(0, 2), (2, 2), (2, 3)]
+    warmup_codes = model.make_kwargs[0]["model_intermediate_buffer"][0]["codes"][
+        "audio"
+    ]
+    assert warmup_codes.device.type == "cpu"
+    assert torch.equal(warmup_codes, torch.zeros((2, 16), dtype=torch.long))
+
+    inner_out = SimpleNamespace(
+        req_ids=["_warmup_0", "req-empty", "req-real"], inter_stage_outputs=None
+    )
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "sample_tokens",
+        lambda self, grammar_output=None: _async_output(inner_out),
+    )
+    wrapped = runner.sample_tokens()
+    assert inner_out.inter_stage_outputs is None
+    wrapped.get_output()
+    assert torch.equal(
+        inner_out.inter_stage_outputs[2]["codes"]["audio"],
+        torch.arange(16, dtype=torch.long).unsqueeze(0),
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_out", "expected"),
+    [
+        ((torch.ones(2, 4), torch.zeros(2, 4)), torch.ones(2, 4)),
+        ([torch.full((2, 4), 3.0), torch.zeros(2, 4)], torch.full((2, 4), 3.0)),
+    ],
+    ids=["tuple_out", "list_out"],
+)
+def test_talker_dummy_run_and_pure_warmup_skip_make_omni_output(
+    tpu_ar_model_runner: TPUARModelRunner,
+    raw_out: Any,
+    expected: torch.Tensor,
+) -> None:
+    runner = tpu_ar_model_runner
+    model = _DummyTalkerStage(out=raw_out)
+    runner.model = model
+    runner._omni_chunk_req_slice = None
+    out, aux = runner.forward_model(torch.tensor([0, 1]), torch.arange(2))
+    assert aux is None
+    assert torch.equal(out, expected)
+    assert model.make_kwargs == []
+    assert runner._omni_chunk_outputs == []
+
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["_warmup_0"],
+        num_computed_tokens_cpu=[0],
+        num_prompt_tokens=[2],
+    )
+    runner.query_start_loc_np = [0, 2]
+    runner._omni_chunk_req_slice = (0, 1)
+    out_w, aux_w = runner.forward_model(torch.tensor([0, 1]), torch.arange(2))
+    assert aux_w is None
+    assert torch.equal(out_w, expected)
+    assert model.make_kwargs == []
+    assert runner._omni_chunk_outputs == []
+
+
+def test_talker_forward_model_preserves_non_truncated_text_hidden(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req-0"],
+        num_computed_tokens_cpu=[0],
+        num_prompt_tokens=[2],
+    )
+    runner.query_start_loc_np = [0, 2]
+    runner._omni_chunk_req_slice = (0, 1)
+    runner.model_intermediate_buffer["req-0"] = {
+        "codes": {"audio": torch.zeros((2, 16), dtype=torch.long)}
+    }
+    raw = torch.full((2, 8), 5.0)
+    runner.model = _DummyTalkerStage(out=raw, truncate_output=False)
+    out, aux = runner.forward_model(torch.tensor([0, 1]), torch.arange(2))
+    assert aux is None
+    assert torch.equal(out, raw * 2.0)

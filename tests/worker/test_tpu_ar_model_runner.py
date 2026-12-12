@@ -14,17 +14,27 @@
 """Unit tests for src/vllm_omni_torchtpu/worker/tpu_ar_model_runner.py."""
 
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from vllm.sequence import IntermediateTensors
 from vllm_omni.config import OmniModelConfig
+from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    OmniKVTransferManager,
+)
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
 
+from vllm_omni_torchtpu.worker.inter_stage_payload import (
+    decode_additional_info,
+    merge_chunk_payload,
+    slice_inter_stage_payload,
+)
 from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
+from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
 
 
 def _stage_config(**fields: Any) -> OmniModelConfig:
@@ -52,6 +62,8 @@ def _stub_tpu_model_runner(monkeypatch: pytest.MonkeyPatch) -> None:
         self.model_config = vllm_config.model_config
         self.speculative_config = vllm_config.speculative_config
         self.enforce_eager = bool(getattr(self.model_config, "enforce_eager", False))
+        self.requests = {}
+        self.model = SimpleNamespace()
 
     monkeypatch.setattr(TPUModelRunner, "__init__", _fake_init)
     monkeypatch.setattr(
@@ -75,6 +87,14 @@ def tpu_ar_model_runner(request: pytest.FixtureRequest) -> TPUARModelRunner:
         profiler_rank=0,
         profiler_world_size=1,
     )
+
+
+def _async_output(inner: Any) -> AsyncTPUModelRunnerOutput:
+    out = AsyncTPUModelRunnerOutput.__new__(AsyncTPUModelRunnerOutput)
+    out._model_runner_output = inner
+    out.get_output = MethodType(lambda self: self._model_runner_output, out)
+    out.get_kv_connector_output = MethodType(lambda self: None, out)
+    return out
 
 
 class _StageModel:
@@ -105,10 +125,11 @@ class _StageModel:
     ("tpu_ar_model_runner", "expected"),
     [
         (_stage_config(model_stage="thinker", stage_id=0), ("thinker", 0)),
+        (_stage_config(model_stage="talker", stage_id=1), ("talker", 1)),
         (SimpleNamespace(architectures=[]), (None, None)),
     ],
     indirect=["tpu_ar_model_runner"],
-    ids=["omni_stage_config", "plain_vllm_config"],
+    ids=["thinker_stage_config", "talker_stage_config", "plain_vllm_config"],
 )
 def test_tpu_ar_model_runner_stage_metadata(
     tpu_ar_model_runner: TPUARModelRunner,
@@ -117,40 +138,110 @@ def test_tpu_ar_model_runner_stage_metadata(
     assert (tpu_ar_model_runner.model_stage, tpu_ar_model_runner.stage_id) == expected
 
 
+def test_tpu_ar_model_runner_init_connectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_kv_mgr = object()
+    kv_calls: list[tuple[Any, Any]] = []
+    init_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        OmniKVTransferManager,
+        "from_vllm_config",
+        classmethod(
+            lambda cls, vllm_cfg, model_cfg: kv_calls.append((vllm_cfg, model_cfg))
+            or fake_kv_mgr
+        ),
+    )
+    monkeypatch.setattr(
+        TPUARModelRunner,
+        "init_omni_connectors",
+        lambda self, **kwargs: init_calls.append(kwargs),
+    )
+
+    conn_cfg = _stage_config(
+        custom_process_next_stage_input_func="pkg.mod.thinker2talker"
+    )
+    vllm_cfg = SimpleNamespace(model_config=conn_cfg, speculative_config=None)
+    conn_runner = TPUARModelRunner(
+        vllm_cfg,
+        torch.device("tpu"),
+        profiler_rank=0,
+        profiler_world_size=1,
+    )
+    assert kv_calls == [(conn_runner.vllm_config, conn_cfg)]
+    assert init_calls == [
+        {"model_config": conn_cfg, "kv_transfer_manager": fake_kv_mgr}
+    ]
+
+
 @pytest.mark.parametrize(
-    ("model_config", "speculative_config", "match"),
+    ("model_cfg_fields", "speculative_config", "error_match"),
     [
         (
-            _stage_config(
-                custom_process_next_stage_input_func="pkg.mod.thinker2talker"
-            ),
-            None,
-            "connectors",
-        ),
-        (
-            _stage_config(),
+            {"custom_process_next_stage_input_func": "pkg.mod.thinker2talker"},
             SimpleNamespace(method="eagle3"),
             "speculative_config",
         ),
+        (
+            {
+                "custom_process_next_stage_input_func": "pkg.mod.thinker2talker",
+                "async_chunk": True,
+            },
+            None,
+            "async_chunk=True",
+        ),
     ],
-    ids=["connectors", "speculative_config"],
+    ids=["speculative_config", "async_chunk_with_connector"],
 )
-def test_tpu_ar_model_runner_init_rejects_unsupported_config(
-    model_config: Any,
+def test_tpu_ar_model_runner_rejects_unsupported_config_before_init(
+    monkeypatch: pytest.MonkeyPatch,
+    model_cfg_fields: dict[str, Any],
     speculative_config: Any,
-    match: str,
+    error_match: str,
 ) -> None:
-    vllm_config = SimpleNamespace(
-        model_config=model_config,
-        speculative_config=speculative_config,
+    events: list[str] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "__init__",
+        lambda self, *args, **kwargs: events.append("super_init"),
     )
-    with pytest.raises(NotImplementedError, match=match):
+    monkeypatch.setattr(
+        TPUARModelRunner,
+        "init_omni_connectors",
+        lambda self, **kwargs: events.append("init_connectors"),
+    )
+    with pytest.raises(NotImplementedError, match=error_match):
         TPUARModelRunner(
-            vllm_config,
+            SimpleNamespace(
+                model_config=_stage_config(**model_cfg_fields),
+                speculative_config=speculative_config,
+            ),
             torch.device("tpu"),
             profiler_rank=0,
             profiler_world_size=1,
         )
+    assert events == []
+
+
+def test_tpu_ar_model_runner_shutdown_closes_connectors(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    events: list[str] = []
+    tpu_ar_model_runner._omni_connector_initialized = True
+    monkeypatch.setattr(
+        tpu_ar_model_runner,
+        "shutdown_omni_connectors",
+        lambda: events.append("shutdown_connectors"),
+    )
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "shutdown",
+        lambda self: events.append("super_shutdown"),
+    )
+    tpu_ar_model_runner.shutdown()
+    assert events == ["shutdown_connectors", "super_shutdown"]
+    assert tpu_ar_model_runner._omni_connector_initialized is False
 
 
 @pytest.mark.parametrize(
@@ -358,3 +449,397 @@ def test_capture_model_audio_warmup(
     if expected is not None:
         want.append(("precompile", model, expected, mm_config, _timed))
     assert events == want
+
+
+def test_tpu_ar_model_runner_multi_chunk_inter_stage_outputs_deferred(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    """Multi-chunk step defers D2H slicing until AsyncModelRunnerOutput.get_output."""
+    runner = tpu_ar_model_runner
+    runner.input_batch = SimpleNamespace(
+        num_reqs=2,
+        req_ids=["req-decode", "req-prefill"],
+        num_computed_tokens_cpu=[3, 0],
+    )
+
+    class MultiChunkThinker:
+        has_preprocess = False
+        has_postprocess = False
+
+        def __init__(self) -> None:
+            self.call_idx = 0
+
+        def __call__(self, **kwargs: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+            self.call_idx += 1
+            if self.call_idx == 1:
+                # Chunk 0: 1 decode token for req-decode (padded to 4)
+                hs = torch.full((4, 4), 10.0)
+                layer = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+                return hs, {"hidden_states": {"layers": {"24": layer}}}
+            # Chunk 1: 3 prefill tokens for req-prefill (padded to 4)
+            hs = torch.full((4, 4), 20.0)
+            layer = torch.arange(100, 116, dtype=torch.float32).reshape(4, 4)
+            return hs, {"hidden_states": {"layers": {"24": layer}}}
+
+        def make_omni_output(
+            self, model_outputs: tuple[torch.Tensor, dict[str, Any]], **kwargs: Any
+        ) -> OmniOutput:
+            hs, sidecar = model_outputs
+            return OmniOutput(text_hidden_states=hs, multimodal_outputs=sidecar)
+
+    runner.model = MultiChunkThinker()
+
+    # Chunk 0: req-decode [0:1]
+    runner._omni_chunk_req_slice = (0, 1)
+    runner.query_start_loc_np = [0, 1]
+    runner.forward_model(torch.zeros(4, dtype=torch.int32), torch.arange(4))
+    assert runner._omni_chunk_req_slice is None
+
+    # Chunk 1: req-prefill [1:2] with 3 tokens
+    runner._omni_chunk_req_slice = (1, 2)
+    runner.query_start_loc_np = [0, 3]
+    runner.forward_model(torch.zeros(4, dtype=torch.int32), torch.arange(4))
+    assert runner._omni_chunk_req_slice is None
+
+    # Warmup / _dummy_run with _omni_chunk_req_slice=None must not append outputs
+    runner.forward_model(torch.zeros(4, dtype=torch.int32), torch.arange(4))
+    assert len(runner._omni_chunk_outputs) == 2
+
+    inner_out = SimpleNamespace(
+        req_ids=["req-decode", "req-prefill"],
+        sampled_token_ids=[[42], [99]],
+        inter_stage_outputs=None,
+    )
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "sample_tokens",
+        lambda self, grammar_output=None: _async_output(inner_out),
+    )
+    wrapped = runner.sample_tokens()
+
+    # Deferred: D2H slicing must not run until get_output() is invoked.
+    assert inner_out.inter_stage_outputs is None
+    assert runner._materialized_output_tokens == {}
+
+    finalized = wrapped.get_output()
+    assert finalized is inner_out
+    assert runner._materialized_output_tokens == {
+        "req-decode": [42],
+        "req-prefill": [99],
+    }
+    assert len(inner_out.inter_stage_outputs) == 2
+    assert torch.equal(
+        inner_out.inter_stage_outputs[0]["hidden_states"]["layers"]["24"],
+        torch.arange(16, dtype=torch.float32).reshape(4, 4)[:1],
+    )
+    assert torch.equal(
+        inner_out.inter_stage_outputs[1]["hidden_states"]["layers"]["24"],
+        torch.arange(100, 116, dtype=torch.float32).reshape(4, 4)[:3],
+    )
+
+
+def test_sync_output_accumulates_full_payload_with_token_range(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    req_state = SimpleNamespace(prompt_token_ids=[1, 2])
+    runner.requests = {"req-0": req_state}
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req-0"],
+        num_computed_tokens_cpu=[5],
+    )
+    runner._omni_connector_initialized = True
+    accumulated: list[tuple[Any, ...]] = []
+    attached: list[Any] = []
+    monkeypatch.setattr(runner, "_should_accumulate_full_payload_output", lambda: True)
+    monkeypatch.setattr(
+        runner,
+        "accumulate_full_payload_output",
+        lambda rid, payload, state, *, token_range=None: accumulated.append(
+            (rid, payload, state, token_range)
+        ),
+    )
+
+    def _record_attach(out: Any) -> Any:
+        attached.append(out)
+        return out
+
+    monkeypatch.setattr(runner, "attach_omni_connector_output", _record_attach)
+
+    layer = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    runner.model = _StageModel(
+        OmniOutput(
+            text_hidden_states=layer,
+            multimodal_outputs={"hidden_states": {"layers": {"0": layer}}},
+        )
+    )
+    runner._omni_chunk_req_slice = (0, 1)
+    runner.query_start_loc_np = [0, 2]
+    runner.forward_model(torch.zeros(3, dtype=torch.int32), torch.arange(3))
+
+    sync_out = SimpleNamespace(
+        req_ids=["req-0"],
+        sampled_token_ids=[[7]],
+        inter_stage_outputs=None,
+    )
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "sample_tokens",
+        lambda self, grammar_output=None: sync_out,
+    )
+    result = runner.sample_tokens()
+    assert result is sync_out
+    assert attached == [sync_out]
+    assert len(accumulated) == 1
+    rid, flat_payload, state, token_range = accumulated[0]
+    assert rid == "req-0"
+    assert state is req_state
+    assert token_range == (5, 7)
+    assert torch.equal(flat_payload["hidden_states.layer_0"], layer[:2])
+
+
+def test_prepare_inputs_records_chunk_req_slice(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    sentinel = (0, 1, 2, 3, 5)
+    monkeypatch.setattr(
+        OmniTPUModelRunner,
+        "_prepare_inputs",
+        lambda self, sched, start, dec, win=None: sentinel,
+    )
+    assert tpu_ar_model_runner._prepare_inputs(SimpleNamespace(), 2, 1) is sentinel
+    assert tpu_ar_model_runner._omni_chunk_req_slice == (2, 5)
+
+
+def test_tpu_ar_model_runner_full_payload_connector_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = TPUARModelRunner(
+        SimpleNamespace(
+            model_config=_stage_config(
+                model_stage="talker", stage_id=1, async_chunk=False
+            ),
+            speculative_config=None,
+        ),
+        torch.device("tpu"),
+        profiler_rank=0,
+        profiler_world_size=1,
+    )
+    runner._omni_connector_initialized = True
+    runner._local_stage_payload_cache = {}
+    runner._full_payload_pending_broadcast_req_ids = set()
+    runner._pending_full_payload_send = {
+        "req-done": ("payload-done",),
+        "req-preempted": ("payload-preempted",),
+        "req-discarded": ("payload-discarded",),
+    }
+    runner._materialized_output_tokens = {
+        "req-done": [11, 12],
+        "req-discarded": [99],
+    }
+    # req-preempted is intentionally absent from runner.requests (preempted mid-gen).
+    runner.requests = {"req-done": SimpleNamespace(prompt_token_ids=[1, 2, 3])}
+    registered: list[Any] = []
+    recvd: list[Any] = []
+    flushed: list[tuple[set[str], Any]] = []
+    monkeypatch.setattr(runner, "register_chunk_recv", registered.append)
+    monkeypatch.setattr(runner, "recv_full_payload_inputs", recvd.append)
+    monkeypatch.setattr(
+        runner,
+        "flush_full_payload_outputs",
+        lambda ids, *, finished_req_output_token_ids=None: flushed.append(
+            (ids, finished_req_output_token_ids)
+        ),
+    )
+    monkeypatch.setattr(runner, "attach_omni_connector_output", lambda x: x)
+
+    sched_out = SimpleNamespace(
+        pending_input_registrations=["reg-0"],
+        finished_req_ids={"req-done", "req-discarded"},
+        discarded_req_ids={"req-discarded"},
+    )
+    monkeypatch.setattr(
+        OmniTPUModelRunner, "execute_model", lambda self, s, it=None: None
+    )
+    assert runner.execute_model(sched_out) is None
+
+    assert registered == ["reg-0"]
+    assert recvd == [sched_out]
+    assert flushed == [({"req-done"}, {"req-done": [11, 12]})]
+    assert "req-preempted" in runner._pending_full_payload_send
+    assert "req-discarded" not in runner._pending_full_payload_send
+    assert "req-discarded" not in runner._materialized_output_tokens
+
+
+def test_sync_local_stage_payloads_moves_ready_active_payloads() -> None:
+    runner = TPUARModelRunner(
+        SimpleNamespace(
+            model_config=_stage_config(
+                model_stage="talker", stage_id=1, async_chunk=False
+            ),
+            speculative_config=None,
+        ),
+        torch.device("tpu"),
+        profiler_rank=0,
+        profiler_world_size=1,
+    )
+    runner.model = SimpleNamespace(gpu_resident_buffer_keys=set())
+    runner.requests = {"req-ready": SimpleNamespace(), "req-pending": SimpleNamespace()}
+    runner._local_stage_payload_cache = {
+        "req-ready": {"embed": {"prefill": torch.ones(2, 4)}},
+        "req-pending": {"embed": {"prefill": torch.zeros(2, 4)}},
+        "req-unknown": {"embed": {"prefill": torch.ones(1, 4)}},
+    }
+    runner._full_payload_pending_broadcast_req_ids = {"req-pending"}
+
+    runner._sync_local_stage_payloads()
+
+    assert "req-ready" not in runner._local_stage_payload_cache
+    assert "req-pending" in runner._local_stage_payload_cache
+    assert "req-unknown" in runner._local_stage_payload_cache
+    assert torch.equal(
+        runner.model_intermediate_buffer["req-ready"]["embed"]["prefill"],
+        torch.ones(2, 4),
+    )
+    assert "req-pending" not in runner.model_intermediate_buffer
+
+
+def test_replace_intermediate_buffer_preserves_meta_and_rebinds_on_empty(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    req_state = SimpleNamespace()
+    tpu_ar_model_runner.requests = {"req-0": req_state}
+    tpu_ar_model_runner.model_intermediate_buffer["req-0"] = {
+        "embed": {"old": torch.ones(1)},
+        "meta": {"speaker": "serena", "global_request_id": "g-1"},
+    }
+
+    tpu_ar_model_runner._replace_intermediate_buffer("req-0", {})
+    buf = tpu_ar_model_runner.model_intermediate_buffer["req-0"]
+    assert "embed" not in buf
+    assert buf["meta"] == {"speaker": "serena", "global_request_id": "g-1"}
+    assert req_state.additional_information_cpu is buf
+
+
+def test_store_buffer_value_clones_resident_tensor_list(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    t0 = torch.tensor([1.0, 2.0])
+    t1 = torch.tensor([3.0, 4.0])
+    dest: dict[str, Any] = {}
+    tpu_ar_model_runner._store_buffer_value(dest, "kv", [t0, t1, "tag"], {"kv"})
+    t0.fill_(99.0)
+    t1.fill_(88.0)
+    assert torch.equal(dest["kv"][0], torch.tensor([1.0, 2.0]))
+    assert torch.equal(dest["kv"][1], torch.tensor([3.0, 4.0]))
+    assert dest["kv"][2] == "tag"
+
+
+def test_update_states_manages_intermediate_buffer_and_connector_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    runner.model = SimpleNamespace(gpu_resident_buffer_keys=set())
+    runner._omni_connector_initialized = True
+    cleaned: list[str] = []
+    monkeypatch.setattr(runner, "cleanup_finished_request", cleaned.append)
+    runner.model_intermediate_buffer["req-old"] = {"embed": {"prefill": torch.ones(1)}}
+    runner._materialized_output_tokens["req-old"] = [1, 2]
+    req_state_new = SimpleNamespace()
+    runner.requests = {"req-new": req_state_new, "req-cached": SimpleNamespace()}
+
+    sched_out = SimpleNamespace(
+        finished_req_ids={"req-old"},
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-new",
+                additional_information={"meta": {"num_processed_tokens": 4}},
+                model_intermediate_buffer={"embed": {"prefill": torch.zeros(2, 4)}},
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-cached"],
+            additional_information={"req-cached": {"meta": {"resumable": True}}},
+        ),
+    )
+    monkeypatch.setattr(OmniTPUModelRunner, "_update_states", lambda self, s: True)
+    assert runner._update_states(sched_out) is True
+
+    assert "req-old" not in runner.model_intermediate_buffer
+    assert "req-old" not in runner._materialized_output_tokens
+    assert cleaned == ["req-old"]
+    assert runner.model_intermediate_buffer["req-new"]["meta"] == {
+        "num_processed_tokens": 4
+    }
+    assert torch.equal(
+        runner.model_intermediate_buffer["req-new"]["embed"]["prefill"],
+        torch.zeros(2, 4),
+    )
+    assert (
+        req_state_new.additional_information_cpu
+        is runner.model_intermediate_buffer["req-new"]
+    )
+    assert runner.model_intermediate_buffer["req-cached"]["meta"] == {"resumable": True}
+
+
+def test_slice_inter_stage_payload_embed_lists_and_codes_validation() -> None:
+    shared = torch.tensor([1.0, 2.0])
+    first_embed = torch.tensor([10.0])
+    second_embed = torch.tensor([20.0])
+    raw = {
+        "embed": {
+            "shared": [shared],
+            "per_req": [first_embed, second_embed],
+        },
+        "codes": {"audio": torch.arange(6).reshape(3, 2)},
+    }
+    out0 = slice_inter_stage_payload(raw, req_idx=0, tok_start=0, tok_end=1)
+    out1 = slice_inter_stage_payload(raw, req_idx=1, tok_start=1, tok_end=3)
+    assert torch.equal(out0["embed"]["shared"], shared)
+    assert torch.equal(out1["embed"]["shared"], shared)
+    assert torch.equal(out0["embed"]["per_req"], first_embed)
+    assert torch.equal(out1["embed"]["per_req"], second_embed)
+    assert torch.equal(out1["codes"]["audio"], torch.tensor([[2, 3], [4, 5]]))
+
+    # Misaligned non-singleton embed list is dropped without crashing.
+    misaligned = slice_inter_stage_payload(
+        {"embed": {"bad": [first_embed, second_embed]}},
+        req_idx=2,
+        tok_start=0,
+        tok_end=1,
+    )
+    assert "bad" not in misaligned["embed"]
+
+    # Undersized codes tensor fails fast instead of leaking full batch.
+    with pytest.raises(ValueError, match="smaller than slice end 4"):
+        slice_inter_stage_payload(
+            {"codes": {"audio": torch.zeros(2, 4)}},
+            req_idx=0,
+            tok_start=0,
+            tok_end=4,
+        )
+
+
+def test_merge_chunk_payload_concatenates_hidden_states_and_codes() -> None:
+    first = {
+        "hidden_states": {"layers": {"0": torch.ones(2, 4)}},
+        "codes": {"audio": torch.tensor([[1, 2]])},
+    }
+    second = {
+        "hidden_states": {"layers": {"0": torch.zeros(3, 4)}},
+        "codes": {"audio": torch.tensor([[3, 4], [5, 6]])},
+    }
+    merged = merge_chunk_payload(first, second)
+    assert merged["hidden_states"]["layers"]["0"].shape == (5, 4)
+    assert torch.equal(merged["codes"]["audio"], torch.tensor([[1, 2], [3, 4], [5, 6]]))
+
+
+def test_decode_additional_info_unflattens_dotted_keys() -> None:
+    decoded = decode_additional_info({"meta.speaker": "serena", "embed.prefill": [1]})
+    assert decoded == {"meta": {"speaker": "serena"}, "embed": {"prefill": [1]}}
+    assert decode_additional_info(None) == {}

@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 import torch
+from vllm.multimodal.utils import set_mm_embedding_modality
 from vllm.sequence import IntermediateTensors
 from vllm_omni.config import OmniModelConfig
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
@@ -28,12 +29,16 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
 
+from tests.omni_test_utils import build_qwen3_omni_thinker_stub
 from vllm_omni_torchtpu.worker.inter_stage_payload import (
     decode_additional_info,
     merge_chunk_payload,
     slice_inter_stage_payload,
 )
-from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
+from vllm_omni_torchtpu.worker.tpu_ar_model_runner import (
+    TPUARModelRunner,
+    _slice_mm_embeds_by_row_indices,
+)
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
 
 
@@ -460,6 +465,81 @@ def test_capture_model_audio_warmup(
     if expected is not None:
         want.append(("precompile", model, expected, mm_config, _timed))
     assert events == want
+
+
+@pytest.mark.parametrize(
+    ("limits", "expect_audio", "expect_vision"),
+    [
+        pytest.param(None, True, True, id="no_mm_config"),
+        pytest.param(
+            {"audio": 0, "image": 1, "video": 0}, False, True, id="image_only"
+        ),
+        pytest.param(
+            {"audio": 0, "image": 0, "video": 1}, False, True, id="video_only"
+        ),
+        pytest.param({"audio": 0, "image": 0, "video": 0}, False, False, id="all_off"),
+    ],
+)
+def test_capture_model_gates_vision_and_audio_precompile_by_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    limits: dict[str, int] | None,
+    expect_audio: bool,
+    expect_vision: bool,
+) -> None:
+    events: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "capture_model",
+        lambda self: events.append(("super_capture",)),
+    )
+
+    def _record_audio(
+        _model: Any, budget: int, *, timed: Any = None
+    ) -> tuple[int, ...]:
+        del timed
+        events.append(("audio", budget))
+        return ()
+
+    def _record_vision(
+        _model: Any, budget: int, *, timed: Any = None
+    ) -> tuple[int, ...]:
+        del timed
+        events.append(("vision", budget))
+        return ()
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.qwen3omni_thinker."
+        "maybe_precompile_qwen3_omni_audio_encoder",
+        _record_audio,
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.qwen3omni_thinker."
+        "maybe_precompile_qwen3_omni_vision_encoder",
+        _record_vision,
+    )
+    mm_config = (
+        SimpleNamespace(get_limit_per_prompt=lambda m: limits[m])
+        if limits is not None
+        else None
+    )
+    runner = tpu_ar_model_runner
+    runner.enforce_eager = False
+    runner._pp_is_first = True
+    runner.supports_mm_inputs = True
+    runner._precompile_timed = lambda _label: nullcontext()
+    runner.model = SimpleNamespace()
+    runner.model_config = _stage_config(max_model_len=256, multimodal_config=mm_config)
+    runner.mm_budget = None
+    runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=4096)
+
+    runner.capture_model()
+    expected: list[tuple[Any, ...]] = [("super_capture",)]
+    if expect_audio:
+        expected.append(("audio", 4096))
+    if expect_vision:
+        expected.append(("vision", 4096))
+    assert events == expected
 
 
 def test_tpu_ar_model_runner_multi_chunk_inter_stage_outputs_deferred(
@@ -1138,3 +1218,265 @@ def test_talker_forward_model_preserves_non_truncated_text_hidden(
     out, aux = runner.forward_model(torch.tensor([0, 1]), torch.arange(2))
     assert aux is None
     assert torch.equal(out, raw * 2.0)
+
+
+@pytest.mark.parametrize(
+    ("row_indices", "match"),
+    [
+        pytest.param(torch.zeros((2, 2), dtype=torch.long), "1D", id="non_1d"),
+        pytest.param(torch.tensor([0, 2]), "invalid", id="gap"),
+        pytest.param(torch.tensor([2, 1]), "invalid", id="descending"),
+        pytest.param(torch.tensor([1, 1]), "invalid", id="duplicate"),
+        pytest.param(torch.tensor([0, 2, 1, 3]), "contiguous", id="permuted"),
+        pytest.param(torch.tensor([-1, 0]), "invalid", id="negative"),
+        pytest.param(torch.tensor([5, 6, 7]), "invalid", id="out_of_bounds"),
+    ],
+)
+def test_slice_mm_embeds_by_row_indices_rejects_invalid_indices(
+    row_indices: torch.Tensor, match: str
+) -> None:
+    with pytest.raises(AssertionError, match=match):
+        _slice_mm_embeds_by_row_indices(
+            [torch.zeros(4, 32), torch.zeros(3, 8)], row_indices
+        )
+
+
+def test_tpu_ar_model_runner_mixed_dim_mm_slicing(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    """Verify gather + multi-chunk slicing preserves rows, widths, and modalities."""
+    vid = set_mm_embedding_modality(torch.arange(4 * 32.0).reshape(4, 32), "video")
+    aud = set_mm_embedding_modality(
+        torch.arange(1000.0, 1000.0 + 3 * 8).reshape(3, 8), "audio"
+    )
+    img = set_mm_embedding_modality(
+        torch.arange(2000.0, 2000.0 + 2 * 32).reshape(2, 32), "image"
+    )
+    mask = torch.ones(10, dtype=torch.bool)
+    seen_shifts: list[int] = []
+
+    def _fake_gather(_self: Any, _sched: Any, shift: int = 0) -> Any:
+        seen_shifts.append(shift)
+        return [vid, aud, img], mask
+
+    monkeypatch.setattr(TPUModelRunner, "_gather_mm_embeddings", _fake_gather)
+    idx_list, out_mask = tpu_ar_model_runner._gather_mm_embeddings(
+        SimpleNamespace(), shift_computed_tokens=3
+    )
+    assert seen_shifts == [3]
+    assert out_mask is mask
+    assert len(idx_list) == 1
+    assert torch.equal(idx_list[0], torch.arange(9))
+
+    captured_mm: list[Any] = []
+
+    def _fake_get_model_inputs(_self: Any, ids: Any, mm: Any) -> Any:
+        captured_mm.append(mm)
+        return None, ids
+
+    monkeypatch.setattr(TPUModelRunner, "_get_model_inputs", _fake_get_model_inputs)
+    for start, end in ((0, 0), (0, 2), (2, 6), (6, 9)):
+        tpu_ar_model_runner._get_model_inputs(
+            torch.zeros(10, dtype=torch.long), ([idx_list[0][start:end]], mask)
+        )
+
+    assert captured_mm[0] == ([], mask)
+    expected_chunks = [
+        [(vid[0:2], "video")],
+        [(vid[2:4], "video"), (aud[0:2], "audio")],
+        [(aud[2:3], "audio"), (img[0:2], "image")],
+    ]
+    for (embeds, chunk_mask), exp in zip(captured_mm[1:], expected_chunks, strict=True):
+        assert chunk_mask is mask
+        assert len(embeds) == len(exp)
+        for got, (exp_t, exp_mod) in zip(embeds, exp, strict=True):
+            assert torch.equal(got, exp_t)
+            assert got.modality == exp_mod
+
+    monkeypatch.setattr(
+        TPUModelRunner, "_gather_mm_embeddings", lambda self, sched, shift=0: ([], mask)
+    )
+    assert tpu_ar_model_runner._gather_mm_embeddings(SimpleNamespace()) == ([], mask)
+    assert tpu_ar_model_runner._omni_mm_embeds_list is None
+
+
+@pytest.mark.parametrize(
+    ("mm_embed_inputs", "cached"),
+    [
+        pytest.param(None, None, id="none"),
+        pytest.param(
+            ([], torch.zeros(4, dtype=torch.bool)), [torch.ones(2, 8)], id="empty"
+        ),
+        pytest.param(
+            ([torch.ones(2, 8)], torch.ones(4, dtype=torch.bool)),
+            [torch.ones(2, 8)],
+            id="2d",
+        ),
+        pytest.param(
+            ([torch.arange(2)], torch.ones(4, dtype=torch.bool)), None, id="uncached"
+        ),
+    ],
+)
+def test_get_model_inputs_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    mm_embed_inputs: Any,
+    cached: list[torch.Tensor] | None,
+) -> None:
+    tpu_ar_model_runner._omni_mm_embeds_list = cached
+    captured: list[Any] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm: (captured.append(mm), (None, ids))[1],
+    )
+    tpu_ar_model_runner._get_model_inputs(
+        torch.zeros(4, dtype=torch.long), mm_embed_inputs
+    )
+    assert captured == [mm_embed_inputs]
+
+
+@pytest.mark.parametrize("should_raise", [False, True], ids=["normal", "exception"])
+def test_execute_model_always_clears_mm_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    should_raise: bool,
+) -> None:
+    sentinel = SimpleNamespace(req_ids=[], kv_connector_output=None)
+
+    def _fake_execute_model(
+        self: Any,
+        scheduler_output: Any,
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> Any:
+        self._omni_mm_embeds_list = [torch.ones(2, 8)]
+        if should_raise:
+            raise RuntimeError("boom")
+        return sentinel
+
+    monkeypatch.setattr(TPUModelRunner, "execute_model", _fake_execute_model)
+    if should_raise:
+        with pytest.raises(RuntimeError, match="boom"):
+            tpu_ar_model_runner.execute_model(SimpleNamespace())
+    else:
+        assert tpu_ar_model_runner.execute_model(SimpleNamespace()) is sentinel
+    assert tpu_ar_model_runner._omni_mm_embeds_list is None
+
+
+@pytest.mark.parametrize(
+    "wrap_thinker",
+    [
+        pytest.param(False, id="standalone_thinker"),
+        pytest.param(True, id="wrapped_omni_model"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("step_kind", "stale_tokens"),
+    [
+        pytest.param("vision", 0, id="vision_clean_updates"),
+        pytest.param("vision", 4, id="vision_stale_clears_and_updates"),
+        pytest.param("text_only", 4, id="text_clears_stale"),
+        pytest.param("text_only", 0, id="text_clean_noop"),
+    ],
+)
+def test_get_model_inputs_deepstack_clear_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    wrap_thinker: bool,
+    step_kind: str,
+    stale_tokens: int,
+) -> None:
+    """Verify DeepStack clear/write semantics on real CPU tensors (no TPU sync)."""
+    hidden_size = 8
+    thinker = build_qwen3_omni_thinker_stub(hidden_size=hidden_size, max_tokens=8)
+    if stale_tokens:
+        for buf in thinker.deepstack_input_embeds:
+            buf[:stale_tokens].fill_(7.0)
+    thinker.deepstack_input_embeds_num_tokens = stale_tokens
+    tpu_ar_model_runner.model = (
+        SimpleNamespace(thinker=thinker, embed_input_ids=thinker.embed_input_ids)
+        if wrap_thinker
+        else thinker
+    )
+    orig_embed = thinker.embed_input_ids
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm_in: (
+            None,
+            orig_embed(
+                ids,
+                multimodal_embeddings=(mm_in[0] if mm_in else None),
+                is_multimodal=(mm_in[1] if mm_in else None),
+            ),
+        ),
+    )
+    sync_calls: list[Any] = []
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.synchronize_tensors",
+        lambda tensors, wait=True: sync_calls.append((tensors, wait)),
+    )
+
+    gen = torch.Generator().manual_seed(17)
+    vis_feats = torch.randn(2, hidden_size * 3, generator=gen)
+    if step_kind == "vision":
+        ids = torch.tensor([1, 12, 12, 2], dtype=torch.long)
+        mm_in: Any = (
+            [set_mm_embedding_modality(vis_feats, "image")],
+            torch.tensor([False, True, True, False]),
+        )
+    else:
+        ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+        mm_in = None
+
+    tpu_ar_model_runner._get_model_inputs(ids, mm_in)
+    if step_kind == "text_only":
+        assert thinker.deepstack_input_embeds_num_tokens == 0
+        for buf in thinker.deepstack_input_embeds:
+            assert torch.equal(buf[:4], torch.zeros(4, hidden_size))
+    else:
+        assert thinker.deepstack_input_embeds_num_tokens == 4
+        for layer_idx, buf in enumerate(thinker.deepstack_input_embeds):
+            col = (layer_idx + 1) * hidden_size
+            assert torch.equal(buf[[0, 3]], torch.zeros(2, hidden_size))
+            assert torch.equal(buf[[1, 2]], vis_feats[:, col : col + hidden_size])
+    assert sync_calls == []
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(SimpleNamespace(use_deepstack=True), id="audio_only_thinker"),
+        pytest.param(
+            SimpleNamespace(thinker=SimpleNamespace(use_deepstack=True)),
+            id="wrapped_audio_only_thinker",
+        ),
+        pytest.param(SimpleNamespace(thinker=None), id="talker_thinker_none"),
+    ],
+)
+def test_get_model_inputs_skips_deepstack_without_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    model: Any,
+) -> None:
+    """Skip DeepStack clear/sync when buffers are unallocated or thinker is None."""
+    tpu_ar_model_runner.model = model
+    cpu_embeds = torch.zeros(2, 8)
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "_get_model_inputs",
+        lambda self, ids, mm_in: (None, cpu_embeds),
+    )
+    sync_calls: list[Any] = []
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.synchronize_tensors",
+        lambda tensors, wait=True: sync_calls.append((tensors, wait)),
+    )
+
+    out_ids, inputs_embeds = tpu_ar_model_runner._get_model_inputs(
+        torch.tensor([1, 2], dtype=torch.long), None
+    )
+    assert out_ids is None
+    assert inputs_embeds is cpu_embeds
+    assert sync_calls == []

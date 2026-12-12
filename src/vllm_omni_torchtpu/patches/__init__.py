@@ -573,6 +573,7 @@ def precompile_omni_ar_encoders(
     """
     from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
         maybe_precompile_qwen3_omni_audio_encoder,
+        maybe_precompile_qwen3_omni_vision_encoder,
     )
 
     if (
@@ -580,6 +581,14 @@ def precompile_omni_ar_encoders(
         or multimodal_config.get_limit_per_prompt("audio") != 0
     ):
         maybe_precompile_qwen3_omni_audio_encoder(
+            model, max_encoder_tokens, timed=timed
+        )
+    if (
+        multimodal_config is None
+        or multimodal_config.get_limit_per_prompt("image") != 0
+        or multimodal_config.get_limit_per_prompt("video") != 0
+    ):
+        maybe_precompile_qwen3_omni_vision_encoder(
             model, max_encoder_tokens, timed=timed
         )
 

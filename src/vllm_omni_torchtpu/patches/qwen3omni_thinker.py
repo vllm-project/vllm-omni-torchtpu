@@ -35,6 +35,7 @@ vllm-project/vllm-omni#9566).
 from __future__ import annotations
 
 import functools
+import math
 import types
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -605,6 +606,14 @@ def maybe_patch_qwen3_omni_thinker(
     return patched
 
 
+def _reachable_buckets(buckets: tuple[int, ...], max_units: int) -> tuple[int, ...]:
+    """Return all buckets up to the smallest bucket covering ``max_units``."""
+    if max_units <= 0:
+        return ()
+    last_bucket = next((b for b in buckets if max_units <= b), buckets[-1])
+    return tuple(b for b in buckets if b <= last_bucket)
+
+
 def _reachable_audio_buckets(
     audio_tower: Any, max_audio_tokens: int
 ) -> tuple[int, ...]:
@@ -615,10 +624,87 @@ def _reachable_audio_buckets(
     max_partial_clips = (_CU_SEQLENS_BLOCK_SIZE - _CU_SEQLENS_RESERVED_ENTRIES) // 2
     partial_clips = min(max_audio_tokens, max_partial_clips)
     max_chunks = partial_clips + (max_audio_tokens - partial_clips) // tokens_per_chunk
-    last_bucket = next(
-        (b for b in _AUDIO_CHUNK_BUCKETS if max_chunks <= b), _AUDIO_CHUNK_BUCKETS[-1]
+    return _reachable_buckets(_AUDIO_CHUNK_BUCKETS, max_chunks)
+
+
+def _reachable_vision_buckets(visual: Any, max_vision_tokens: int) -> tuple[int, ...]:
+    """Return static vision patch buckets reachable within ``max_vision_tokens``."""
+    if max_vision_tokens <= 0:
+        return ()
+    merge_unit = int(visual.spatial_merge_size) ** 2
+    return _reachable_buckets(_VISION_PATCH_BUCKETS, max_vision_tokens * merge_unit)
+
+
+def _vision_dummy_grid_hw(bucket_patches: int, merge_size: int) -> tuple[int, int]:
+    """Factor ``bucket_patches`` into near-square multiples of ``merge_size``."""
+    if merge_size <= 0 or bucket_patches <= 0:
+        raise ValueError(
+            f"Expected positive bucket_patches ({bucket_patches}) and "
+            f"merge_size ({merge_size})."
+        )
+    max_height = (math.isqrt(bucket_patches) // merge_size) * merge_size
+    for height in range(max_height, 0, -merge_size):
+        if bucket_patches % height == 0:
+            width = bucket_patches // height
+            if width % merge_size == 0:
+                return height, width
+    raise ValueError(
+        f"Cannot factor vision bucket_patches={bucket_patches} into "
+        f"(h, w) multiples of spatial_merge_size={merge_size}."
     )
-    return tuple(b for b in _AUDIO_CHUNK_BUCKETS if b <= last_bucket)
+
+
+@torch.no_grad()
+def maybe_precompile_qwen3_omni_vision_encoder(
+    model: Any,
+    max_vision_tokens: int,
+    *,
+    timed: Callable[[str], AbstractContextManager[Any]] | None = None,
+) -> tuple[int, ...]:
+    """Precompile reachable static vision buckets if a patched encoder is loaded.
+
+    Args:
+        model: Loaded stage model exposing ``visual`` directly or via
+            ``model.thinker``.
+        max_vision_tokens: Per-step vision token budget; values ``<= 0`` skip
+            warmup.
+        timed: Optional context-manager factory labeling the warmup timer; when
+            ``None``, warmup runs without timing instrumentation.
+
+    Returns:
+        Tuple of bucket patch counts warmed, or ``()`` when warmup is skipped.
+    """
+    visual = getattr(getattr(model, "thinker", None) or model, "visual", None)
+    if visual is None:
+        return ()
+    forward_fn = getattr(visual.forward, "__func__", visual.forward)
+    if forward_fn is not _padded_vit_forward:
+        return ()
+    buckets = _reachable_vision_buckets(visual, max_vision_tokens)
+    if not buckets:
+        return ()
+    patch_embed = visual.patch_embed
+    patch_dim = (
+        patch_embed.proj.in_channels
+        * patch_embed.temporal_patch_size
+        * patch_embed.patch_size**2
+    )
+    dtype = patch_embed.proj.weight.dtype
+    merge_size = int(visual.spatial_merge_size)
+    timer = timed("multimodal vision encoder") if timed is not None else nullcontext()
+    with timer:
+        for bucket_patches in buckets:
+            height, width = _vision_dummy_grid_hw(bucket_patches, merge_size)
+            dummy_pixels = torch.zeros(
+                (bucket_patches, patch_dim),
+                device="cpu",
+                dtype=dtype,
+            )
+            dummy_grid = torch.tensor([[1, height, width]], dtype=torch.int32)
+            output = visual(dummy_pixels, dummy_grid)
+            if output.device.type == "tpu":
+                synchronize_tensors(output)
+    return buckets
 
 
 @torch.no_grad()

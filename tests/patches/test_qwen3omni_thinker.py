@@ -59,9 +59,12 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_vit_forward,
     _prepare_audio_encoder_metadata,
     _reachable_audio_buckets,
+    _reachable_vision_buckets,
     _select_bucket,
+    _vision_dummy_grid_hw,
     maybe_patch_qwen3_omni_thinker,
     maybe_precompile_qwen3_omni_audio_encoder,
+    maybe_precompile_qwen3_omni_vision_encoder,
 )
 
 THINKER_ARCHS = ["Qwen3OmniMoeForConditionalGeneration"]
@@ -709,3 +712,118 @@ def test_qwen3_omni_vit_edge_cases(
     assert img_out[0].shape == (4, cfg.out_hidden_size * 3)
     assert len(vid_out) == 1
     assert vid_out[0].shape == (8, cfg.out_hidden_size * 3)
+
+
+@pytest.mark.parametrize(
+    ("max_vision_tokens", "expected"),
+    [
+        (0, ()),
+        (512, (2048,)),
+        (513, (2048, 4096)),
+        (2048, (2048, 4096, 8192)),
+        (8192, (2048, 4096, 8192, 16384)),
+    ],
+)
+def test_reachable_vision_buckets(
+    max_vision_tokens: int, expected: tuple[int, ...]
+) -> None:
+    visual = SimpleNamespace(spatial_merge_size=2)
+    assert _reachable_vision_buckets(visual, max_vision_tokens) == expected
+
+
+@pytest.mark.parametrize(
+    ("bucket_patches", "merge_size", "expected"),
+    [
+        (2048, 2, (32, 64)),
+        (4096, 2, (64, 64)),
+        (8192, 2, (64, 128)),
+        (16384, 2, (128, 128)),
+    ],
+)
+def test_vision_dummy_grid_hw(
+    bucket_patches: int, merge_size: int, expected: tuple[int, int]
+) -> None:
+    height, width = _vision_dummy_grid_hw(bucket_patches, merge_size)
+    assert (height, width) == expected
+    assert height * width == bucket_patches
+    assert height % merge_size == 0
+    assert width % merge_size == 0
+
+
+def test_vision_dummy_grid_hw_rejects_unfactorable_bucket() -> None:
+    with pytest.raises(ValueError, match="Cannot factor"):
+        _vision_dummy_grid_hw(2048, 3)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["standalone", "wrapped_stage0"])
+@torch.no_grad()
+def test_maybe_precompile_vision_encoder_warms_reachable_buckets(
+    omni_ctx: None,
+    wrapped: bool,
+) -> None:
+    assert maybe_patch_qwen3_omni_thinker(THINKER_ARCHS) is True
+    vit = Qwen3Omni_VisionTransformer(TINY_VISION_CONFIG, norm_eps=1e-6).eval()
+    init_test_weights(vit, seed=0)
+    labels: list[str] = []
+    seen_buckets: list[int] = []
+    thinker = SimpleNamespace(visual=vit)
+    model = SimpleNamespace(thinker=thinker) if wrapped else thinker
+
+    handle = vit.blocks[0].register_forward_pre_hook(
+        lambda _m, args: seen_buckets.append(int(args[0].shape[0]))
+    )
+    try:
+        with native_ops_on_cpu(vit):
+            warmed = maybe_precompile_qwen3_omni_vision_encoder(
+                model,
+                1024,
+                timed=_make_timed_recorder(labels),
+            )
+    finally:
+        handle.remove()
+
+    assert labels == ["multimodal vision encoder"]
+    assert warmed == (2048, 4096)
+    assert seen_buckets == [2048, 4096]
+
+
+@pytest.mark.parametrize(
+    "skip_reason",
+    [
+        "no_vision_encoder",
+        "talker_thinker_none",
+        "unpatched_vision_encoder",
+        "zero_budget",
+    ],
+)
+@torch.no_grad()
+def test_maybe_precompile_vision_encoder_skips_when_not_applicable(
+    omni_ctx: None,
+    skip_reason: str,
+) -> None:
+    vit = Qwen3Omni_VisionTransformer(TINY_VISION_CONFIG, norm_eps=1e-6).eval()
+    if skip_reason != "unpatched_vision_encoder":
+        maybe_patch_qwen3_omni_thinker(THINKER_ARCHS)
+    if skip_reason == "no_vision_encoder":
+        model: Any = SimpleNamespace()
+    elif skip_reason == "talker_thinker_none":
+        model = SimpleNamespace(thinker=None)
+    else:
+        model = SimpleNamespace(thinker=SimpleNamespace(visual=vit))
+    labels: list[str] = []
+    seen_buckets: list[int] = []
+    handle = vit.blocks[0].register_forward_pre_hook(
+        lambda _m, args: seen_buckets.append(int(args[0].shape[0]))
+    )
+    try:
+        warmed = maybe_precompile_qwen3_omni_vision_encoder(
+            model,
+            0 if skip_reason == "zero_budget" else 2048,
+            timed=_make_timed_recorder(labels),
+        )
+    finally:
+        handle.remove()
+
+    assert warmed == ()
+    assert labels == []
+    assert seen_buckets == []

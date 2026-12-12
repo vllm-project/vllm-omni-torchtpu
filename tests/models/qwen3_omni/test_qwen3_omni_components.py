@@ -17,12 +17,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from transformers import Qwen3OmniMoeAudioEncoderConfig
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeVisionEncoderConfig,
+)
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder as HfQwen3OmniMoeAudioEncoder,
 )
@@ -31,6 +34,7 @@ from vllm_omni.model_executor.models.common.qwen3_code_predictor import (
     CodePredictorWrapperConfig,
 )
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+    Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeAudioEncoder,
     _get_feat_extract_output_lengths,
 )
@@ -43,13 +47,16 @@ from tests.models.qwen3_omni.utils import (
 from tests.omni_test_utils import (
     assert_all_loaded,
     assert_parity,
-    restore_class_attrs,
+    init_test_weights,
+    isolate_thinker_patch_targets,
+    native_ops_on_cpu,
 )
 from vllm_omni_torchtpu.patches.qwen3omni_talker import (
     maybe_patch_qwen3_omni_talker,
 )
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_audio_forward_with_encoder_metadata,
+    _padded_vit_forward,
     maybe_patch_qwen3_omni_thinker,
     maybe_precompile_qwen3_omni_audio_encoder,
 )
@@ -64,6 +71,22 @@ AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     output_dim=128,
     n_window=50,
     n_window_infer=400,
+)
+
+VISION_CONFIG = Qwen3OmniMoeVisionEncoderConfig(
+    depth=2,
+    hidden_size=128,
+    intermediate_size=256,
+    num_heads=4,
+    in_channels=3,
+    image_size=256,
+    patch_size=16,
+    spatial_merge_size=2,
+    temporal_patch_size=2,
+    out_hidden_size=128,
+    num_position_embeddings=256,
+    apply_vit_abs_pos_embed=True,
+    deepstack_visual_indexes=[0, 1],
 )
 
 # Exercises all 5 buckets (8, 16, 32, 64, 128), sub-second odd/even CNN widths
@@ -82,16 +105,26 @@ PARITY_CASES = [
     pytest.param([25601, 200], [128, 128, 8], id="25601_200"),
 ]
 
+# Small/medium images, multi-item packing, medium video, >16384 multi-chunk
+# video, and >126-frame cu_seqlens budget split.
+VISION_PARITY_CASES = [
+    pytest.param([[1, 20, 30]], [2048], id="small_image_600"),
+    pytest.param([[1, 20, 30], [1, 20, 30]], [2048], id="packed_two_images"),
+    pytest.param([[1, 50, 60]], [4096], id="medium_image_3000"),
+    pytest.param([[8, 20, 30]], [8192], id="video_4800"),
+    pytest.param([[5, 64, 64]], [16384, 4096], id="video_split_4_plus_1"),
+    pytest.param([[130, 8, 8]], [8192, 2048], id="cu_seqlens_126_frame_split"),
+]
+
 # (max relative L2, max abs) vs float32 HF CPU reference on TPU v6e and v7x.
 ATTN_LIMITS = (1.0e-2, 3.0e-3)
 LAYER_LIMITS = (8.0e-3, 5.5e-2)
 END_TO_END_LIMITS = (1.5e-2, 3.5e-3)
 
-_PATCHED_ATTRS = (
-    "forward_with_encoder_metadata",
-    "prepare_encoder_metadata",
-    "_tpu_enforce_eager",
-)
+# (max relative L2, max abs) vs float32 CPU reference (~2.5x measured on TPU
+# v6e across single-image, short-video, and multi-chunk video grids:
+# measured rel_l2<=8e-3, max_abs<=6e-3).
+VISION_LIMITS = (2.0e-2, 1.5e-2)
 
 
 class _TrackingBuckets(dict[int, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]]):
@@ -171,8 +204,39 @@ def _assert_audio_parity(
 
 
 @pytest.fixture(scope="module")
-def encoders(
+def patched_thinker(
     omni_ctx: None,
+) -> Iterator[
+    tuple[
+        Callable[..., torch.Tensor],
+        Callable[..., Any],
+        Callable[..., torch.Tensor],
+    ]
+]:
+    if not torch.accelerator.is_available():
+        pytest.fail("Needs a TPU.")
+    upstream_audio = Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata
+    upstream_prepare = Qwen3OmniMoeAudioEncoder.prepare_encoder_metadata
+    upstream_vit = Qwen3Omni_VisionTransformer.forward
+    assert upstream_audio is not _padded_audio_forward_with_encoder_metadata
+    assert upstream_vit is not _padded_vit_forward
+    with isolate_thinker_patch_targets():
+        maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
+        assert (
+            Qwen3OmniMoeAudioEncoder.forward_with_encoder_metadata
+            is _padded_audio_forward_with_encoder_metadata
+        )
+        assert Qwen3Omni_VisionTransformer.forward is _padded_vit_forward
+        yield upstream_audio, upstream_prepare, upstream_vit
+
+
+@pytest.fixture(scope="module")
+def encoders(
+    patched_thinker: tuple[
+        Callable[..., torch.Tensor],
+        Callable[..., Any],
+        Callable[..., torch.Tensor],
+    ],
 ) -> Iterator[
     tuple[
         Qwen3OmniMoeAudioEncoder,
@@ -181,33 +245,16 @@ def encoders(
         Callable[..., Any],
     ]
 ]:
-    if not torch.accelerator.is_available():
-        pytest.fail("Needs a TPU.")
+    upstream_forward_with_metadata, upstream_prepare_metadata, _ = patched_thinker
+    torch.manual_seed(0)
+    ref = HfQwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
 
-    cls = Qwen3OmniMoeAudioEncoder
-    upstream_forward_with_metadata = cls.forward_with_encoder_metadata
-    upstream_prepare_metadata = cls.prepare_encoder_metadata
-    assert (
-        upstream_forward_with_metadata
-        is not _padded_audio_forward_with_encoder_metadata
-    )
-
-    with restore_class_attrs(cls, _PATCHED_ATTRS):
-        maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
-        assert (
-            cls.forward_with_encoder_metadata
-            is _padded_audio_forward_with_encoder_metadata
-        )
-
-        torch.manual_seed(0)
-        ref = HfQwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
-
-        tpu = cls(AUDIO_CONFIG).eval()
-        loaded = tpu.load_weights(ref.named_parameters())
-        assert_all_loaded(loaded, tpu)
-        tpu = tpu.to(device="tpu", dtype=torch.bfloat16)
-        tpu._tpu_compiled_buckets = _TrackingBuckets()
-        yield tpu, ref, upstream_forward_with_metadata, upstream_prepare_metadata
+    tpu = Qwen3OmniMoeAudioEncoder(AUDIO_CONFIG).eval()
+    loaded = tpu.load_weights(ref.named_parameters())
+    assert_all_loaded(loaded, tpu)
+    tpu = tpu.to(device="tpu", dtype=torch.bfloat16)
+    tpu._tpu_compiled_buckets = _TrackingBuckets()
+    yield tpu, ref, upstream_forward_with_metadata, upstream_prepare_metadata
 
 
 @contextmanager
@@ -505,3 +552,98 @@ def test_patched_talker_preprocess_moves_tpu_codes_to_cpu(
         got = update_dict["codes"]["audio"]
         assert got.device.type == "cpu"
         assert torch.equal(got, expected)
+
+
+@pytest.fixture(scope="module")
+def vision_encoders(
+    patched_thinker: tuple[
+        Callable[..., torch.Tensor],
+        Callable[..., Any],
+        Callable[..., torch.Tensor],
+    ],
+) -> Iterator[tuple[Qwen3Omni_VisionTransformer, Qwen3Omni_VisionTransformer]]:
+    _, _, orig_vit_forward = patched_thinker
+    torch.manual_seed(0)
+    vit_cpu = Qwen3Omni_VisionTransformer(VISION_CONFIG, norm_eps=1e-6).eval()
+    init_test_weights(vit_cpu, seed=0)
+    vit_cpu.forward = MethodType(orig_vit_forward, vit_cpu)
+
+    vit_tpu = Qwen3Omni_VisionTransformer(VISION_CONFIG, norm_eps=1e-6).eval()
+    vit_tpu.load_state_dict(vit_cpu.state_dict())
+    vit_tpu = vit_tpu.to(device="tpu", dtype=torch.bfloat16)
+    yield vit_tpu, vit_cpu
+
+
+@pytest.mark.parametrize(("grid", "expected_buckets"), VISION_PARITY_CASES)
+@torch.no_grad()
+def test_vision_encoder_matches_cpu_reference(
+    vision_encoders: tuple[Qwen3Omni_VisionTransformer, Qwen3Omni_VisionTransformer],
+    grid: list[list[int]],
+    expected_buckets: list[int],
+) -> None:
+    """Verify Qwen3Omni_VisionTransformer TPU bucketing and chunking vs CPU."""
+    vit_tpu, vit_cpu = vision_encoders
+    total_patches = sum(t * h * w for t, h, w in grid)
+    patch_dim = (
+        VISION_CONFIG.in_channels
+        * VISION_CONFIG.temporal_patch_size
+        * VISION_CONFIG.patch_size**2
+    )
+    generator = torch.Generator().manual_seed(total_patches)
+    pixels = (
+        torch.randn(total_patches, patch_dim, generator=generator)
+        .to(torch.bfloat16)
+        .float()
+    )
+    grid_tensor = torch.tensor(grid, dtype=torch.int32)
+
+    seen_buckets: list[int] = []
+    handle = vit_tpu.blocks[0].register_forward_pre_hook(
+        lambda _mod, args: seen_buckets.append(int(args[0].shape[0]))
+    )
+    try:
+        with native_ops_on_cpu(vit_cpu):
+            ref_out = vit_cpu(pixels, grid_tensor)
+        tpu_out = vit_tpu(pixels.to(device="tpu", dtype=torch.bfloat16), grid_tensor)
+        torch.accelerator.synchronize()
+    finally:
+        handle.remove()
+
+    assert seen_buckets == expected_buckets
+    assert tpu_out.device.type == "tpu"
+    assert_parity(
+        tpu_out,
+        ref_out,
+        name=f"vision encoder grid={grid}",
+        max_rel_l2=VISION_LIMITS[0],
+        max_abs=VISION_LIMITS[1],
+    )
+
+
+@torch.no_grad()
+def test_vision_encoder_reuses_compiled_graph_within_bucket(
+    vision_encoders: tuple[Qwen3Omni_VisionTransformer, Qwen3Omni_VisionTransformer],
+) -> None:
+    """Two distinct image resolutions in the same 2048 bucket reuse the TPU graph."""
+    vit_tpu, _ = vision_encoders
+    patch_dim = (
+        VISION_CONFIG.in_channels
+        * VISION_CONFIG.temporal_patch_size
+        * VISION_CONFIG.patch_size**2
+    )
+
+    def _run(h: int, w: int) -> None:
+        pixels = torch.randn(h * w, patch_dim, device="tpu", dtype=torch.bfloat16)
+        out = vit_tpu(pixels, torch.tensor([[1, h, w]], dtype=torch.int32))
+        assert out.shape[0] == (h * w) // (VISION_CONFIG.spatial_merge_size**2)
+        torch.accelerator.synchronize()
+
+    # Warm up bucket 2048 (600 patches) before measuring XLA cache growth.
+    _run(20, 30)
+    xla_before = len(torch.tpu._get_cache_stats().per_entry_stats)
+    _run(24, 32)  # 768 patches -> same 2048 bucket
+    xla_after = len(torch.tpu._get_cache_stats().per_entry_stats)
+    assert xla_after == xla_before, (
+        f"Unexpected XLA cache growth within 2048 vision bucket: "
+        f"{xla_before} -> {xla_after}"
+    )

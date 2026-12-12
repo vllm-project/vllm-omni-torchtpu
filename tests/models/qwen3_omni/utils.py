@@ -18,7 +18,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 
-import torch
 import torch.nn as nn
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeTalkerCodePredictorConfig,
@@ -30,7 +29,7 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
 )
 
-from tests.omni_test_utils import restore_class_attrs
+from tests.omni_test_utils import init_test_weights, restore_class_attrs
 
 TINY_CP_CONFIG = Qwen3OmniMoeTalkerCodePredictorConfig(
     hidden_size=32,
@@ -45,18 +44,8 @@ TINY_CP_CONFIG = Qwen3OmniMoeTalkerCodePredictorConfig(
 
 
 def init_linear_weights(module: nn.Module, seed: int = 0) -> None:
-    """Seed ``nn.Linear`` parameters deterministically."""
-    generator = torch.Generator().manual_seed(seed)
-    with torch.no_grad():
-        for submodule in module.modules():
-            if isinstance(submodule, nn.Linear):
-                for param in submodule.parameters(recurse=False):
-                    if param.dim() > 1:
-                        param.copy_(
-                            torch.randn(param.shape, generator=generator) * 0.02
-                        )
-                    else:
-                        param.zero_()
+    """Seed linear/conv parameters deterministically via ``init_test_weights``."""
+    init_test_weights(module, seed=seed)
 
 
 @contextmanager

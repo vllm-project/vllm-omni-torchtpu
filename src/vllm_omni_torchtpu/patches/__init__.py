@@ -39,6 +39,9 @@ from vllm_torchtpu.envs import env_with_choices
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
+from vllm_omni_torchtpu.patches.qwen2_5_omni import (
+    patch_qwen2_5_omni_thinker_only_pipeline,
+)
 from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
     _patch_qwen2_5_vl_vision_window_attention,
 )
@@ -526,6 +529,7 @@ def apply_omni_general_plugin_patches() -> None:
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
     _patch_diffusion_master_port_range()
+    patch_qwen2_5_omni_thinker_only_pipeline()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:

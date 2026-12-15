@@ -205,7 +205,18 @@ def slice_inter_stage_payload(
     """
     payload: dict[str, Any] = {}
     for key, val in raw_mm.items():
-        if key == "hidden_states" and isinstance(val, dict) and "layers" in val:
+        if key == "hidden" and isinstance(val, torch.Tensor):
+            sliced = (
+                val[tok_start:tok_end]
+                if tok_start is not None and tok_end is not None
+                else val
+            )
+            cpu_val = detach_to_cpu(sliced)
+            # Clone narrow CPU views so bucketed staging buffers can be freed.
+            if val.device.type == "cpu" and cpu_val.shape[0] < val.shape[0]:
+                cpu_val = cpu_val.clone()
+            payload["hidden"] = cpu_val
+        elif key == "hidden_states" and isinstance(val, dict) and "layers" in val:
             layers = {}
             for lk, lt in val["layers"].items():
                 if isinstance(lt, torch.Tensor):
@@ -275,6 +286,12 @@ def merge_chunk_payload(
     merged = dict(existing)
     for key, val in new_payload.items():
         if (
+            key == "hidden"
+            and isinstance(val, torch.Tensor)
+            and isinstance(merged.get("hidden"), torch.Tensor)
+        ):
+            merged["hidden"] = torch.cat([merged["hidden"], val], dim=0)
+        elif (
             key == "hidden_states"
             and isinstance(val, dict)
             and "layers" in val

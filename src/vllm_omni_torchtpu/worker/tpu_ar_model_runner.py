@@ -29,6 +29,7 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
 from vllm_omni.worker_v2.warmup import is_warmup_request
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
 
+from vllm_omni_torchtpu.patches.qwen2_5_omni import maybe_patch_qwen2_5_omni
 from vllm_omni_torchtpu.worker.inter_stage_payload import (
     ChunkReqSpan,
     decode_additional_info,
@@ -117,7 +118,8 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
         self._init_omni_data_plane()
 
     def load_model(self) -> None:
-        """Load the stage model."""
+        """Apply Omni AR model TPU patches and load the stage model."""
+        maybe_patch_qwen2_5_omni(getattr(self.model_config, "architectures", None))
         super().load_model()
 
     def _update_states(self, scheduler_output: SchedulerOutput) -> bool:
@@ -413,12 +415,31 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             omni_out = None
             text_hidden = out[0] if isinstance(out, (list, tuple)) else out
 
+        chunk_payload: dict[str, Any] = {}
         if (
-            chunk_spans
-            and omni_out is not None
+            omni_out is not None
             and isinstance(omni_out.multimodal_outputs, dict)
             and omni_out.multimodal_outputs
         ):
+            chunk_payload.update(omni_out.multimodal_outputs)
+        # Match upstream OmniARModelRunner (vllm-omni@0.34.0): non-text
+        # full-payload AR stages (e.g. Qwen2.5-Omni Thinker, which returns a
+        # plain hidden-state tensor with no make_omni_output) publish
+        # ``"hidden"`` unless the model sets
+        # ``omni_pooler_payload_include_hidden = False``.
+        model_config = getattr(self, "model_config", None)
+        if (
+            has_active_spans
+            and self._omni_data_plane is not None
+            and getattr(model_config, "engine_output_type", "text") != "text"
+            and not bool(getattr(model_config, "async_chunk", False))
+            and bool(getattr(orig_model, "omni_pooler_payload_include_hidden", True))
+            and isinstance(text_hidden, torch.Tensor)
+            and "hidden" not in chunk_payload
+        ):
+            chunk_payload["hidden"] = text_hidden
+
+        if chunk_spans and chunk_payload:
             num_computed = self.input_batch.num_computed_tokens_cpu
             for span in chunk_spans:
                 n_tok = span.tok_end - span.tok_start
@@ -434,7 +455,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
                         prev[0],
                         prev[1] + n_tok,
                     )
-            self._omni_chunk_outputs.append((chunk_spans, omni_out.multimodal_outputs))
+            self._omni_chunk_outputs.append((chunk_spans, chunk_payload))
 
         return text_hidden, aux_hidden
 

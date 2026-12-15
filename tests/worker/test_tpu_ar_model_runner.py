@@ -1078,3 +1078,67 @@ def test_talker_forward_model_preserves_non_truncated_text_hidden(
     out, aux = runner.forward_model(torch.tensor([0, 1]), torch.arange(2))
     assert aux is None
     assert torch.equal(out, raw * 2.0)
+
+
+@pytest.mark.parametrize(
+    ("engine_output_type", "async_chunk", "include_hidden", "has_plane", "expect"),
+    [
+        ("latent", False, True, True, True),
+        ("latent", False, False, True, False),
+        ("latent", True, True, True, False),
+        ("text", False, True, True, False),
+        ("latent", False, True, False, False),
+    ],
+    ids=[
+        "latent_full_payload",
+        "model_opts_out",
+        "async_chunk_skips",
+        "text_stage_skips",
+        "no_data_plane_skips",
+    ],
+)
+def test_forward_model_publishes_hidden_for_plain_tensor_latent_stage(
+    tpu_ar_model_runner: TPUARModelRunner,
+    engine_output_type: str,
+    async_chunk: bool,
+    include_hidden: bool,
+    has_plane: bool,
+    expect: bool,
+) -> None:
+    runner = tpu_ar_model_runner
+    object.__setattr__(runner.model_config, "engine_output_type", engine_output_type)
+    object.__setattr__(runner.model_config, "async_chunk", async_chunk)
+    runner._omni_data_plane = _FakeDataPlane() if has_plane else None  # type: ignore[assignment]
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req-0"],
+        num_computed_tokens_cpu=[0],
+        num_prompt_tokens=[3],
+    )
+    # Two chunks for the same request, each padded to 4 rows.
+    chunk1 = torch.arange(16.0).reshape(4, 4)
+    model = _PlainVllmModel(chunk1)
+    if not include_hidden:
+        model.omni_pooler_payload_include_hidden = False  # type: ignore[attr-defined]
+    runner.model = model
+    runner.query_start_loc_np = [0, 2]
+    runner._omni_chunk_req_slice = (0, 1)
+    runner.forward_model(torch.zeros(4, dtype=torch.long), torch.arange(4))
+
+    chunk2 = torch.arange(16.0, 32.0).reshape(4, 4)
+    model2 = _PlainVllmModel(chunk2)
+    if not include_hidden:
+        model2.omni_pooler_payload_include_hidden = False  # type: ignore[attr-defined]
+    runner.model = model2
+    runner.query_start_loc_np = [0, 1]
+    runner._omni_chunk_req_slice = (0, 1)
+    runner.forward_model(torch.zeros(4, dtype=torch.long), torch.arange(4))
+
+    sliced = runner._slice_chunk_outputs(["req-0"], runner._omni_chunk_outputs)
+    if not expect:
+        assert sliced is None
+        return
+    assert sliced is not None
+    expected_hidden = torch.cat([chunk1[:2], chunk2[:1]], dim=0)
+    assert torch.equal(sliced[0]["hidden"], expected_hidden)
+    assert runner._omni_step_token_ranges == {"req-0": (0, 3)}

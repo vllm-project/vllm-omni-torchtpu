@@ -176,3 +176,20 @@ def test_tpu_ar_worker_init_device_builds_ar_model_runner(
         "thinker",
         0,
     )
+
+
+def test_shutdown_closes_model_runner_before_super(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        TPUWorker,
+        "shutdown",
+        lambda self: events.append("super_shutdown"),
+    )
+    worker = TPUARWorker.__new__(TPUARWorker)
+    worker.model_runner = SimpleNamespace(
+        shutdown=lambda: events.append("runner_shutdown")
+    )
+    worker.shutdown()
+    assert events == ["runner_shutdown", "super_shutdown"]

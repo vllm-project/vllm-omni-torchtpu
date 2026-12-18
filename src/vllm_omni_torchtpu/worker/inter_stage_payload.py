@@ -175,3 +175,41 @@ def merge_chunk_payload(
         else:
             merged[key] = val
     return merged
+
+
+def gather_talker_buffers(
+    buffers: dict[str, dict[str, Any]],
+    chunk_spans: list[ChunkReqSpan],
+    num_code_groups: int | None,
+) -> list[dict[str, Any]]:
+    """Collect per-request intermediate buffers aligned to ``chunk_spans``.
+
+    When a warmup or uninitialized request shares a chunk with real requests,
+    zero-fill missing ``codes["audio"]`` rows on CPU to match
+    ``_detach_talker_preprocess`` and avoid mixed CPU/TPU ``torch.cat`` inside
+    ``Qwen3OmniMoeForConditionalGeneration._align_codes_to_spans``.
+    """
+    info_list: list[dict[str, Any]] = []
+    for span in chunk_spans:
+        buf = buffers.get(span.req_id, {})
+        span_len = max(0, span.tok_end - span.tok_start)
+        codes = buf.get("codes", {}).get("audio")
+        has_valid_codes = (
+            isinstance(codes, torch.Tensor)
+            and codes.ndim == 2
+            and codes.shape[0] == span_len
+        )
+        if (
+            not has_valid_codes
+            and isinstance(num_code_groups, int)
+            and num_code_groups > 0
+        ):
+            buf = {
+                **buf,
+                "codes": {
+                    **buf.get("codes", {}),
+                    "audio": torch.zeros((span_len, num_code_groups), dtype=torch.long),
+                },
+            }
+        info_list.append(buf)
+    return info_list

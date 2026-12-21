@@ -20,10 +20,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from vllm_omni.diffusion import compile as diffusion_compile
 from vllm_omni.diffusion.attention.parallel import ulysses as ulysses_mod
 from vllm_omni.diffusion.distributed import comm, parallel_state
-from vllm_omni.diffusion.models.flux.flux_transformer import FluxTransformer2DModel
 from vllm_omni.diffusion.models.ltx2 import (
     ltx2_guidance,
     ltx2_transformer,
@@ -34,14 +32,9 @@ from vllm_omni.diffusion.models.ltx2 import (
 from vllm_omni.diffusion.models.ltx2 import (
     ltx2_sequence_parallel as ltx2_sp_mod,
 )
-from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
-    QwenImageTransformer2DModel,
-)
-from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
 from vllm_omni.diffusion.worker import diffusion_model_runner
 
-from vllm_omni_torchtpu import ltx2_compile
-from vllm_omni_torchtpu.platform import OmniTpuPlatform
+from vllm_omni_torchtpu import ltx2_compile, patches
 
 _UPSTREAM_ALL_TO_ALL_4D = comm.all_to_all_4D
 _UPSTREAM_BUILD_PERTURBATION = ltx2_guidance.build_perturbation_kwargs
@@ -500,6 +493,44 @@ def test_shared_block_compile_binds_one_graph_across_blocks(monkeypatch, sync_lo
 
         # All 3 blocks across both steps share a single fullgraph=True graph.
         assert len(compiled_graphs) == 1
+
+        # Post-load weight swaps (e.g. init_lora_manager() or weight reloads)
+        # are observed at call time without recompiling.
+        new_lin = torch.nn.Linear(4, 4, bias=False)
+        with torch.no_grad():
+            new_lin.weight.copy_(torch.eye(4) * 4.0)
+        model.transformer_blocks[1].lin = new_lin
+        x = torch.ones(1, 2, 4)
+        a = torch.zeros(1, 2, 4)
+        e = torch.zeros(1, 2, 4)
+        for blk in model.transformer_blocks:
+            x, a = blk(x, a, e, e, video_self_attention_mask=mask)
+        # (((1*2 + 1)*4 + 2)*5 + 3) = 73
+        torch.testing.assert_close(x, torch.full((1, 2, 4), 73.0))
+        assert len(compiled_graphs) == 1
+
+        # Post-load heterogeneous keys (e.g. a LoRA wrapper added only to block 0)
+        # must fall back to eager forward on other blocks rather than letting
+        # stateless._reparametrize_module resolve missing keys to block 0.
+        class _WrappedLin(torch.nn.Module):
+            def __init__(self, base: torch.nn.Linear, delta: float) -> None:
+                super().__init__()
+                self.base = base
+                self.delta = torch.nn.Parameter(torch.tensor(delta))
+
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                return self.base(t) + self.delta
+
+        model.transformer_blocks[0].lin = _WrappedLin(
+            model.transformer_blocks[0].lin, delta=10.0
+        )
+        x = torch.ones(1, 2, 4)
+        a = torch.zeros(1, 2, 4)
+        for blk in model.transformer_blocks:
+            x, a = blk(x, a, e, e, video_self_attention_mask=mask)
+        # Block 0: 1*2 + 10 + 1 = 13; block 1: 13*4 + 2 = 54; block 2: 54*5 + 3 = 273.
+        # Inheriting block 0's delta=10 on blocks 1 and 2 would give 333.
+        torch.testing.assert_close(x, torch.full((1, 2, 4), 273.0))
     finally:
         torch._dynamo.reset()
 
@@ -579,18 +610,27 @@ def test_shared_block_compile_initializes_sp_v2a_head_idx(monkeypatch, sync_log)
         ltx2_compile._install_shared_block_compile(bad_model)
 
 
-def test_fresh_ltx2_forward_flushes_outputs(monkeypatch, sync_log):
+@pytest.mark.parametrize(
+    "return_obj",
+    [False, True],
+    ids=["tuple", "model_output"],
+)
+def test_fresh_ltx2_forward_flushes_outputs(monkeypatch, sync_log, return_obj):
     monkeypatch.setattr(ltx2_compile, "_patch_ltx2_traceable_collectives", lambda: None)
     monkeypatch.setattr(
         ltx2_compile, "_patch_ltx2_symmetric_perturbation_masks", lambda: None
     )
+
+    def _fake_forward(self, *args, **kwargs):
+        out = (torch.ones(1, 4), torch.ones(1, 2))
+        if return_obj:
+            return SimpleNamespace(sample=out[0], audio_sample=out[1])
+        return out
+
     monkeypatch.setattr(
         ltx2_transformer.LTX2VideoTransformer3DModel,
         "forward",
-        lambda self, *args, **kwargs: (
-            torch.ones(1, 4),
-            torch.ones(1, 2),
-        ),
+        _fake_forward,
     )
 
     ltx2_compile._activate_ltx2_compile_runtime_hooks()
@@ -605,24 +645,16 @@ def test_fresh_ltx2_forward_flushes_outputs(monkeypatch, sync_log):
         torch.tensor([500.0]),
         sigma=torch.tensor([0.5]),
     )
-    assert len(got) == 2
+    if return_obj:
+        assert got.sample.shape == (1, 4) and got.audio_sample.shape == (1, 2)
+    else:
+        assert len(got) == 2
     assert len(sync_log) == 2
     assert len(sync_log[0][0]) == 3 and sync_log[0][1] is False
     assert len(sync_log[1][0]) == 2 and sync_log[1][1] is False
 
 
-@pytest.mark.parametrize(
-    ("model_cls", "should_compile"),
-    [
-        (FluxTransformer2DModel, True),
-        (QwenImageTransformer2DModel, True),
-        (WanTransformer3DModel, False),
-        (torch.nn.Module, False),
-    ],
-)
-def test_tpu_diffusion_compile_hook_gates_to_verified_families(
-    monkeypatch, model_cls, should_compile
-):
+def test_ltx2_compile_hook_installs_only_for_ltx2_pipelines(monkeypatch):
     offload_calls = []
 
     def _fake_enable_offload(od_config, pipeline, device=None):
@@ -631,64 +663,6 @@ def test_tpu_diffusion_compile_hook_gates_to_verified_families(
 
     monkeypatch.setattr(
         diffusion_model_runner, "enable_offload_backend", _fake_enable_offload
-    )
-    regional_calls = []
-    sentinel = object()
-
-    def _fake_regionally_compile(model, **kwargs):
-        regional_calls.append((model, kwargs))
-        return sentinel
-
-    monkeypatch.setattr(
-        diffusion_compile, "regionally_compile", _fake_regionally_compile
-    )
-    skip_logs = []
-    monkeypatch.setattr(
-        ltx2_compile.logger,
-        "info_once",
-        lambda msg, *args: skip_logs.append(msg % args if args else msg),
-    )
-
-    ltx2_compile.apply_ltx2_compile_patches()
-    patched = diffusion_model_runner.enable_offload_backend
-    ltx2_compile.apply_ltx2_compile_patches()  # idempotent
-    assert diffusion_model_runner.enable_offload_backend is patched
-
-    model = object.__new__(model_cls)
-    torch.nn.Module.__init__(model)
-    pipeline = SimpleNamespace(transformer=model)
-    od_config = SimpleNamespace(
-        enforce_eager=False,
-        diffusion_compile_granularity="regional",
-    )
-
-    out_pipeline, token = diffusion_model_runner.enable_offload_backend(
-        od_config, pipeline, device="tpu"
-    )
-    assert out_pipeline is pipeline
-    assert token == "offload-token"
-    assert offload_calls == [(od_config, pipeline, "tpu")]
-
-    if should_compile:
-        assert regional_calls == [(model, {"backend": "tpu", "dynamic": False})]
-        assert pipeline.transformer is sentinel
-        assert skip_logs == []
-    else:
-        assert regional_calls == []
-        assert pipeline.transformer is model
-        assert len(skip_logs) == 1
-        assert model_cls.__name__ in skip_logs[0]
-
-
-def test_tpu_diffusion_compile_hook_ltx2_and_inductor_isolation(monkeypatch):
-    # Platform flag stays False so non-diffusion models (Qwen3 code predictor,
-    # VoxCPM2 talker) and upstream Inductor setup_compile() hooks stay eager.
-    assert OmniTpuPlatform.supports_torch_inductor() is False
-
-    monkeypatch.setattr(
-        diffusion_model_runner,
-        "enable_offload_backend",
-        lambda od_config, pipeline, device=None: (pipeline, None),
     )
     hooks_activated = []
     shared_compiled = []
@@ -702,14 +676,11 @@ def test_tpu_diffusion_compile_hook_ltx2_and_inductor_isolation(monkeypatch):
         "_install_shared_block_compile",
         lambda tr: shared_compiled.append(tr),
     )
-    regional_calls = []
-    monkeypatch.setattr(
-        diffusion_compile,
-        "regionally_compile",
-        lambda model, **kwargs: regional_calls.append((model, kwargs)) or model,
-    )
 
     ltx2_compile.apply_ltx2_compile_patches()
+    patched = diffusion_model_runner.enable_offload_backend
+    ltx2_compile.apply_ltx2_compile_patches()  # idempotent
+    assert diffusion_model_runner.enable_offload_backend is patched
 
     # 1. LTX2Pipeline compiles via shared-block compile when enforce_eager=False.
     ltx_pipe = object.__new__(pipeline_ltx2.LTX2Pipeline)
@@ -717,24 +688,22 @@ def test_tpu_diffusion_compile_hook_ltx2_and_inductor_isolation(monkeypatch):
     tr1 = torch.nn.Module()
     ltx_pipe.transformer = tr1
 
-    eager_cfg = SimpleNamespace(
-        enforce_eager=True, diffusion_compile_granularity="regional"
-    )
-    compile_cfg = SimpleNamespace(
-        enforce_eager=False, diffusion_compile_granularity="regional"
-    )
+    eager_cfg = SimpleNamespace(enforce_eager=True)
+    compile_cfg = SimpleNamespace(enforce_eager=False)
 
-    diffusion_model_runner.enable_offload_backend(eager_cfg, ltx_pipe)
+    out_pipe, token = diffusion_model_runner.enable_offload_backend(
+        eager_cfg, ltx_pipe, device="tpu"
+    )
+    assert out_pipe is ltx_pipe and token == "offload-token"
     assert hooks_activated == []
     assert shared_compiled == []
 
     diffusion_model_runner.enable_offload_backend(compile_cfg, ltx_pipe)
     assert hooks_activated == [True]
     assert shared_compiled == [tr1]
-    assert regional_calls == []
 
-    # 1b. The two-stage pipeline (not an LTX2Pipeline subclass) uses the same
-    # shared-block compile instead of falling back to eager.
+    # 2. The two-stage pipeline (not an LTX2Pipeline subclass) uses the same
+    # shared-block compile.
     two_stage_pipe = object.__new__(pipeline_ltx2_two_stage.LTX2TwoStagePipeline)
     torch.nn.Module.__init__(two_stage_pipe)
     tr2 = torch.nn.Module()
@@ -744,70 +713,34 @@ def test_tpu_diffusion_compile_hook_ltx2_and_inductor_isolation(monkeypatch):
     assert shared_compiled == [tr1]
     diffusion_model_runner.enable_offload_backend(compile_cfg, two_stage_pipe)
     assert shared_compiled == [tr1, tr2]
-    assert regional_calls == []
-    shared_compiled.pop()
 
-    # 2. Upstream custom setup_compile() pipelines (e.g. LTX2TextToAudioPipeline)
-    # are neither compiled as LTX2Pipeline nor allowed to invoke Inductor setup_compile.
+    # 3. Non-LTX2 pipelines (including LTX2TextToAudioPipeline) are untouched by
+    # this hook (generic DiT compile is handled by patches._patch_dit_compile).
     audio_pipe = object.__new__(pipeline_ltx2_audio.LTX2TextToAudioPipeline)
     torch.nn.Module.__init__(audio_pipe)
     audio_pipe.transformer = torch.nn.Module()
-    upstream_setup_calls = []
-    monkeypatch.setattr(
-        audio_pipe,
-        "setup_compile",
-        lambda: upstream_setup_calls.append(True),
-    )
     diffusion_model_runner.enable_offload_backend(compile_cfg, audio_pipe)
-    assert upstream_setup_calls == []
-    assert len(shared_compiled) == 1
-    assert regional_calls == []
-
-    # 3. Verified non-LTX2 models also honor enforce_eager=True.
-    flux_model = object.__new__(FluxTransformer2DModel)
-    torch.nn.Module.__init__(flux_model)
-    flux_pipe = SimpleNamespace(transformer=flux_model)
-    diffusion_model_runner.enable_offload_backend(eager_cfg, flux_pipe)
-    assert regional_calls == []
+    diffusion_model_runner.enable_offload_backend(
+        compile_cfg, SimpleNamespace(transformer=torch.nn.Module())
+    )
+    assert shared_compiled == [tr1, tr2]
 
 
-def test_tpu_diffusion_compile_hook_full_granularity_and_missing_attr(monkeypatch):
+def test_dit_compile_skips_ltx2_shared_block_compiled_transformer(monkeypatch):
+    # If VLLM_OMNI_COMPILE=regional is set on an LTX-2 run, generic
+    # tpu_compile_transformer must not double-compile an already shared-block
+    # compiled transformer.
+    monkeypatch.setenv(patches.OMNI_COMPILE_ENV, "regional")
+    tr = torch.nn.Module()
+    tr._tpu_shared_blocks_compiled = True
+    runner = SimpleNamespace(
+        pipeline=SimpleNamespace(transformer=tr),
+        od_config=SimpleNamespace(diffusion_compile_granularity="regional"),
+    )
+    called = []
     monkeypatch.setattr(
-        diffusion_model_runner,
-        "enable_offload_backend",
-        lambda od_config, pipeline, device=None: (pipeline, None),
+        patches, "_register_tpu_dynamo_backend", lambda: called.append(True)
     )
-    regional_calls = []
-    monkeypatch.setattr(
-        diffusion_compile,
-        "regionally_compile",
-        lambda model, **kwargs: regional_calls.append((model, kwargs)) or model,
-    )
-
-    ltx2_compile.apply_ltx2_compile_patches()
-
-    flux_model = object.__new__(FluxTransformer2DModel)
-    torch.nn.Module.__init__(flux_model)
-    full_calls = []
-    monkeypatch.setattr(
-        flux_model, "compile", lambda **kwargs: full_calls.append(kwargs)
-    )
-    wan_model = object.__new__(WanTransformer3DModel)
-    torch.nn.Module.__init__(wan_model)
-    monkeypatch.setattr(
-        wan_model, "compile", lambda **kwargs: full_calls.append(("wan", kwargs))
-    )
-
-    od_config = SimpleNamespace(
-        enforce_eager=False, diffusion_compile_granularity="full"
-    )
-    pipeline = SimpleNamespace(transformer=flux_model, transformer_2=None)
-    diffusion_model_runner.enable_offload_backend(od_config, pipeline)
-    assert full_calls == [{"backend": "tpu", "dynamic": False}]
-    assert regional_calls == []
-
-    # Full granularity is also skipped for unverified families like Wan.
-    pipeline.transformer = wan_model
-    diffusion_model_runner.enable_offload_backend(od_config, pipeline)
-    assert full_calls == [{"backend": "tpu", "dynamic": False}]
-    assert regional_calls == []
+    patches.tpu_compile_transformer(runner, "transformer")
+    assert called == []
+    assert runner.pipeline.transformer is tr

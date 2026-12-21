@@ -11,16 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dynamo-traceable sequence/CFG-parallel primitives and TPU diffusion compile.
+"""Dynamo-traceable sequence/CFG-parallel primitives and LTX-2 shared-block compile.
 
 Provides:
 - Dynamo-traceable Ulysses / video-to-audio SP collectives and symmetric CFG
   perturbation masks for LTX-2 / LTX-2.3 DiT.
 - Shared-block ``torch.compile(backend='tpu', fullgraph=True, dynamic=False)``
-  for ``LTX2Pipeline`` and ``LTX2TwoStagePipeline`` plus allowlisted
-  ``backend='tpu'`` regional/full compilation for verified diffusion families
-  (``FluxTransformer2DModel`` and ``QwenImageTransformer2DModel``) without
-  enabling ``OmniTpuPlatform.supports_torch_inductor()``.
+  for ``LTX2Pipeline`` and ``LTX2TwoStagePipeline``. Generic DiT compilation
+  for other diffusion families is handled by ``patches._patch_dit_compile``.
 """
 
 from __future__ import annotations
@@ -97,9 +95,10 @@ def _patch_ltx2_traceable_collectives() -> None:
     ``vllm_omni/diffusion/models/ltx2/ltx2_sequence_parallel.py``
     (``LTX2VideoToAudioParallelAttention.pre_attention`` and ``post_attention``).
 
-    Activated by stacked PR #3444 on the compiled LTX-2 path, which also
-    materializes ``LTX2VideoToAudioParallelAttention._tpu_head_idx`` per rank
-    outside ``torch.compile``. Eager calls delegate unchanged to upstream.
+    Activated by ``_activate_ltx2_compile_runtime_hooks`` on the compiled
+    LTX-2 path; ``_install_shared_block_compile`` materializes
+    ``LTX2VideoToAudioParallelAttention._tpu_head_idx`` per rank outside
+    ``torch.compile``. Eager calls delegate unchanged to upstream.
 
     REMOVAL / FIX CONDITION:
     Remove once vLLM-Omni lowers Ulysses ``SeqAllToAll4D`` and
@@ -247,7 +246,8 @@ def _patch_ltx2_symmetric_perturbation_masks() -> None:
     (``LTXGuidanceExecutor.predict_parallel_guidance`` and
     ``build_perturbation_kwargs``).
 
-    Activated by stacked PR #3444 on the compiled LTX-2 path. Under
+    Activated by ``_activate_ltx2_compile_runtime_hooks`` on the compiled
+    LTX-2 path. Under
     multi-guidance CFG parallelism, ranks whose local plan lacks ``ptb`` or
     ``mod`` omit those perturbation masks, which would otherwise produce a
     different compiled block graph signature per CFG rank and deadlock
@@ -490,48 +490,54 @@ def _install_shared_block_compile(transformer: torch.nn.Module) -> None:
                 **block_kwargs,
             )
 
-    for blk in blocks:
-        state_dict_tensors: dict[str, torch.Tensor] = {}
-        for k, p in blk.named_parameters():
-            state_dict_tensors[k] = p.detach()
-        for k, b in blk.named_buffers():
-            state_dict_tensors[k] = b.detach()
-
-        def _make_bound_forward(pb: dict[str, torch.Tensor]) -> Any:
-            @functools.wraps(orig_block_forward)
-            def _bound_forward(
-                _self: Any,
-                hidden_states: torch.Tensor,
-                audio_hidden_states: torch.Tensor,
-                encoder_hidden_states: torch.Tensor,
-                audio_encoder_hidden_states: torch.Tensor,
-                **kwargs: Any,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                hidden_states = _ensure_zero_offset(hidden_states)
-                audio_hidden_states = _ensure_zero_offset(audio_hidden_states)
-                encoder_hidden_states = _ensure_zero_offset(encoder_hidden_states)
-                audio_encoder_hidden_states = _ensure_zero_offset(
-                    audio_encoder_hidden_states
-                )
-                clean_kwargs = {
-                    k: _ensure_zero_offset(
-                        v, rope_view_cache if k in _ROPE_KEYS else None, k
-                    )
-                    for k, v in kwargs.items()
-                }
-                return _compiled_block_step(
-                    pb,
+    @functools.wraps(orig_block_forward)
+    def _bound_forward(
+        _self: Any,
+        hidden_states: torch.Tensor,
+        audio_hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        audio_encoder_hidden_states: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Build the parameter/buffer dict at call time so post-load mutations
+        # (e.g. init_lora_manager() or weight reloads) are never shadowed by a
+        # stale load-time snapshot.
+        pb = {k: p.detach() for k, p in _self.named_parameters()}
+        for k, b in _self.named_buffers():
+            pb[k] = b.detach()
+        if _self is not template_block:
+            template_keys = {
+                *(k for k, _ in template_block.named_parameters()),
+                *(k for k, _ in template_block.named_buffers()),
+            }
+            if pb.keys() != template_keys:
+                return orig_block_forward(
+                    _self,
                     hidden_states,
                     audio_hidden_states,
                     encoder_hidden_states,
                     audio_encoder_hidden_states,
-                    clean_kwargs,
+                    **kwargs,
                 )
+        hidden_states = _ensure_zero_offset(hidden_states)
+        audio_hidden_states = _ensure_zero_offset(audio_hidden_states)
+        encoder_hidden_states = _ensure_zero_offset(encoder_hidden_states)
+        audio_encoder_hidden_states = _ensure_zero_offset(audio_encoder_hidden_states)
+        clean_kwargs = {
+            k: _ensure_zero_offset(v, rope_view_cache if k in _ROPE_KEYS else None, k)
+            for k, v in kwargs.items()
+        }
+        return _compiled_block_step(
+            pb,
+            hidden_states,
+            audio_hidden_states,
+            encoder_hidden_states,
+            audio_encoder_hidden_states,
+            clean_kwargs,
+        )
 
-            return _bound_forward
-
-        bound_fn = _make_bound_forward(state_dict_tensors)
-        blk.forward = types.MethodType(bound_fn, blk)  # type: ignore[method-assign]
+    for blk in blocks:
+        blk.forward = types.MethodType(_bound_forward, blk)  # type: ignore[method-assign]
 
     transformer._tpu_shared_blocks_compiled = True  # type: ignore[attr-defined]
     logger.info(
@@ -613,83 +619,20 @@ def _activate_ltx2_compile_runtime_hooks() -> None:
             **kwargs,
         )
         # Flush ulysses_pg output tensors before cfg_pg guidance all_gather.
-        out_tensors: list[torch.Tensor] = []
-        if isinstance(res, tuple):
-            out_tensors = [t for t in res if isinstance(t, torch.Tensor)]
-        else:
-            for attr in ("sample", "audio_sample"):
-                t = getattr(res, attr, None)
-                if isinstance(t, torch.Tensor):
-                    out_tensors.append(t)
-        if out_tensors:
-            synchronize_tensors(out_tensors, wait=False)
+        # Upstream returns either (output, audio_output) or
+        # AudioVisualModelOutput(sample, audio_sample).
+        out_tensors = (
+            list(res) if isinstance(res, tuple) else [res.sample, res.audio_sample]
+        )
+        synchronize_tensors(out_tensors, wait=False)
         return res
 
     setattr(_fresh_ltx2_forward, _LTX2_COMPILE_PATCHED, True)
     model_cls.forward = _fresh_ltx2_forward
 
 
-@functools.cache
-def _verified_tpu_compile_transformer_types() -> tuple[type[torch.nn.Module], ...]:
-    """Diffusion transformer classes verified with ``backend='tpu'`` compile.
-
-    Flux and Qwen-Image pass end-to-end TPU v7x verification with regional
-    ``backend='tpu'`` compilation. Unverified models (including Wan, whose
-    ``@run_once`` Pallas custom ops fail Dynamo schema tracing) stay eager.
-    LTX-2 uses shared-block compilation in ``_apply_tpu_diffusion_compile``.
-    """
-    from vllm_omni.diffusion.models.flux.flux_transformer import (
-        FluxTransformer2DModel,
-    )
-    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
-        QwenImageTransformer2DModel,
-    )
-
-    return (FluxTransformer2DModel, QwenImageTransformer2DModel)
-
-
-def _compile_verified_tpu_transformer(
-    pipeline: Any, od_config: Any, attr_name: str
-) -> None:
-    """Compile one allowlisted diffusion transformer with ``backend='tpu'``.
-
-    Upstream provenance (vllm-omni 0.32.0rc1):
-    ``vllm_omni/diffusion/worker/diffusion_model_runner.py``
-    (``DiffusionModelRunner._compile_transformer``) and
-    ``vllm_omni/diffusion/compile.py`` (``regionally_compile``).
-
-    Mirrors upstream granularity dispatch (``full`` vs ``regional``) with
-    ``backend='tpu', dynamic=False`` for verified diffusion transformer
-    families only; unverified models log once and stay eager.
-
-    REMOVAL / FIX CONDITION:
-    Remove once vLLM-Omni supports platform-provided ``torch.compile`` kwargs
-    and per-model TPU compile allowlisting in ``DiffusionModelRunner``.
-    """
-    model = getattr(pipeline, attr_name, None)
-    if model is None:
-        return
-    if not isinstance(model, _verified_tpu_compile_transformer_types()):
-        logger.info_once(
-            "Model runner: skipping TPU torch.compile for unverified "
-            "transformer %s (%s); running eager.",
-            attr_name,
-            type(model).__name__,
-        )
-        return
-    from vllm_omni.diffusion import compile as diffusion_compile
-
-    compile_kwargs = {"backend": "tpu", "dynamic": False}
-    if od_config.diffusion_compile_granularity == "full":
-        model.compile(**compile_kwargs)
-        compiled_model = model
-    else:
-        compiled_model = diffusion_compile.regionally_compile(model, **compile_kwargs)
-    setattr(pipeline, attr_name, compiled_model)
-
-
-def _apply_tpu_diffusion_compile(pipeline: Any, od_config: Any) -> None:
-    """Apply ``backend='tpu'`` compilation to verified diffusion pipelines."""
+def _apply_ltx2_shared_block_compile(pipeline: Any, od_config: Any) -> None:
+    """Install shared-block ``backend='tpu'`` compilation on LTX-2 pipelines."""
     if od_config.enforce_eager or pipeline is None:
         return
     from vllm_omni.diffusion.models.ltx2 import (
@@ -707,35 +650,25 @@ def _apply_tpu_diffusion_compile(pipeline: Any, od_config: Any) -> None:
         _activate_ltx2_compile_runtime_hooks()
         if pipeline.transformer is not None:
             _install_shared_block_compile(pipeline.transformer)
-        return
-
-    transformer_attrs = getattr(pipeline, "_dit_modules", None) or (
-        "transformer",
-        "transformer_2",
-    )
-    for attr_name in transformer_attrs:
-        _compile_verified_tpu_transformer(pipeline, od_config, attr_name)
 
 
 def apply_ltx2_compile_patches() -> None:
-    """Hook diffusion model loading to run ``backend='tpu'`` compilation.
+    """Hook diffusion model loading to install LTX-2 shared-block compile.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.34.0):
     ``vllm_omni/diffusion/worker/diffusion_model_runner.py``
     (``DiffusionModelRunner.load_model`` calling ``enable_offload_backend``
     right before the ``torch.compile`` block).
 
-    ``OmniTpuPlatform.supports_torch_inductor()`` stays ``False`` because
-    non-diffusion Omni models (Qwen3 code predictor, VoxCPM2 talker) and
-    upstream pipeline ``setup_compile()`` hooks use it to enable default-backend
-    Inductor compile. Wrapping ``diffusion_model_runner.enable_offload_backend``
-    delegates to the original offloader and runs ``backend='tpu'`` compilation
-    for verified diffusion families at the exact post-load / pre-cache boundary.
+    Generic DiT ``backend='tpu'`` compilation for other diffusion families is
+    handled by ``patches._patch_dit_compile`` (``VLLM_OMNI_COMPILE``).
+    Wrapping ``diffusion_model_runner.enable_offload_backend`` delegates to the
+    original offloader and installs LTX-2 shared-block compilation at the exact
+    post-load / pre-cache boundary when ``enforce_eager=False``.
 
     REMOVAL / FIX CONDITION:
-    Remove once vLLM-Omni exposes a platform hook for non-Inductor diffusion
-    ``torch.compile`` backends instead of gating diffusion compile on
-    ``supports_torch_inductor()``.
+    Remove once vLLM-Omni supports shared-block ``torch.compile`` on TPU for
+    LTX-2 natively.
     """
     from vllm_omni.diffusion.worker import diffusion_model_runner
 
@@ -753,9 +686,9 @@ def apply_ltx2_compile_patches() -> None:
         pipeline, offload_backend = orig_enable_offload(
             od_config, pipeline, *args, **kwargs
         )
-        _apply_tpu_diffusion_compile(pipeline, od_config)
+        _apply_ltx2_shared_block_compile(pipeline, od_config)
         return pipeline, offload_backend
 
     setattr(_tpu_enable_offload_and_compile, _TPU_DIFFUSION_COMPILE_PATCHED, True)
     diffusion_model_runner.enable_offload_backend = _tpu_enable_offload_and_compile
-    logger.info("Applied TPU patch: diffusion backend='tpu' torch.compile hook.")
+    logger.info("Applied TPU patch: LTX-2 shared-block torch.compile hook.")

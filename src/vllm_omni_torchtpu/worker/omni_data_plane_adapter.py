@@ -16,8 +16,8 @@
 from collections.abc import Iterable
 from typing import Any
 
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm_omni.core.sched.output import OmniSchedulerOutput
 from vllm_omni.outputs import OmniConnectorOutput
 from vllm_omni.worker_v2.model_states.intermediate_buffer import (
     _resolve_additional_information,
@@ -50,10 +50,10 @@ class OmniDataPlaneAdapter:
         # runner has no slot for it; the stage hooks read it from here.
         self.req_additional_info: dict[str, dict[str, Any]] = {}
         self._async_chunk = bool(getattr(model_config, "async_chunk", False))
-        self._begun_step: SchedulerOutput | None = None
+        self._begun_step: OmniSchedulerOutput | None = None
         self._closed = False
 
-    def begin_step(self, scheduler_output: SchedulerOutput) -> None:
+    def begin_step(self, scheduler_output: OmniSchedulerOutput) -> None:
         """Apply one scheduler step's request lifecycle, once per step.
 
         Runs on every step, in the order of
@@ -64,12 +64,13 @@ class OmniDataPlaneAdapter:
         if scheduler_output is self._begun_step:
             return
         self._begun_step = scheduler_output
-        finished = set(scheduler_output.finished_req_ids)
+        finished = scheduler_output.finished_req_ids
         # The scheduler lists the requests that ended on their own; every
         # other finished request was aborted, errored or ignored.
-        terminal = set(
-            getattr(scheduler_output, "data_plane_terminal_req_ids", ())
-        ) - set(getattr(scheduler_output, "discarded_req_ids", ()))
+        terminal = (
+            scheduler_output.data_plane_terminal_req_ids
+            - scheduler_output.discarded_req_ids
+        )
         # A request ID can finish and be scheduled as new again in one step.
         # The data plane keeps what it holds for an ID it is asked to register
         # again (a preempted request comes back that way), so the old request
@@ -81,16 +82,23 @@ class OmniDataPlaneAdapter:
             # An output of the old request that is still queued would otherwise
             # be taken for one of the new request.
             self.data_plane.drain_outputs()
-            self.on_finished_requests(
+            self.complete_or_abort_requests(
                 resubmitted, terminal_req_ids=terminal & resubmitted
             )
-        self.on_new_requests(scheduler_output)
-        self.on_finished_requests(
+        self.register_requests_and_receive_inputs(scheduler_output)
+        self.complete_or_abort_requests(
             finished - resubmitted, terminal_req_ids=terminal - resubmitted
         )
 
-    def on_new_requests(self, scheduler_output: SchedulerOutput) -> None:
-        """Register new requests and receivers, and keep the requests' info."""
+    def register_requests_and_receive_inputs(
+        self, scheduler_output: OmniSchedulerOutput
+    ) -> None:
+        """Register new requests and receivers, then receive pending inputs.
+
+        Keeps each new request's ``additional_information``. Without
+        ``async_chunk`` it also receives the full payloads that the previous
+        stage sent.
+        """
         for new_req in scheduler_output.scheduled_new_reqs:
             req_id = new_req.req_id
             if is_warmup_request(req_id):
@@ -102,13 +110,11 @@ class OmniDataPlaneAdapter:
                     getattr(new_req, "additional_information", None)
                 )
             self.data_plane.register_request(new_req)
-        self.data_plane.register_receivers(
-            list(getattr(scheduler_output, "pending_input_registrations", ()))
-        )
+        self.data_plane.register_receivers(scheduler_output.pending_input_registrations)
         if not self._async_chunk:
             self.data_plane.recv_full_payload_inputs(scheduler_output)
 
-    def on_finished_requests(
+    def complete_or_abort_requests(
         self,
         finished_req_ids: Iterable[str],
         *,
@@ -170,21 +176,21 @@ class OmniDataPlaneAdapter:
         )
         finished = set(finished_req_ids or ())
         if finished:
-            self.on_finished_requests(finished, terminal_req_ids=finished)
+            self.complete_or_abort_requests(finished, terminal_req_ids=finished)
         return self.data_plane.get_omni_connector_output()
 
     def build_idle_output(
         self,
-        scheduler_output: SchedulerOutput,
+        scheduler_output: OmniSchedulerOutput,
         base_output: ModelRunnerOutput | None = None,
     ) -> ModelRunnerOutput:
-        """Build the runner output of a step that scheduled no tokens.
+        """Return the runner output for a step that scheduled no tokens.
 
-        A stage whose requests wait for the previous stage's payload has
-        nothing to run, and learns that a payload arrived only through the
-        connector signals on a runner output. Returning the bare
-        ``EMPTY_MODEL_RUNNER_OUTPUT`` on such a step would leave those
-        requests parked for good.
+        Such a step runs no model, but its output still has a job: the
+        scheduler learns that the previous stage's payload arrived only from
+        the connector signals on a runner output. A request that waits for
+        that payload gets no tokens until the scheduler sees the signal, so
+        the bare ``EMPTY_MODEL_RUNNER_OUTPUT`` would leave it parked for good.
 
         ``base_output`` is what the runner would have returned (the empty
         output by default). It comes back unchanged when the connector has

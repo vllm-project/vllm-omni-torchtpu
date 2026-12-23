@@ -3947,3 +3947,341 @@ def test_master_port_range_raises_when_exhausted(monkeypatch):
     od_config = _make_od_config(num_gpus=8)
     with pytest.raises(RuntimeError, match="9 consecutive available ports"):
         od_config.settle_port(29500, port_inc=37, max_attempts=3)
+
+
+def test_tpu_flash_attention_key_padding_route(monkeypatch):
+    """Prefix key-padded calls (MiniMax-H3 [real, pad] packing) take Pallas."""
+    import vllm_omni_torchtpu.attention as omni_attention
+
+    assert not hasattr(omni_attention._flash_attention_kv_len_op, "cache_info")
+
+    mock_op = MagicMock(side_effect=lambda q, k, v, scale: q.clone())
+    kv_len_op = MagicMock(side_effect=lambda q, k, v, kv_len, scale: q.clone())
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._flash_attention_op", lambda: mock_op
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._flash_attention_kv_len_op", lambda: kv_len_op
+    )
+    sdpa_calls = []
+
+    def fake_sdpa(self, query, key, value, attn_metadata=None):
+        sdpa_calls.append(attn_metadata)
+        return query.clone()
+
+    monkeypatch.setattr(TpuSDPAImpl, "forward", fake_sdpa)
+    mock_info = MagicMock()
+    mock_warn = MagicMock()
+    monkeypatch.setattr("vllm_omni_torchtpu.attention.logger.info_once", mock_info)
+    monkeypatch.setattr("vllm_omni_torchtpu.attention.logger.warning_once", mock_warn)
+
+    q = torch.randn(1, 16, 6, 16, dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 6, 16, dtype=torch.bfloat16)
+    v = torch.randn(1, 16, 6, 16, dtype=torch.bfloat16)
+    impl = TpuFlashAttentionImpl(num_heads=6, head_size=16, softmax_scale=0.25)
+    # minimax_h3_transformer.py:603-622 at vllm-omni 0.32.0rc1.
+    mask = torch.arange(16)[None] < 11
+    extra = {"valid_kv_length": 11, "cu_seqlens_k": torch.tensor([0, 11, 16])}
+    meta = SimpleNamespace(attn_mask=mask, extra=extra)
+
+    out = impl.forward(q, k, v, attn_metadata=meta)
+    assert out.shape == q.shape
+    kv_len_op.assert_called_once()
+    query, key, value, kv_len, scale = kv_len_op.call_args.args
+    assert query is q and key is k and value is v and scale == 0.25
+    assert kv_len.dtype == torch.int32 and kv_len.tolist() == [11]
+    mock_op.assert_not_called()
+    mock_info.assert_called_once_with(
+        "minimax_h3 patch installed: flash_attention_kv_len"
+    )
+    mock_warn.assert_not_called()
+    assert sdpa_calls == []
+
+    # Unmasked calls keep the plain kernel.
+    impl.forward(q, k, v)
+    mock_op.assert_called_once()
+
+    # Calls outside the contract keep the SDPA fallback.
+    causal = TpuFlashAttentionImpl(
+        num_heads=6, head_size=16, softmax_scale=0.25, causal=True
+    )
+    bad_metadata = [
+        SimpleNamespace(attn_mask=mask),
+        SimpleNamespace(attn_mask=mask, extra={}),
+        SimpleNamespace(attn_mask=mask[:, None, None], extra=extra),
+        SimpleNamespace(attn_mask=mask.float(), extra=extra),
+        SimpleNamespace(attn_mask=mask[:, :15], extra=extra),
+        SimpleNamespace(attn_mask=mask, extra={"valid_kv_length": True}),
+        SimpleNamespace(attn_mask=mask, extra={"valid_kv_length": 0}),
+        SimpleNamespace(attn_mask=mask, extra={"valid_kv_length": 17}),
+        SimpleNamespace(attn_mask=mask, extra={"valid_kv_length": 11.0}),
+    ]
+    fallbacks = [(impl, q, k, v, case) for case in bad_metadata] + [
+        (causal, q, k, v, meta),
+        (impl, q.float(), k.float(), v.float(), meta),
+    ]
+    for index, (attn, query, key, value, case) in enumerate(fallbacks):
+        attn.forward(query, key, value, attn_metadata=case)
+        assert len(sdpa_calls) == index + 1, index
+        assert sdpa_calls[-1] is case
+    kv_len_op.assert_called_once()
+    mock_op.assert_called_once()
+    assert any(
+        "minimax_h3 patch skipped: flash_attention_kv_len:" in call.args[0]
+        for call in mock_warn.call_args_list
+    )
+
+
+def test_tpu_flash_attention_mask_free_valid_kv_length(monkeypatch):
+    """Mask-free valid_kv_length routes to _kv_len_op or _op without dense mask."""
+    import vllm_omni_torchtpu.attention as omni_attention
+
+    assert TpuFlashAttentionBackend.supports_prefix_kv_slicing is True
+
+    mock_op = MagicMock(side_effect=lambda q, k, v, scale: q.clone())
+    kv_len_op = MagicMock(side_effect=lambda q, k, v, kv_len, scale: q.clone())
+    monkeypatch.setattr(omni_attention, "_flash_attention_op", lambda: mock_op)
+    monkeypatch.setattr(omni_attention, "_flash_attention_kv_len_op", lambda: kv_len_op)
+
+    impl = TpuFlashAttentionImpl(num_heads=2, head_size=16, softmax_scale=0.25)
+    q = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    k = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    v = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+
+    # Prefix < seq_len (odd length 11) -> _kv_len_op with [11, 11] int32.
+    meta_padded = SimpleNamespace(attn_mask=None, extra={"valid_kv_length": 11})
+    impl.forward(q, k, v, attn_metadata=meta_padded)
+    kv_len_op.assert_called_once()
+    _, k_in, v_in, kv_len, scale = kv_len_op.call_args.args
+    assert k_in is k and v_in is v and scale == 0.25
+    assert kv_len.dtype == torch.int32 and kv_len.tolist() == [11, 11]
+    mock_op.assert_not_called()
+
+    # 1-D int32 tensor valid_kv_length routes directly to _kv_len_op (broadcast to B).
+    meta_tensor = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": torch.tensor([13], dtype=torch.int32)},
+    )
+    impl.forward(q, k, v, attn_metadata=meta_tensor)
+    assert kv_len_op.call_count == 2
+    _, _, _, kv_len_t, _ = kv_len_op.call_args.args
+    assert kv_len_t.dtype == torch.int32 and kv_len_t.tolist() == [13, 13]
+
+    # Prefix == seq_len (Python int) -> plain _op (no masking needed).
+    meta_full = SimpleNamespace(attn_mask=None, extra={"valid_kv_length": 16})
+    impl.forward(q, k, v, attn_metadata=meta_full)
+    mock_op.assert_called_once()
+    assert kv_len_op.call_count == 2
+
+    # valid_kv_length=None -> plain _op.
+    meta_none = SimpleNamespace(attn_mask=None, extra={"valid_kv_length": None})
+    impl.forward(q, k, v, attn_metadata=meta_none)
+    assert mock_op.call_count == 2
+
+    # Invalid mask-free valid_kv_length raises instead of silently ignoring.
+    for bad in (
+        True,
+        0,
+        -1,
+        17,
+        11.0,
+        torch.tensor(11, dtype=torch.int32),
+        torch.tensor([11, 12, 13], dtype=torch.int32),
+        torch.tensor([11.0], dtype=torch.float32),
+    ):
+        with pytest.raises(ValueError, match="valid_kv_length"):
+            impl.forward(
+                q,
+                k,
+                v,
+                attn_metadata=SimpleNamespace(
+                    attn_mask=None, extra={"valid_kv_length": bad}
+                ),
+            )
+
+
+def test_tpu_flash_attention_mask_free_sdpa_fallback_slices_kv(monkeypatch):
+    """Non-bf16 mask-free valid_kv_length excludes padding before SDPA fallback."""
+    import torch.nn.functional as F
+
+    import vllm_omni_torchtpu.attention as omni_attention
+
+    monkeypatch.setattr(omni_attention, "_flash_attention_op", lambda: MagicMock())
+    monkeypatch.setattr(
+        omni_attention, "_flash_attention_kv_len_op", lambda: MagicMock()
+    )
+    impl = TpuFlashAttentionImpl(num_heads=2, head_size=16, softmax_scale=0.25)
+    torch.manual_seed(0)
+    q = torch.randn(1, 16, 2, 16, dtype=torch.float32)
+    k = torch.randn(1, 16, 2, 16, dtype=torch.float32)
+    v = torch.randn(1, 16, 2, 16, dtype=torch.float32)
+    # Poison padding keys/values to prove they are excluded from SDPA.
+    k[:, 11:] = 1e4
+    v[:, 11:] = 1e4
+
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k[:, :11].transpose(1, 2),
+        v[:, :11].transpose(1, 2),
+        scale=0.25,
+    ).transpose(1, 2)
+
+    meta_int = SimpleNamespace(attn_mask=None, extra={"valid_kv_length": 11})
+    out_int = impl.forward(q, k, v, attn_metadata=meta_int)
+    torch.testing.assert_close(out_int, ref, atol=1e-5, rtol=1e-5)
+
+    meta_tensor = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": torch.tensor([11], dtype=torch.int32)},
+    )
+    out_tensor = impl.forward(q, k, v, attn_metadata=meta_tensor)
+    torch.testing.assert_close(out_tensor, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_tpu_flash_attention_mask_and_mask_free_parity(monkeypatch):
+    """Mask + valid_kv_length and mask-free routes match in kv_len and output."""
+    import torch.nn.functional as F
+
+    import vllm_omni_torchtpu.attention as omni_attention
+
+    seen_kv_lens: list[torch.Tensor] = []
+
+    def _ref_kv_len_op(q, k, v, kv_len, scale):
+        seen_kv_lens.append(kv_len.clone())
+        key_mask = torch.arange(k.shape[1], device=k.device)[None, :] < kv_len[:, None]
+        return (
+            F.scaled_dot_product_attention(
+                q.transpose(1, 2).float(),
+                k.transpose(1, 2).float(),
+                v.transpose(1, 2).float(),
+                attn_mask=key_mask[:, None, None, :],
+                scale=scale,
+            )
+            .transpose(1, 2)
+            .to(q.dtype)
+        )
+
+    monkeypatch.setattr(omni_attention, "_flash_attention_op", lambda: MagicMock())
+    monkeypatch.setattr(
+        omni_attention, "_flash_attention_kv_len_op", lambda: _ref_kv_len_op
+    )
+    impl = TpuFlashAttentionImpl(num_heads=2, head_size=16, softmax_scale=0.25)
+
+    torch.manual_seed(42)
+    q = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    k = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    v = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    k[:, 11:] = 100.0
+    v[:, 11:] = 100.0
+
+    mask = torch.arange(16)[None].expand(2, 16) < 11
+    meta_masked = SimpleNamespace(attn_mask=mask, extra={"valid_kv_length": 11})
+    meta_mask_free = SimpleNamespace(attn_mask=None, extra={"valid_kv_length": 11})
+    meta_tensor = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": torch.tensor([11], dtype=torch.int32)},
+    )
+
+    out_masked = impl.forward(q, k, v, attn_metadata=meta_masked)
+    out_mask_free = impl.forward(q, k, v, attn_metadata=meta_mask_free)
+    out_tensor = impl.forward(q, k, v, attn_metadata=meta_tensor)
+
+    assert len(seen_kv_lens) == 3
+    assert seen_kv_lens[0].dtype == torch.int32
+    assert torch.equal(seen_kv_lens[0], seen_kv_lens[1])
+    assert torch.equal(seen_kv_lens[0], seen_kv_lens[2])
+    torch.testing.assert_close(out_mask_free, out_masked, rtol=0, atol=0)
+    torch.testing.assert_close(out_tensor, out_masked, rtol=0, atol=0)
+
+    # Non-bf16 SDPA fallback: mask route and mask-free route also agree.
+    qf, kf, vf = q.float(), k.float(), v.float()
+    out_sdpa_masked = impl.forward(qf, kf, vf, attn_metadata=meta_masked)
+    out_sdpa_mask_free = impl.forward(qf, kf, vf, attn_metadata=meta_mask_free)
+    out_sdpa_tensor = impl.forward(qf, kf, vf, attn_metadata=meta_tensor)
+    torch.testing.assert_close(
+        out_sdpa_mask_free, out_sdpa_masked, atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(out_sdpa_tensor, out_sdpa_masked, atol=1e-5, rtol=1e-5)
+
+
+def test_tpu_flash_attention_prescaled_valid_kv_length(monkeypatch):
+    """Pre-scaled Q passes 1 / LOG2_E to _kv_len_op and _op, and guards SDPA."""
+    import vllm_omni_torchtpu.attention as omni_attention
+
+    mock_op = MagicMock(side_effect=lambda q, k, v, scale: q.clone())
+    kv_len_op = MagicMock(side_effect=lambda q, k, v, kv_len, scale: q.clone())
+    monkeypatch.setattr(omni_attention, "_flash_attention_op", lambda: mock_op)
+    monkeypatch.setattr(omni_attention, "_flash_attention_kv_len_op", lambda: kv_len_op)
+
+    impl = TpuFlashAttentionImpl(num_heads=2, head_size=16, softmax_scale=0.25)
+    q = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    k = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+    v = torch.randn(2, 16, 2, 16, dtype=torch.bfloat16)
+
+    # Mask-free int prefix < S_kv with Q_PRESCALED_LOG2_KEY routes 1 / LOG2_E.
+    meta_int = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": 11, Q_PRESCALED_LOG2_KEY: True},
+    )
+    impl.forward(q, k, v, attn_metadata=meta_int)
+    kv_len_op.assert_called_once()
+    assert kv_len_op.call_args.args[3].tolist() == [11, 11]
+    assert kv_len_op.call_args.args[4] == 1.0 / LOG2_E
+    mock_op.assert_not_called()
+
+    # Mask-free 1-D int32 tensor valid_kv_length with prescale routes 1 / LOG2_E.
+    kv_len_op.reset_mock()
+    meta_tensor = SimpleNamespace(
+        attn_mask=None,
+        extra={
+            "valid_kv_length": torch.tensor([11], dtype=torch.int32),
+            Q_PRESCALED_LOG2_KEY: True,
+        },
+    )
+    impl.forward(q, k, v, attn_metadata=meta_tensor)
+    kv_len_op.assert_called_once()
+    assert kv_len_op.call_args.args[3].tolist() == [11, 11]
+    assert kv_len_op.call_args.args[4] == 1.0 / LOG2_E
+    mock_op.assert_not_called()
+
+    # Boolean prefix mask + valid_kv_length with Q_PRESCALED_LOG2_KEY routes 1 / LOG2_E.
+    kv_len_op.reset_mock()
+    mask = torch.arange(16)[None, :] < torch.tensor([[11], [11]])
+    meta_masked = SimpleNamespace(
+        attn_mask=mask,
+        extra={"valid_kv_length": 11, Q_PRESCALED_LOG2_KEY: True},
+    )
+    impl.forward(q, k, v, attn_metadata=meta_masked)
+    kv_len_op.assert_called_once()
+    assert kv_len_op.call_args.args[3].tolist() == [11, 11]
+    assert kv_len_op.call_args.args[4] == 1.0 / LOG2_E
+    mock_op.assert_not_called()
+
+    # Full-length valid_kv_length (no masking needed) routes 1 / LOG2_E to _op.
+    kv_len_op.reset_mock()
+    meta_full = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": 16, Q_PRESCALED_LOG2_KEY: True},
+    )
+    impl.forward(q, k, v, attn_metadata=meta_full)
+    mock_op.assert_called_once()
+    assert mock_op.call_args.args[3] == 1.0 / LOG2_E
+    kv_len_op.assert_not_called()
+
+    # Without Q_PRESCALED_LOG2_KEY (or False), _kv_len_op receives softmax_scale.
+    mock_op.reset_mock()
+    meta_unscaled = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": 11, Q_PRESCALED_LOG2_KEY: False},
+    )
+    impl.forward(q, k, v, attn_metadata=meta_unscaled)
+    kv_len_op.assert_called_once()
+    assert kv_len_op.call_args.args[4] == 0.25
+    mock_op.assert_not_called()
+
+    # Prescaled call with valid_kv_length falling back to SDPA (float32) raises.
+    kv_len_op.reset_mock()
+    with pytest.raises(RuntimeError, match="Q_PRESCALED_LOG2_KEY"):
+        impl.forward(q.float(), k.float(), v.float(), attn_metadata=meta_int)
+    kv_len_op.assert_not_called()
+    mock_op.assert_not_called()

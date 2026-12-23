@@ -15,15 +15,22 @@
 
 ``TpuFlashAttentionBackend`` (the default) runs unmasked, non-causal
 bf16 attention through a Pallas flash kernel tuned for diffusion
-sequence lengths. Masked, causal, or non-bf16 calls fall back with a
-one-time warning to ``TpuSDPAImpl`` (PyTorch SDPA). ``TpuSDPAImpl`` runs
-query-broadcast masked calls under ``sdpa_kernel(SDPBackend.MATH)``, which on torch_tpu
-selects the StableHLO SDPA lowering.
+sequence lengths. Key-padded calls that declare a valid K/V prefix
+(``extra["valid_kv_length"]``, either mask-free via
+``supports_prefix_kv_slicing`` or paired with a ``[B, S_kv]`` boolean key
+mask, as in MiniMax-H3's ``[real, pad]`` packing) run on the same kernel
+with the padding keys masked in-kernel. Other masked, causal, or non-bf16
+calls fall back with a one-time warning to ``TpuSDPAImpl`` (PyTorch SDPA).
+``TpuSDPAImpl`` runs query-broadcast masked calls under
+``sdpa_kernel(SDPBackend.MATH)``, which on torch_tpu selects the StableHLO
+SDPA lowering.
 """
 
 import functools
 import math
 from contextlib import nullcontext
+from dataclasses import is_dataclass, replace
+from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -187,6 +194,37 @@ def _build_flash_attention_op():
     return op
 
 
+_flash_attention_kv_len: Any = None
+
+
+def _flash_attention_kv_len_op():
+    """Builds the key-padded variant of the Pallas op (once).
+
+    Not functools.cache: Dynamo ignores that wrapper and re-traces the op
+    builder inside compiled DiT forwards (a graph break). After the first
+    eager call, Dynamo reads the built op from this global.
+    """
+    global _flash_attention_kv_len
+    if _flash_attention_kv_len is None:
+        _flash_attention_kv_len = _build_flash_attention_kv_len_op()
+    return _flash_attention_kv_len
+
+
+def _build_flash_attention_kv_len_op():
+    def diffusion_flash_attention_kv_len(
+        q: jax.Array, k: jax.Array, v: jax.Array, kv_len: jax.Array, scale: float
+    ) -> jax.Array:
+        return flash_attention_bshd(q, k, v, scale=scale, kv_len=kv_len)
+
+    op = pallas.jax_op(
+        "pallas::diffusion_flash_attention_kv_len", diffusion_flash_attention_kv_len
+    )
+    op.register_fake(
+        lambda q, k, v, kv_len, scale: q.new_empty((*q.shape[:3], v.shape[-1]))
+    )
+    return op
+
+
 # AttentionMetadata.extra flag signaling that query already carries
 # softmax_scale * log2(e); only TpuFlashAttentionImpl.forward honours it.
 Q_PRESCALED_LOG2_KEY = "_tpu_q_prescaled_log2"
@@ -197,8 +235,186 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Build the op outside any compiled region.
+        # Build the ops outside any compiled region.
         self._op = _flash_attention_op()
+        self._kv_len_op = _flash_attention_kv_len_op()
+
+    def _key_padding_kv_len(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        attn_metadata: Any | None,
+    ) -> torch.Tensor | None:
+        """Per-row count of leading real keys for a prefix key-padded call.
+
+        Returns a ``(B,)`` int32 device tensor for non-causal bf16 calls whose
+        metadata has ``extra["valid_kv_length"]`` (vLLM-Omni's contiguous valid
+        K/V prefix):
+
+        - With ``attn_mask=None`` (``supports_prefix_kv_slicing=True``):
+          - Python ``int``: returns ``torch.full((B,), valid_kv_length, int32)``
+            when ``valid_kv_length < S_kv`` (and ``None`` when all keys are
+            valid so the unmasked Pallas op runs).
+          - 1-D ``int32``/``int64`` tensor of shape ``(1,)`` or ``(B,)``:
+            returns the clamped ``(B,)`` int32 device tensor directly without
+            host synchronization or TorchDynamo int specialization.
+        - With a matching ``(B, S_kv)`` boolean ``attn_mask``: returns
+          ``attn_mask.sum(-1, dtype=torch.int32)``.
+
+        Returns ``None`` for every other call, which keeps its existing path.
+        """
+        # ---------------------------------------------------------------------
+        # TODO: Revisit this key-padding route once torch_tpu SDPA runs a flash
+        # kernel with masks.
+        #
+        # Upstream: MiniMaxH3Attention._run_packed_attention packs [real, pad]
+        # rows (minimax_h3_blocks.py:390-430 at vllm-omni 0.34.0).
+        # Setting supports_prefix_kv_slicing=True lets upstream omit the dense
+        # [1, S] boolean mask and pass extra["valid_kv_length"] = used only.
+        #
+        # Problem on TPU: slicing K/V to ``:used`` produces arbitrary unaligned
+        # lengths (e.g. used=37737 on row 221, odd) and recompiles across
+        # prompt lengths, while falling back to SDPA materializes (S, S)
+        # scores (~4 GB/layer).
+        #
+        # Fix: keep K/V at its static aligned shape and pass valid_kv_length
+        # as a scalar-prefetched (B,) int32 tensor to
+        # pallas::diffusion_flash_attention_kv_len, masking padding keys
+        # in-kernel. Mask+valid_kv_length callers remain supported.
+        # ---------------------------------------------------------------------
+        if attn_metadata is None:
+            return None
+        attn_mask = getattr(attn_metadata, "attn_mask", None)
+        extra = getattr(attn_metadata, "extra", None)
+        if not isinstance(extra, dict) or "valid_kv_length" not in extra:
+            return None
+        valid_kv_length = extra.get("valid_kv_length")
+        batch, kv_seq_len = key.shape[0], key.shape[1]
+        if attn_mask is None:
+            if valid_kv_length is None:
+                return None
+            if isinstance(valid_kv_length, torch.Tensor):
+                if (
+                    valid_kv_length.ndim != 1
+                    or valid_kv_length.shape[0] not in (1, batch)
+                    or valid_kv_length.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise ValueError(
+                        "valid_kv_length tensor must be 1-D int32/int64 with "
+                        f"shape (1,) or ({batch},), got {tuple(valid_kv_length.shape)} "
+                        f"({valid_kv_length.dtype})"
+                    )
+                if self.causal:
+                    reason = "causal=True"
+                elif query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
+                    reason = (
+                        f"query.dtype={query.dtype}, key.dtype={key.dtype} "
+                        "(requires torch.bfloat16)"
+                    )
+                else:
+                    kv_len = valid_kv_length.to(
+                        dtype=torch.int32, device=query.device
+                    ).clamp(1, kv_seq_len)
+                    if kv_len.shape[0] == 1 and batch > 1:
+                        kv_len = kv_len.expand(batch)
+                    return kv_len
+            elif (
+                type(valid_kv_length) is not int
+                or not 0 < valid_kv_length <= kv_seq_len
+            ):
+                raise ValueError(
+                    "valid_kv_length must be a Python int within the K/V sequence "
+                    "or a 1-D int32/int64 tensor, "
+                    f"got {valid_kv_length!r} for kv_seq_len={kv_seq_len}"
+                )
+            elif self.causal:
+                reason = "causal=True"
+            elif query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
+                reason = (
+                    f"query.dtype={query.dtype}, key.dtype={key.dtype} "
+                    "(requires torch.bfloat16)"
+                )
+            elif valid_kv_length == kv_seq_len:
+                return None
+            else:
+                return torch.full(
+                    (batch,), valid_kv_length, dtype=torch.int32, device=query.device
+                )
+        else:
+            if not isinstance(attn_mask, torch.Tensor):
+                return None
+            if self.causal:
+                reason = "causal=True"
+            elif (
+                type(valid_kv_length) is not int
+                or not 0 < valid_kv_length <= kv_seq_len
+            ):
+                reason = (
+                    f"invalid valid_kv_length={valid_kv_length!r} "
+                    f"(kv_seq_len={kv_seq_len})"
+                )
+            elif attn_mask.dtype != torch.bool:
+                reason = f"attn_mask.dtype={attn_mask.dtype} (requires torch.bool)"
+            elif tuple(attn_mask.shape) != (batch, kv_seq_len):
+                reason = (
+                    f"attn_mask.shape={tuple(attn_mask.shape)} "
+                    f"(expected {(batch, kv_seq_len)})"
+                )
+            elif query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
+                reason = (
+                    f"query.dtype={query.dtype}, key.dtype={key.dtype} "
+                    "(requires torch.bfloat16)"
+                )
+            else:
+                return attn_mask.sum(dim=-1, dtype=torch.int32)
+        if not torch.compiler.is_compiling():
+            logger.warning_once(
+                "minimax_h3 patch skipped: flash_attention_kv_len: %s",
+                reason,
+            )
+        return None
+
+    def _slice_prefix_kv_for_sdpa(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: Any | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, Any | None]:
+        """Honor mask-free ``extra["valid_kv_length"]`` before an SDPA fallback."""
+        if self.causal or attn_metadata is None:
+            return key, value, attn_metadata
+        if getattr(attn_metadata, "attn_mask", None) is not None:
+            return key, value, attn_metadata
+        extra = getattr(attn_metadata, "extra", None)
+        if not isinstance(extra, dict):
+            return key, value, attn_metadata
+        valid_kv_length = extra.get("valid_kv_length")
+        if type(valid_kv_length) is int and 0 < valid_kv_length < key.shape[1]:
+            return key[:, :valid_kv_length], value[:, :valid_kv_length], attn_metadata
+        if (
+            isinstance(valid_kv_length, torch.Tensor)
+            and valid_kv_length.ndim == 1
+            and valid_kv_length.shape[0] in (1, key.shape[0])
+        ):
+            kv_len = valid_kv_length.to(dtype=torch.int32, device=key.device).clamp(
+                1, key.shape[1]
+            )
+            if kv_len.shape[0] == 1 and key.shape[0] > 1:
+                kv_len = kv_len.expand(key.shape[0])
+            key_mask = (
+                torch.arange(key.shape[1], device=key.device)[None, :] < kv_len[:, None]
+            )
+            if is_dataclass(attn_metadata) and not isinstance(attn_metadata, type):
+                updated_meta = replace(attn_metadata, attn_mask=key_mask)
+            else:
+                updated_meta = SimpleNamespace(
+                    **{
+                        **vars(attn_metadata),
+                        "attn_mask": key_mask,
+                    }
+                )
+            return key, value, updated_meta
+        return key, value, attn_metadata
 
     def _sdpa_fallback_reason(
         self,
@@ -251,6 +467,12 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
             getattr(attn_metadata, "extra", None) if attn_metadata is not None else None
         )
         prescaled = isinstance(extra, dict) and bool(extra.get(Q_PRESCALED_LOG2_KEY))
+        eff_scale = 1.0 / LOG2_E if prescaled else self.softmax_scale
+        kv_len = self._key_padding_kv_len(query, key, attn_metadata)
+        if kv_len is not None:
+            if not torch.compiler.is_compiling():
+                logger.info_once("minimax_h3 patch installed: flash_attention_kv_len")
+            return self._kv_len_op(query, key, value, kv_len, eff_scale)
         if self._needs_sdpa_fallback(query, key, attn_metadata):
             if prescaled:
                 raise RuntimeError(
@@ -258,13 +480,17 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
                     "SDPA; keep rope._q_prescale_factor in sync with "
                     "_needs_sdpa_fallback."
                 )
+            key, value, attn_metadata = self._slice_prefix_kv_for_sdpa(
+                key, value, attn_metadata
+            )
             return super().forward(query, key, value, attn_metadata)
-        eff_scale = 1.0 / LOG2_E if prescaled else self.softmax_scale
         return self._op(query, key, value, eff_scale)
 
 
 class TpuFlashAttentionBackend(SDPABackend):
     """TPU diffusion attention backend using a Pallas flash kernel."""
+
+    supports_prefix_kv_slicing: bool = True
 
     @staticmethod
     def get_name() -> str:

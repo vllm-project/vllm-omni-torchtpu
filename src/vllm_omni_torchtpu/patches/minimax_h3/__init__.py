@@ -28,6 +28,11 @@ from vllm_omni_torchtpu.patches.minimax_h3.compat import (
     patch_indexed_modulation,
     patch_video_vae_device_module,
 )
+from vllm_omni_torchtpu.patches.minimax_h3.compile import (
+    disable_tpu_adaln_cache,
+    patch_packed_attention_compile_through,
+    restore_tpu_adaln_cache,
+)
 from vllm_omni_torchtpu.patches.minimax_h3.denoise import (
     patch_adaln_projection_cache,
     patch_denoise_branch_timestep_rows,
@@ -70,6 +75,7 @@ def apply_minimax_h3_patches() -> bool:
     patched = patch_denoise_branch_timestep_rows() or patched
     patched = patch_scheduler_finite_checks() or patched
     patched = patch_attention_fused_qk_norm_rope() or patched
+    patched = patch_packed_attention_compile_through() or patched
     patched = patch_ulysses_full_span_embed() or patched
     return patch_denoise_loop_rope_table() or patched
 
@@ -77,15 +83,18 @@ def apply_minimax_h3_patches() -> bool:
 __all__ = [
     "PIPELINE_MODULE",
     "apply_minimax_h3_patches",
+    "disable_tpu_adaln_cache",
     "patch_adaln_projection_cache",
     "patch_attention_fused_qk_norm_rope",
     "patch_denoise_branch_timestep_rows",
     "patch_denoise_loop_rope_table",
     "patch_indexed_modulation",
+    "patch_packed_attention_compile_through",
     "patch_pipeline_object_collectives",
     "patch_pipeline_tensor_broadcasts",
     "patch_scheduler_finite_checks",
     "patch_ulysses_full_span_embed",
     "patch_video_vae_device_module",
     "patch_video_vae_tile_gather",
+    "restore_tpu_adaln_cache",
 ]

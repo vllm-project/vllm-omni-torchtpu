@@ -74,9 +74,10 @@ def h3_rope_tables(
     fresh sp_prepare shard, so the cache misses once per step (two
     ``[S/U, 128]`` cats shared by all blocks).
     """
-    ref, tables = _H3_ROPE_TABLES
-    if ref is not None and ref() is rope_table and tables[0].shape[-1] == head_dim:
-        return tables
+    if not torch.compiler.is_compiling():
+        ref, tables = _H3_ROPE_TABLES
+        if ref is not None and ref() is rope_table and tables[0].shape[-1] == head_dim:
+            return tables
     half = rope_table.shape[-1] // 2
     rows, pad = rope_table.shape[0], head_dim - 2 * half
     cos, sin = rope_table[:, :half], rope_table[:, half : 2 * half]
@@ -145,11 +146,27 @@ def h3_fused_qk_norm_rope_supported(
     return isinstance(getattr(attn.q_norm, "variance_epsilon", None), float)
 
 
-def _fused_h3_qk_norm_rope(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
-    # torch_tpu and JAX are imported only on the TPU path.
-    from vllm_omni_torchtpu.rope import minimax_h3_qk_norm_rope
+_minimax_h3_qk_norm_rope_fn: Any = None
 
-    return minimax_h3_qk_norm_rope(*args)
+
+def _get_fused_h3_qk_norm_rope_fn() -> Any:
+    """Resolve ``minimax_h3_qk_norm_rope`` lazily outside compiled regions."""
+    global _minimax_h3_qk_norm_rope_fn
+    if _minimax_h3_qk_norm_rope_fn is None:
+        from vllm_omni_torchtpu.rope import minimax_h3_qk_norm_rope
+
+        _minimax_h3_qk_norm_rope_fn = minimax_h3_qk_norm_rope
+    return _minimax_h3_qk_norm_rope_fn
+
+
+def _fused_h3_qk_norm_rope(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    # torch_tpu and JAX are imported only on the TPU path. After the first
+    # eager call (or _build_dit_ops_eagerly), Dynamo reads the bound function
+    # from the module global without tracing an inline import.
+    fn = _minimax_h3_qk_norm_rope_fn
+    if fn is None:
+        fn = _get_fused_h3_qk_norm_rope_fn()
+    return fn(*args)
 
 
 def patch_attention_fused_qk_norm_rope() -> bool:

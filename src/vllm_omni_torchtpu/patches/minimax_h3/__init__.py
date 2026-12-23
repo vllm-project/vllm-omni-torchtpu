@@ -28,6 +28,10 @@ from vllm_omni_torchtpu.patches.minimax_h3.compat import (
     patch_indexed_modulation,
     patch_video_vae_device_module,
 )
+from vllm_omni_torchtpu.patches.minimax_h3.parallelism import (
+    patch_ulysses_full_span_embed,
+    patch_video_vae_tile_gather,
+)
 
 logger = init_logger(__name__)
 
@@ -51,7 +55,9 @@ def apply_minimax_h3_patches() -> bool:
     patched = patch_pipeline_tensor_broadcasts(pipeline)
     patched = patch_pipeline_object_collectives(pipeline) or patched
     patched = patch_video_vae_device_module(pipeline) or patched
+    patched = patch_video_vae_tile_gather(pipeline) or patched
     patched = patch_indexed_modulation() or patched
+    patched = patch_ulysses_full_span_embed() or patched
     return patched
 
 
@@ -61,5 +67,7 @@ __all__ = [
     "patch_indexed_modulation",
     "patch_pipeline_object_collectives",
     "patch_pipeline_tensor_broadcasts",
+    "patch_ulysses_full_span_embed",
     "patch_video_vae_device_module",
+    "patch_video_vae_tile_gather",
 ]

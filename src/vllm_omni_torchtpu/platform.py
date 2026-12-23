@@ -338,6 +338,20 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
     def supports_talker_mtp_graph_capture(cls) -> bool:
         return False
 
+    # TODO: Override supports_device_module_context() -> False once
+    # vllm-project/vllm-omni#12588 is merged (replaces
+    # patch_video_vae_device_module).
+    # TODO: Override supports_device_int_header_broadcast() -> False once
+    # vllm-project/vllm-omni#12589 is merged
+    # (replaces the host-built shape/mask header part of
+    # patch_pipeline_tensor_broadcasts).
+    # TODO: Override supports_var_shape_tile_gather() -> False once
+    # vllm-project/vllm-omni#12588 is merged (replaces
+    # patch_video_vae_tile_gather).
+    # TODO: Override supports_zero_size_collectives() -> False once
+    # vllm-project/vllm-omni#12590 is merged
+    # (replaces patch_ulysses_full_span_embed).
+
     @classmethod
     def get_diffusion_worker_cls(cls) -> str:
         from vllm_omni_torchtpu.patches.ring_attention import (

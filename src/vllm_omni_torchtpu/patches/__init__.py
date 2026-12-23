@@ -43,6 +43,9 @@ from vllm_torchtpu.logger import init_logger
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
 from vllm_omni_torchtpu.patches.minimax_h3 import apply_minimax_h3_patches
 from vllm_omni_torchtpu.patches.minimax_h3.compat import patch_video_vae_device_module
+from vllm_omni_torchtpu.patches.minimax_h3.parallelism import (
+    patch_video_vae_tile_gather,
+)
 from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
     _patch_qwen2_5_vl_vision_window_attention,
 )
@@ -513,6 +516,7 @@ def apply_omni_tpu_patches() -> None:
     # Cover processes that import the VAE module before any attention layer;
     # the regular install happens in apply_minimax_h3_patches().
     patch_video_vae_device_module()
+    patch_video_vae_tile_gather(import_if_missing=False)
 
     # Before any weight load; see safetensors_load.py.
     patch_safetensors_load_file_tpu_device()

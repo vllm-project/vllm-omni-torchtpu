@@ -654,7 +654,16 @@ def test_fresh_ltx2_forward_flushes_outputs(monkeypatch, sync_log, return_obj):
     assert len(sync_log[1][0]) == 2 and sync_log[1][1] is False
 
 
-def test_ltx2_compile_hook_installs_only_for_ltx2_pipelines(monkeypatch):
+@pytest.mark.parametrize("mode", ["regional", "full"])
+def test_ltx2_compile_hook_installs_only_for_ltx2_pipelines(monkeypatch, mode):
+    monkeypatch.setenv(patches.OMNI_COMPILE_ENV, mode)
+    setup_calls = []
+    for name in (
+        "_register_tpu_dynamo_backend",
+        "_build_dit_ops_eagerly",
+        "_raise_dynamo_recompile_limit",
+    ):
+        monkeypatch.setattr(patches, name, lambda name=name: setup_calls.append(name))
     offload_calls = []
 
     def _fake_enable_offload(od_config, pipeline, device=None):
@@ -695,10 +704,29 @@ def test_ltx2_compile_hook_installs_only_for_ltx2_pipelines(monkeypatch):
         eager_cfg, ltx_pipe, device="tpu"
     )
     assert out_pipe is ltx_pipe and token == "offload-token"
+    assert setup_calls == []
     assert hooks_activated == []
     assert shared_compiled == []
 
+    # VLLM_OMNI_COMPILE unset or "0" keeps LTX-2 eager even with
+    # enforce_eager=False (vLLM-Omni's default).
+    for off in (None, "0"):
+        with monkeypatch.context() as m:
+            if off is None:
+                m.delenv(patches.OMNI_COMPILE_ENV)
+            else:
+                m.setenv(patches.OMNI_COMPILE_ENV, off)
+            diffusion_model_runner.enable_offload_backend(compile_cfg, ltx_pipe)
+        assert setup_calls == []
+        assert hooks_activated == []
+        assert shared_compiled == []
+
     diffusion_model_runner.enable_offload_backend(compile_cfg, ltx_pipe)
+    assert setup_calls == [
+        "_register_tpu_dynamo_backend",
+        "_build_dit_ops_eagerly",
+        "_raise_dynamo_recompile_limit",
+    ]
     assert hooks_activated == [True]
     assert shared_compiled == [tr1]
 

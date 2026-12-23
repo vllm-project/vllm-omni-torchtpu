@@ -34,6 +34,7 @@ from torch.nn.utils import stateless
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
+from vllm_omni_torchtpu import patches
 from vllm_omni_torchtpu.patches.ulysses import _ulysses_all_to_all_4d_layout
 from vllm_omni_torchtpu.rope import _first_half_lanes
 
@@ -632,8 +633,14 @@ def _activate_ltx2_compile_runtime_hooks() -> None:
 
 
 def _apply_ltx2_shared_block_compile(pipeline: Any, od_config: Any) -> None:
-    """Install shared-block ``backend='tpu'`` compilation on LTX-2 pipelines."""
+    """Install shared-block ``backend='tpu'`` compilation on LTX-2 pipelines.
+
+    Opt-in like the generic DiT compile: ``VLLM_OMNI_COMPILE=regional|full`` and
+    ``enforce_eager=False``. Both modes use the same shared-block compile.
+    """
     if od_config.enforce_eager or pipeline is None:
+        return
+    if patches.omni_compile_mode() == "0":
         return
     from vllm_omni.diffusion.models.ltx2 import (
         pipeline_ltx2,
@@ -647,6 +654,12 @@ def _apply_ltx2_shared_block_compile(pipeline: Any, od_config: Any) -> None:
         pipeline,
         (pipeline_ltx2.LTX2Pipeline, pipeline_ltx2_two_stage.LTX2TwoStagePipeline),
     ):
+        # tpu_compile_transformer skips shared-block compiled transformers, so
+        # its setup runs here. With fullgraph=True, exceeding Dynamo's recompile
+        # limit is an error rather than an eager fallback.
+        patches._register_tpu_dynamo_backend()
+        patches._build_dit_ops_eagerly()
+        patches._raise_dynamo_recompile_limit()
         _activate_ltx2_compile_runtime_hooks()
         if pipeline.transformer is not None:
             _install_shared_block_compile(pipeline.transformer)
@@ -664,7 +677,8 @@ def apply_ltx2_compile_patches() -> None:
     handled by ``patches._patch_dit_compile`` (``VLLM_OMNI_COMPILE``).
     Wrapping ``diffusion_model_runner.enable_offload_backend`` delegates to the
     original offloader and installs LTX-2 shared-block compilation at the exact
-    post-load / pre-cache boundary when ``enforce_eager=False``.
+    post-load / pre-cache boundary when ``VLLM_OMNI_COMPILE`` is ``regional`` or
+    ``full`` and ``enforce_eager=False``.
 
     REMOVAL / FIX CONDITION:
     Remove once vLLM-Omni supports shared-block ``torch.compile`` on TPU for

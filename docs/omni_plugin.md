@@ -28,6 +28,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE` | `"0"` | Enable the opt-in 8-rank whole-VAE Pallas Mosaic decoder for Wan2.2 720p decode on TPU. |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `"O1"` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `"60416"` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
+| `VLLM_OMNI_ULYSSES_FP8_A2A` | `False` | Enables lossy per-row FP32-scaled native `float8_e4m3fn` Ulysses sequence-parallel all-to-all transport with batched Q, K, and V exchange on TPU. The plugin reads this variable once at initialization and caches the boolean. Leaving it unset or `False` installs no wrapper and leaves vLLM-Omni's Ulysses attention methods untouched. |
 
 `VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
 hold; otherwise the stock decode runs and the reason is logged once per VAE:

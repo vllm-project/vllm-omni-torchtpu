@@ -88,15 +88,16 @@ def patch_packed_attention_compile_through() -> bool:
     ``@torch.compiler.disable`` inside an ``spmd_safe`` region fails with a
     graph break and falls back to eager. When compiling on TPU for
     single-request local or Ulysses attention with a
-    ``supports_prefix_kv_slicing`` backend (``TpuFlashAttentionBackend``), this
-    wrapper reads the valid K/V prefix length from ``cu_seqlens[1:2]`` as a
-    1-D ``int32`` device tensor (so TorchDynamo ``dynamic=False`` never
-    specializes on the host ``max_seqlen`` integer and distinct prompt lengths
-    sharing ``packed_total`` reuse one compiled graph), builds mask-free
-    ``AttentionMetadata(extra={"valid_kv_length": valid_kv_len})``, and calls
-    ``self.attention(...)`` directly inside the traced graph so
-    ``pallas::diffusion_flash_attention_kv_len`` and Ulysses collectives
-    compile as one block region.
+    ``supports_prefix_kv_slicing`` backend (``TpuFlashAttentionBackend`` or
+    ``TpuBlockSparseAttentionBackend``), this wrapper reads the valid K/V
+    prefix length from ``cu_seqlens[1:2]`` as a 1-D ``int32`` device tensor
+    (so TorchDynamo ``dynamic=False`` never specializes on the host
+    ``max_seqlen`` integer and distinct prompt lengths sharing ``packed_total``
+    reuse one compiled graph), builds mask-free
+    ``AttentionMetadata(extra={"valid_kv_length": valid_kv_len},
+    video_layout=video_layout)``, and calls ``self.attention(...)`` directly
+    inside the traced graph so ``pallas::diffusion_flash_attention_kv_len`` (or
+    the block-sparse op) and Ulysses collectives compile as one block region.
 
     Eager calls and all non-matching paths (multi-request batches, ring
     attention, VDN/VSA, non-TPU devices) delegate unchanged to the original
@@ -234,7 +235,7 @@ def patch_packed_attention_compile_through() -> bool:
                     attn_mask=None,
                     packed_padding=None,
                     extra=extra,
-                    video_layout=None,
+                    video_layout=video_layout,
                 )
                 return attn_layer(
                     q.unsqueeze(0),

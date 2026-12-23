@@ -433,6 +433,7 @@ def test_op_accessors_are_not_functools_caches():
     assert not hasattr(omni_rope._minimax_h3_qk_norm_rope_op, "cache_info")
     assert not hasattr(omni_attention._flash_attention_op, "cache_info")
     assert not hasattr(omni_attention._flash_attention_kv_len_op, "cache_info")
+    assert not hasattr(omni_attention._block_sparse_attention_op, "cache_info")
     assert not hasattr(omni_rope._pair_swap_matrix, "cache_info")
     # _first_half_lanes stays a functools.cache (tests/patches/test_ltx2.py
     # clears it); the compiled path bypasses it via torch.compiler.is_compiling().
@@ -476,7 +477,16 @@ def test_op_accessors_build_once(monkeypatch):
     )
     assert omni_attention._flash_attention_kv_len_op() == "flash_kv_len_op"
     assert omni_attention._flash_attention_kv_len_op() == "flash_kv_len_op"
-    assert built == ["rope", "h3_rope", "flash", "flash_kv_len"]
+
+    monkeypatch.setattr(omni_attention, "_block_sparse_attention", None)
+    monkeypatch.setattr(
+        omni_attention,
+        "_build_block_sparse_attention_op",
+        lambda: built.append("block_sparse") or "block_sparse_op",
+    )
+    assert omni_attention._block_sparse_attention_op() == "block_sparse_op"
+    assert omni_attention._block_sparse_attention_op() == "block_sparse_op"
+    assert built == ["rope", "h3_rope", "flash", "flash_kv_len", "block_sparse"]
 
     eager_built = []
     monkeypatch.setattr(
@@ -497,6 +507,13 @@ def test_op_accessors_build_once(monkeypatch):
         omni_attention,
         "_flash_attention_kv_len_op",
         lambda: eager_built.append("flash_kv_len"),
+    )
+    # Block-sparse op is prebuilt lazily by TpuBlockSparseAttentionImpl.__init__,
+    # not _build_dit_ops_eagerly(), so dense compile runs never import it.
+    monkeypatch.setattr(
+        omni_attention,
+        "_block_sparse_attention_op",
+        lambda: eager_built.append("block_sparse"),
     )
     monkeypatch.setattr(
         h3_qk_rope,

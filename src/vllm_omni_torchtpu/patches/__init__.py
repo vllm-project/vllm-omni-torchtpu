@@ -1288,3 +1288,152 @@ def _wrap_ltx2_bwe_filter_restore(ltx2_runtime: Any) -> None:
         _cpu_restore_ltx_bwe_resampler_filter
     )
     logger.info("Applied TPU patch: CPU rebuild of the LTX-2 BWE resampler filter.")
+
+
+_BLOCK_SPARSE_STEP_GATE_PATCHED = "_tpu_block_sparse_step_gate_patched"
+
+
+def _patch_block_sparse_step_gate() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Revisit this patch once vLLM-Omni exposes a step-change callback
+    # on ForwardContext for denoise_step_idx and total_denoise_steps updates
+    # (vllm_omni/diffusion/forward_context.py:398, :584, :595 at vllm-omni 0.34.0).
+    #
+    # Problem: TpuBlockSparseAttentionImpl gates sparse vs dense execution on
+    #   denoise_step_idx and total_denoise_steps (BlockSparseSpec start_step
+    #   and end_step). Reading ForwardContext.denoise_step_idx inside a
+    #   torch.compile region makes TorchDynamo guard on the integer step index
+    #   and recompile on every denoising step.
+    # Fix: Wrap set_forward_context_denoise_step_idx,
+    #   set_forward_context_denoise_total_steps (rebinding loaded vllm_omni
+    #   importers), and DenoiseProgressMixin.record_denoise_step (which writes
+    #   total_denoise_steps directly after calling set_forward_context_denoise_step_idx)
+    #   so each denoise step updates every active layer's boolean
+    #   _sparse_step_active flag outside compiled regions. Dynamo then sees at
+    #   most two boolean states (dense and sparse) with zero per-step
+    #   recompilations. Installed only when RAINFUSION_ATTN is selected.
+    # -------------------------------------------------------------------------
+    import sys
+
+    try:
+        from vllm_omni.diffusion import forward_context as fc
+    except ImportError:
+        return
+
+    orig_set_step = getattr(
+        fc,
+        "_tpu_orig_set_forward_context_denoise_step_idx",
+        fc.set_forward_context_denoise_step_idx,
+    )
+    orig_set_total = getattr(
+        fc,
+        "_tpu_orig_set_forward_context_denoise_total_steps",
+        fc.set_forward_context_denoise_total_steps,
+    )
+    _step_state: dict[str, int | None] = getattr(
+        fc, "_tpu_block_sparse_step_state", {"step": None, "total": None}
+    )
+    fc._tpu_block_sparse_step_state = _step_state
+
+    def _sync_gates() -> None:
+        from vllm_omni_torchtpu.attention import refresh_block_sparse_step_gates
+
+        ctx = fc.get_forward_context() if fc.is_forward_context_available() else None
+        step_idx = (
+            getattr(ctx, "denoise_step_idx", None)
+            if ctx is not None
+            else _step_state["step"]
+        )
+        total = (
+            getattr(ctx, "total_denoise_steps", None)
+            if ctx is not None
+            else _step_state["total"]
+        )
+        refresh_block_sparse_step_gates(step_idx, total)
+
+    installed_any = False
+    if not getattr(
+        fc.set_forward_context_denoise_step_idx, _BLOCK_SPARSE_STEP_GATE_PATCHED, False
+    ):
+
+        @functools.wraps(orig_set_step)
+        def _tpu_set_step(step_idx: int | None) -> None:
+            _step_state["step"] = step_idx
+            if step_idx is None:
+                _step_state["total"] = None
+            orig_set_step(step_idx)
+            _sync_gates()
+
+        @functools.wraps(orig_set_total)
+        def _tpu_set_total(total_steps: int | None) -> None:
+            _step_state["total"] = total_steps
+            orig_set_total(total_steps)
+            _sync_gates()
+
+        setattr(_tpu_set_step, _BLOCK_SPARSE_STEP_GATE_PATCHED, True)
+        setattr(_tpu_set_total, _BLOCK_SPARSE_STEP_GATE_PATCHED, True)
+        fc._tpu_orig_set_forward_context_denoise_step_idx = orig_set_step
+        fc._tpu_orig_set_forward_context_denoise_total_steps = orig_set_total
+        fc.set_forward_context_denoise_step_idx = _tpu_set_step
+        fc.set_forward_context_denoise_total_steps = _tpu_set_total
+        installed_any = True
+
+    mixin_cls = getattr(fc, "DenoiseProgressMixin", None)
+    if mixin_cls is not None:
+        orig_record = getattr(
+            mixin_cls,
+            "_tpu_orig_record_denoise_step",
+            getattr(mixin_cls, "record_denoise_step", None),
+        )
+        if callable(orig_record) and not getattr(
+            mixin_cls.record_denoise_step, _BLOCK_SPARSE_STEP_GATE_PATCHED, False
+        ):
+
+            @functools.wraps(orig_record)
+            def _tpu_record_denoise_step(
+                self: Any,
+                step_idx: int | None,
+                timestep: Any = None,
+                scheduler: Any = None,
+                normalized_timestep: float | None = None,
+                total_steps: int | None = None,
+                sigma: float | None = None,
+                **kwargs: Any,
+            ) -> None:
+                _step_state["step"] = step_idx
+                _step_state["total"] = None if step_idx is None else total_steps
+                orig_record(
+                    self,
+                    step_idx,
+                    timestep=timestep,
+                    scheduler=scheduler,
+                    normalized_timestep=normalized_timestep,
+                    total_steps=total_steps,
+                    sigma=sigma,
+                    **kwargs,
+                )
+                _sync_gates()
+
+            setattr(_tpu_record_denoise_step, _BLOCK_SPARSE_STEP_GATE_PATCHED, True)
+            mixin_cls._tpu_orig_record_denoise_step = orig_record
+            mixin_cls.record_denoise_step = _tpu_record_denoise_step
+            installed_any = True
+
+    if installed_any:
+        logger.info(
+            "Applied TPU patch: block-sparse attention denoise step-gate wrapper."
+        )
+
+    wrapped_set_step = fc.set_forward_context_denoise_step_idx
+    wrapped_set_total = fc.set_forward_context_denoise_total_steps
+    for mod in list(sys.modules.values()):
+        mod_name = getattr(mod, "__name__", "")
+        if not mod_name.startswith("vllm_omni."):
+            continue
+        if getattr(mod, "set_forward_context_denoise_step_idx", None) is orig_set_step:
+            mod.set_forward_context_denoise_step_idx = wrapped_set_step
+        if (
+            getattr(mod, "set_forward_context_denoise_total_steps", None)
+            is orig_set_total
+        ):
+            mod.set_forward_context_denoise_total_steps = wrapped_set_total

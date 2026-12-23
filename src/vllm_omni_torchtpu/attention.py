@@ -26,12 +26,16 @@ calls fall back with a one-time warning to ``TpuSDPAImpl`` (PyTorch SDPA).
 SDPA lowering.
 """
 
+from __future__ import annotations
+
 import functools
 import math
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import is_dataclass, replace
 from types import SimpleNamespace
 from typing import Any
+from weakref import WeakSet
 
 import jax
 import numpy as np
@@ -39,6 +43,7 @@ import torch
 from jax.sharding import PartitionSpec
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch_tpu._internal import pallas
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
 from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_torchtpu.logger import init_logger
@@ -501,7 +506,9 @@ class TpuFlashAttentionBackend(SDPABackend):
         return TpuFlashAttentionImpl
 
 
-_NON_TPU_FLASH_BACKEND_PREFS = frozenset({"sdpa", "tpu_sdpa", "torch_sdpa"})
+_NON_TPU_FLASH_BACKEND_PREFS = frozenset(
+    {"sdpa", "tpu_sdpa", "torch_sdpa", "rainfusion_attn"}
+)
 
 
 def uses_tpu_flash_diffusion_backend(backend_name: str | None) -> bool:
@@ -695,3 +702,383 @@ def can_fuse_tpu_ring_ulysses(
         attn_metadata,
         causal=bool(getattr(attn_layer, "causal", False)),
     )
+
+
+_SPARSE_LANES = 128
+_block_sparse_attention: Any = None
+
+
+def _block_sparse_attention_op():
+    """Builds the torch custom op wrapping the Pallas block-sparse kernel (once).
+
+    Not functools.cache: Dynamo ignores that wrapper and re-traces the op
+    builder inside compiled DiT forwards (a graph break). After the first
+    eager call, Dynamo reads the built op from this global.
+    """
+    global _block_sparse_attention
+    if _block_sparse_attention is None:
+        _block_sparse_attention = _build_block_sparse_attention_op()
+    return _block_sparse_attention
+
+
+def _build_block_sparse_attention_op():
+    from vllm_omni_torchtpu.kernels.diffusion_attention.block_sparse import (
+        block_sparse_attention_bshd,
+    )
+
+    def diffusion_block_sparse_attention(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        kv_len: jax.Array,
+        scale: float,
+        prefix_blocks: int,
+        block: int,
+        max_density: float,
+        tau: float,
+        sink_stride: int,
+    ) -> jax.Array:
+        return block_sparse_attention_bshd(
+            q,
+            k,
+            v,
+            scale=scale,
+            valid_len=kv_len,
+            prefix_tokens=prefix_blocks * block,
+            block=block,
+            max_density=max_density,
+            tau=tau,
+            sink_stride=sink_stride,
+        )
+
+    op = pallas.jax_op(
+        "pallas::diffusion_block_sparse_attention",
+        diffusion_block_sparse_attention,
+    )
+    op.register_fake(
+        lambda q, k, v, kv_len, *_args: q.new_empty((*q.shape[:3], v.shape[-1]))
+    )
+    return op
+
+
+_ACTIVE_BLOCK_SPARSE_IMPLS: WeakSet[TpuBlockSparseAttentionImpl] = WeakSet()
+
+
+def _try_extract_layer_index(prefix: str) -> int | None:
+    if not prefix:
+        return None
+    try:
+        return extract_layer_index(prefix)
+    except (AssertionError, ValueError):
+        return None
+
+
+def _extract_prefix_tokens(video_layout: Any) -> int:
+    """Return the leading dense prefix length from a VideoTokenLayout."""
+    if video_layout is None:
+        return 0
+    spans = getattr(video_layout, "video_spans", None)
+    if spans:
+        for span in reversed(spans):
+            if getattr(span, "role", None) == "target":
+                return int(span.start)
+        return 0
+    prefix_len = getattr(video_layout, "prefix_len", None)
+    return int(prefix_len) if prefix_len is not None else 0
+
+
+def refresh_block_sparse_step_gates(
+    step_idx: int | None,
+    total_steps: int | None,
+) -> None:
+    """Update per-layer boolean step gates outside ``torch.compile`` regions."""
+    for impl in tuple(_ACTIVE_BLOCK_SPARSE_IMPLS):
+        impl._update_step_gate(step_idx, total_steps)
+
+
+class TpuBlockSparseAttentionImpl(TpuFlashAttentionImpl):
+    """Opt-in Pallas block-sparse FlashAttention for diffusion DiTs on TPU."""
+
+    sparse_call_count: int = 0
+    dense_call_count: int = 0
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        softmax_scale: float,
+        causal: bool = False,
+        num_kv_heads: int | None = None,
+        prefix: str = "",
+        qkv_layout: str | None = None,
+        backend_kwargs: Mapping[str, Any] | None = None,
+        role: str = "self",
+        **extra_impl_args: Any,
+    ) -> None:
+        from vllm_omni.diffusion.data import (
+            BlockSparseSpec,
+            parse_kv_cache_skip_selector,
+        )
+
+        super().__init__(
+            num_heads=num_heads,
+            head_size=head_size,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            num_kv_heads=num_kv_heads,
+            prefix=prefix,
+            qkv_layout=qkv_layout,
+            backend_kwargs=None,
+            role=role,
+            **extra_impl_args,
+        )
+        bk = dict(backend_kwargs or {})
+        default_spec = BlockSparseSpec()
+        self.prefix = prefix
+        self.role = role
+        self.layer_index = _try_extract_layer_index(prefix)
+
+        raw_sparsity = bk.get("sparsity")
+        self.sparsity = (
+            float(raw_sparsity)
+            if raw_sparsity is not None
+            else float(default_spec.sparsity)
+        )
+        if not 0.0 <= self.sparsity < 1.0:
+            raise ValueError(
+                "TpuBlockSparseAttention sparsity must be in [0, 1), "
+                f"got {self.sparsity}"
+            )
+        self.max_density = 1.0 - self.sparsity
+
+        raw_start_step = bk.get("start_step")
+        self.start_step = (
+            int(raw_start_step)
+            if raw_start_step is not None
+            else int(default_spec.start_step)
+        )
+        if self.start_step < 0:
+            raise ValueError(
+                f"TpuBlockSparseAttention start_step must be >= 0, "
+                f"got {self.start_step}"
+            )
+
+        raw_end_step = bk.get("end_step")
+        self.end_step = (
+            int(raw_end_step)
+            if raw_end_step is not None
+            else int(default_spec.end_step)
+        )
+        if self.end_step < 0:
+            raise ValueError(
+                f"TpuBlockSparseAttention end_step must be >= 0, got {self.end_step}"
+            )
+
+        raw_precision = bk.get("precision")
+        if raw_precision is not None and str(raw_precision) != default_spec.precision:
+            logger.warning_once(
+                "TpuBlockSparseAttentionImpl runs in %s; ignoring requested "
+                "block_sparse precision=%r.",
+                default_spec.precision,
+                raw_precision,
+            )
+
+        parsed_skip = parse_kv_cache_skip_selector(bk.get("skip_layers"))
+        self.skip_layers: frozenset[int] = frozenset(parsed_skip or ())
+
+        raw_block = bk.get("block_size")
+        self._explicit_block_size = raw_block is not None
+        self.block_size = int(raw_block) if raw_block is not None else 1024
+        if self.block_size <= 0 or self.block_size % _SPARSE_LANES != 0:
+            raise ValueError(
+                f"block_size must be a positive multiple of {_SPARSE_LANES}, "
+                f"got {self.block_size}"
+            )
+        self.tau = float(bk.get("tau", 1.0))
+        raw_stride = bk.get("sink_stride")
+        self._explicit_sink_stride = raw_stride is not None
+        self.sink_stride = (
+            int(raw_stride)
+            if raw_stride is not None
+            else max(4, 8192 // self.block_size)
+        )
+
+        self._layer_permanently_dense = (
+            self.causal
+            or self.sparsity <= 0.0
+            or (self.role != "self")
+            or (self.layer_index is not None and self.layer_index in self.skip_layers)
+        )
+        self._sparse_step_active = (
+            not self._layer_permanently_dense
+            and self.start_step == 0
+            and self.end_step == 0
+        )
+        # Build the op outside any compiled region.
+        self._sparse_op = _block_sparse_attention_op()
+        _ACTIVE_BLOCK_SPARSE_IMPLS.add(self)
+
+    def _update_step_gate(
+        self,
+        step_idx: int | None,
+        total_steps: int | None,
+    ) -> None:
+        if self._layer_permanently_dense:
+            self._sparse_step_active = False
+            return
+        if step_idx is None:
+            self._sparse_step_active = self.start_step == 0 and self.end_step == 0
+            return
+        if step_idx < self.start_step:
+            self._sparse_step_active = False
+            return
+        if self.end_step > 0 and (
+            total_steps is None or step_idx >= total_steps - self.end_step
+        ):
+            self._sparse_step_active = False
+            return
+        self._sparse_step_active = True
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: Any | None = None,
+    ) -> torch.Tensor:
+        raw_extra = (
+            getattr(attn_metadata, "extra", None) if attn_metadata is not None else None
+        )
+        if isinstance(raw_extra, dict) and raw_extra.get(Q_PRESCALED_LOG2_KEY):
+            raise RuntimeError(
+                "Q_PRESCALED_LOG2_KEY is not supported by TpuBlockSparseAttentionImpl"
+            )
+        if query.shape[2] % key.shape[2] != 0:
+            raise ValueError(
+                f"num_heads ({query.shape[2]}) must be a multiple of "
+                f"num_kv_heads ({key.shape[2]})"
+            )
+        attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
+        extra = raw_extra if raw_extra else None
+        batch, seq_len = query.shape[0], query.shape[1]
+        valid_len_int: int | None = seq_len
+        kv_len_tensor: torch.Tensor | None = None
+        prefix_tokens = 0
+        eff_max_density = self.max_density
+        if extra is not None:
+            raw_valid = extra.get("valid_kv_length")
+            if raw_valid is not None:
+                if isinstance(raw_valid, torch.Tensor):
+                    if (
+                        raw_valid.ndim != 1
+                        or raw_valid.shape[0] not in (1, batch)
+                        or raw_valid.dtype not in (torch.int32, torch.int64)
+                    ):
+                        raise ValueError(
+                            "valid_kv_length tensor must be 1-D int32/int64 with "
+                            f"shape (1,) or ({batch},), got {tuple(raw_valid.shape)} "
+                            f"({raw_valid.dtype})"
+                        )
+                    valid_len_int = None
+                    kv_len_tensor = raw_valid.to(
+                        dtype=torch.int32, device=query.device
+                    ).clamp(1, key.shape[1])
+                    if kv_len_tensor.shape[0] == 1 and batch > 1:
+                        kv_len_tensor = kv_len_tensor.expand(batch)
+                elif type(raw_valid) is int:
+                    if not 0 < raw_valid <= key.shape[1]:
+                        raise ValueError(
+                            "valid_kv_length must be within the K/V sequence, "
+                            f"got {raw_valid} for length {key.shape[1]}"
+                        )
+                    valid_len_int = raw_valid
+                else:
+                    raise ValueError(
+                        "valid_kv_length must be a Python integer or 1-D int32 tensor"
+                    )
+            prefix_cap = valid_len_int if valid_len_int is not None else seq_len
+            raw_prefix = extra.get("prefix_tokens")
+            if type(raw_prefix) is int:
+                prefix_tokens = max(0, min(raw_prefix, prefix_cap))
+            else:
+                video_layout = (
+                    getattr(attn_metadata, "video_layout", None)
+                    if attn_metadata is not None
+                    else None
+                )
+                prefix_tokens = max(
+                    0, min(_extract_prefix_tokens(video_layout), prefix_cap)
+                )
+            h3_sparsity = extra.get("vsa_h3_sparsity")
+            if h3_sparsity is not None:
+                eff_max_density = 1.0 - float(h3_sparsity)
+        elif attn_metadata is not None:
+            video_layout = getattr(attn_metadata, "video_layout", None)
+            prefix_tokens = max(0, min(_extract_prefix_tokens(video_layout), seq_len))
+
+        eff_block = (
+            self.block_size
+            if self._explicit_block_size
+            else (2048 if seq_len >= 16384 else 1024)
+        )
+        eff_stride = (
+            self.sink_stride
+            if self._explicit_sink_stride
+            else (8 if eff_block >= 1024 else max(4, 8192 // eff_block))
+        )
+        len_for_gate = valid_len_int if valid_len_int is not None else seq_len
+
+        can_sparse = (
+            self._sparse_step_active
+            and not self._layer_permanently_dense
+            and attn_mask is None
+            and query.dtype == torch.bfloat16
+            and key.dtype == torch.bfloat16
+            and value.dtype == torch.bfloat16
+            and query.shape[1] == key.shape[1]
+            and query.shape[-1] % _SPARSE_LANES == 0
+            and len_for_gate > 3 * eff_block
+            and eff_max_density < 1.0
+        )
+        if not can_sparse:
+            if not torch.compiler.is_compiling():
+                TpuBlockSparseAttentionImpl.dense_call_count += 1
+            return super().forward(query, key, value, attn_metadata)
+
+        if kv_len_tensor is None:
+            assert valid_len_int is not None
+            kv_len_tensor = torch.full(
+                (batch,), valid_len_int, dtype=torch.int32, device=query.device
+            )
+        prefix_blocks = (
+            (prefix_tokens + eff_block - 1) // eff_block if prefix_tokens > 0 else 0
+        )
+
+        if not torch.compiler.is_compiling():
+            TpuBlockSparseAttentionImpl.sparse_call_count += 1
+        return self._sparse_op(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            kv_len_tensor,
+            float(self.softmax_scale),
+            int(prefix_blocks),
+            int(eff_block),
+            float(eff_max_density),
+            float(self.tau),
+            int(eff_stride),
+        )
+
+
+class TpuBlockSparseAttentionBackend(SDPABackend):
+    """TPU diffusion block-sparse attention backend using Pallas (opt-in)."""
+
+    supports_prefix_kv_slicing: bool = True
+
+    @staticmethod
+    def get_name() -> str:
+        return "TPU_BLOCK_SPARSE"
+
+    @staticmethod
+    def get_impl_cls() -> type[TpuBlockSparseAttentionImpl]:
+        return TpuBlockSparseAttentionImpl

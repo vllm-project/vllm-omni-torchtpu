@@ -288,6 +288,17 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         super().__init__()
         apply_omni_tpu_patches()
 
+    @staticmethod
+    def _register_block_sparse_backend(backend_path: str) -> None:
+        from vllm_omni.diffusion.attention.backends.registry import (
+            DiffusionAttentionBackendEnum,
+            register_diffusion_backend,
+        )
+
+        member = DiffusionAttentionBackendEnum.__members__.get("RAINFUSION_ATTN")
+        if member is not None:
+            register_diffusion_backend(member, backend_path)
+
     @classmethod
     def get_diffusion_attn_backend_cls(
         cls,
@@ -296,10 +307,18 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
         allow_trtllm_default: bool = False,
     ) -> str:
         from vllm_omni_torchtpu.attention import uses_tpu_flash_diffusion_backend
-        from vllm_omni_torchtpu.patches import apply_omni_model_specific_patches
+        from vllm_omni_torchtpu.patches import (
+            _patch_block_sparse_step_gate,
+            apply_omni_model_specific_patches,
+        )
 
         apply_omni_model_specific_patches()
-        if uses_tpu_flash_diffusion_backend(selected_backend):
+        upper = selected_backend.upper() if selected_backend is not None else None
+        if upper == "RAINFUSION_ATTN":
+            backend = "vllm_omni_torchtpu.attention.TpuBlockSparseAttentionBackend"
+            cls._register_block_sparse_backend(backend)
+            _patch_block_sparse_step_gate()
+        elif uses_tpu_flash_diffusion_backend(selected_backend):
             backend = "vllm_omni_torchtpu.attention.TpuFlashAttentionBackend"
         else:
             backend = "vllm_omni_torchtpu.attention.TpuSDPABackend"

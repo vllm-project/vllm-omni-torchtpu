@@ -39,6 +39,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_TPU_WAN_MK_FFN_SNAKE_UP` | `1` | Enable snake traversal across output chunks in `W_up`. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_F32_BIAS_UP` | `1` | Add `b_up` in FP32 before GELU. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_{BM,BN,BK,WBUF,EP}_{UP,DN}`, `SUB_M_DN`, `SUB_N_DN`, `SUB_N_UP`, `NORM_ROWS` | v7x defaults | Tile and buffer sizes for `FfnNOuterV2Config`. |
+| `VLLM_OMNI_TPU_WAN_MK_SELF_ATTN` | `0` | Runs Wan2.2 self-attention, from `norm1` to the gated residual, as one Pallas op with both Ulysses all-to-alls and the ring transfer inside the kernels. |
 
 `VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
 hold; otherwise the stock decode runs and the reason is logged once per VAE:
@@ -60,6 +61,24 @@ and kept on the VAE for its lifetime (about 141 MiB per rank on top of the
 original weights). The packed copy is not refreshed if the VAE's weights are
 later changed in place (`load_state_dict`, `.to()`); build a new VAE object
 instead.
+
+`VLLM_OMNI_TPU_WAN_MK_SELF_ATTN=1` takes effect for a request when all of the
+following hold; otherwise the request runs as without the flag and the reason is
+logged once:
+
+- TPU with at least 58 MiB VMEM (such as TPU v7x or v6e), eager DiT execution
+  (`VLLM_OMNI_COMPILE="0"`, autograd off), `--ring-degree 2 --ulysses-degree 2`,
+  no tensor or pipeline parallelism, and `mask_sp_padding` off.
+- One request per batch with one timestep for all tokens (not TI2V), BF16, and a
+  model width that is a multiple of 1024 up to 5120 with 128-wide heads (the 14B
+  models). Only Wan2.2-T2V-A14B has been run.
+- A token count that the kernels can split into blocks that fit VMEM. At
+  1280x720 that is 9, 17, 25, 65 and 81 frames. At 832x480 it is 85 frames, so
+  the usual 81 frames take the default path.
+
+Each ring shard is padded to a multiple of 256 tokens. The kernels never attend
+to the padding, so unlike vLLM-Omni's own padding it does not change the output.
+Rounding differs from the default path, so the output is not bit-identical to it.
 
 ## Roadmap
 

@@ -39,6 +39,8 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_TPU_WAN_MK_FFN_SNAKE_UP` | `1` | Enable snake traversal across output chunks in `W_up`. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_F32_BIAS_UP` | `1` | Add `b_up` in FP32 before GELU. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_{BM,BN,BK,WBUF,EP}_{UP,DN}`, `SUB_M_DN`, `SUB_N_DN`, `SUB_N_UP`, `NORM_ROWS` | v7x defaults | Tile and buffer sizes for `FfnNOuterV2Config`. |
+| `VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL` | unset | XLA optimization level (`O1`, `O2` or `O3`) for `WanTransformer3DModel` only, in eager mode. Unset keeps the default. Changes rounding, so the output is not bit-identical. Only `O2` has been validated on TPU. |
+| `VLLM_OMNI_TPU_WAN_DIT_VMEM_KIB` | unset | Scoped VMEM limit in KiB for `WanTransformer3DModel` only, in eager mode. Unset keeps the default. `60416` has been validated on TPU v7x. |
 
 `VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
 hold; otherwise the stock decode runs and the reason is logged once per VAE:

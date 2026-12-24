@@ -935,10 +935,11 @@ def patch_wan_mk_oproj_xattn() -> None:
             o1_wb = _get_linear_weight_and_bias(self.attn1.to_out)
             if o1_wb is not None and getattr(self.attn1.dropout, "p", 0.0) == 0.0:
                 from vllm_omni_torchtpu import ring_ulysses_bhsd as ru_mod
-                from vllm_omni_torchtpu import rope as rope_mod
+                from vllm_omni_torchtpu import wan_self_attention as self_attn_mod
                 from vllm_omni_torchtpu.kernels.diffusion_attention import (
-                    kernel as attn_kernel_mod,
+                    wan_splash_kernel as attn_kernel_mod,
                 )
+                from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
 
                 layout = ru_mod.ring_ulysses_layout(
                     self.attn1, hidden_states, self_attn_metadata
@@ -958,7 +959,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                     and ru_mod.can_use_ring_ulysses_bhsd(
                         self.attn1, hidden_states, self_attn_metadata
                     )
-                    and rope_mod.can_fuse_qk_norm_rope(
+                    and can_fuse_qk_norm_rope(
                         self.attn1, hidden_states, rotary_emb
                     )
                     and attn_kernel_mod._uly_split_plan(
@@ -972,22 +973,22 @@ def patch_wan_mk_oproj_xattn() -> None:
                     w_o1, b_o1, o1_kn = o1_wb
                     outer, ring_size, uly_size = layout
                     cos, sin = rotary_emb
-                    cos_3d = rope_mod._table_3d(cos, s_local, self.attn1.head_dim)
-                    sin_3d = rope_mod._table_3d(sin, s_local, self.attn1.head_dim)
+                    cos_3d = self_attn_mod._table_3d(cos, s_local, self.attn1.head_dim)
+                    sin_3d = self_attn_mod._table_3d(sin, s_local, self.attn1.head_dim)
                     prescale = (
-                        rope_mod._wan_prescale_qk_enabled()
+                        self_attn_mod._wan_prescale_qk_enabled()
                         and not getattr(getattr(self.attn1, "attn", None), "causal", False)
                         and getattr(self_attn_metadata, "attn_mask", None) is None
                     )
                     q_scale = (
-                        rope_mod._resolve_softmax_scale(self.attn1) * LOG2_E
+                        self_attn_mod._resolve_softmax_scale(self.attn1) * LOG2_E
                         if prescale
                         else 1.0
                     )
-                    valid_t = rope_mod._get_valid_local_len_tensor(
+                    valid_t = self_attn_mod._get_valid_local_len_tensor(
                         self.attn1, s_local, hidden_states.device
                     )
-                    softmax_scale = rope_mod._resolve_softmax_scale(self.attn1)
+                    softmax_scale = self_attn_mod._resolve_softmax_scale(self.attn1)
                     kv_seq_len = ru_mod._ring_padded_kv_seq_len(
                         s_local, ring_size=ring_size, uly_size=uly_size
                     )
@@ -1034,7 +1035,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                         ).reshape(1, s_local, 5120)
                     else:
                         qkv, _ = self.attn1.to_qkv(norm_hidden_states)
-                        stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
+                        stats_op = self_attn_mod._qkv_norm_rope_bhsd_stats_op(
                             prescaled=prescale,
                         )
                         if prescale:

@@ -366,26 +366,6 @@ def test_ltx2_split_rope_owned_tables_follow_new_tables(ltx2, table_syncs) -> No
     assert old_table() is None
 
 
-def test_ltx2_split_rope_rotates_views_of_unknown_storage(
-    ltx2, table_syncs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A storage without a data pointer cannot be told apart from another, so
-    # its slices are rotated as they are, without an owned copy.
-    torch.manual_seed(0)
-    rope = _ltx2_rope(heads=3, head_dim=8)
-    coords = _ltx2_coords(batch=2, tokens=8)
-    tables = rope(coords, out_dtype=torch.bfloat16)
-    syncs = len(table_syncs)
-    monkeypatch.setattr(torch.UntypedStorage, "data_ptr", lambda self: 0)
-    x = torch.randn(2, 4, 24, dtype=torch.bfloat16)
-    upstream = _UPSTREAM_ROPE_FORWARD(rope, coords, None, torch.bfloat16)
-    want = _UPSTREAM_APPLY_SPLIT_ROTARY_EMB(x, _ltx2_sp_shard(upstream), head_dim=8)
-    for _ in range(2):
-        out = ltx2.apply_split_rotary_emb(x, _ltx2_sp_shard(tables), head_dim=8)
-        torch.testing.assert_close(out, want.to(torch.bfloat16), rtol=0, atol=0)
-    assert len(table_syncs) == syncs
-
-
 @pytest.mark.parametrize(
     "inference", [False, True], ids=["grad_mode", "inference_mode"]
 )
@@ -679,11 +659,6 @@ def test_ltx2_guidance_sigma_scalar_cache_never_serves_stale_sigmas(
         assert _no_tpu_attrs(pipe.scheduler) and _no_tpu_attrs(aud_sched)
         assert predict(make_fctx(aud_sched)) == pytest.approx([values[1]] * 2)
 
-    # An in-place schedule edit between stages is seen through the version
-    # counter.
-    pipe.scheduler.sigmas.copy_(torch.tensor([0.7, 0.375, 0.0]))
-    assert predict(make_fctx(aud_sched)) == pytest.approx([0.375, 0.125])
-
 
 def test_ltx2_async_guidance_step_avoids_blocking_sync(
     monkeypatch: pytest.MonkeyPatch, table_syncs: list[list[torch.Tensor]]
@@ -820,24 +795,17 @@ def test_ltx2_fast_attention_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         assert spy_sig.call_count == 0
         torch.testing.assert_close(dummy_attn(x, perturbation_mask=pmask), x + 2.0)
 
-        # Extra kwargs reflect once per processor class, then hit the cache.
-        dummy_attn.processor = _ExtraKwProc()
-        spy_sig.reset_mock()
-        dummy_attn(x, perturbation_mask=pmask, extra_accepted=1.0, ignored_kw=9.0)
-        out = dummy_attn(x, perturbation_mask=pmask, extra_accepted=1.0, ignored_kw=9.0)
-        assert spy_sig.call_count == 1
-        torch.testing.assert_close(out, x + 3.0)
-
-    # A custom processor without perturbation_mask is not handed one (it is
-    # filtered out with upstream's warning), matching upstream in every case.
+    # Extra kwargs and custom processors delegate to upstream forward,
+    # matching upstream in every case.
+    both(x, perturbation_mask=pmask, ignored_kw=9.0)
     dummy_attn.processor = _NoMaskProc()
     both(x)
     both(x, perturbation_mask=pmask)
     dummy_attn.processor = _ExtraKwProc()
-    both(x, perturbation_mask=pmask, extra_accepted=1.0, ignored_kw=9.0)
+    out = both(x, perturbation_mask=pmask, extra_accepted=1.0, ignored_kw=9.0)
+    torch.testing.assert_close(out, x + 3.0)
 
-    # Distinct plain-function processors must not collide on type(processor)
-    # in sig_cache.
+    # Plain-function processors also match upstream forward.
     def _fn_proc_a(
         attn,
         hidden_states,
@@ -867,6 +835,6 @@ def test_ltx2_fast_attention_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         return hidden_states + beta
 
     dummy_attn.processor = _fn_proc_a
-    torch.testing.assert_close(dummy_attn(x, alpha=2.0, beta=5.0), x + 2.0)
+    both(x, alpha=2.0, beta=5.0)
     dummy_attn.processor = _fn_proc_b
-    torch.testing.assert_close(dummy_attn(x, alpha=2.0, beta=5.0), x + 5.0)
+    both(x, alpha=2.0, beta=5.0)

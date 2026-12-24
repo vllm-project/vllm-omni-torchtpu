@@ -483,7 +483,8 @@ def wan_self_attention_mk_qkv(
     attn_metadata: Any = None,
 ) -> Any:
     """Fused norm1 + to_qkv + qk_norm + RoPE + stats + intra-chip D2D + ring attn."""
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, rope
+    from vllm_omni_torchtpu import ring_ulysses_bhsd
+    from vllm_omni_torchtpu import wan_self_attention as self_attn
 
     attn = block.attn1
     batch, seq_local, dim = hidden_states.shape
@@ -494,18 +495,17 @@ def wan_self_attention_mk_qkv(
     outer, ring_size, uly_size = layout
 
     prescale = (
-        rope._wan_prescale_qk_enabled()
+        self_attn._wan_prescale_qk_enabled()
         and not getattr(getattr(attn, "attn", None), "causal", False)
         and getattr(attn_metadata, "attn_mask", None) is None
     )
-    q_scale = (rope._resolve_softmax_scale(attn) * LOG2_E) if prescale else 1.0
-    rope._set_qk_prescaled_flag(attn, prescale)
+    q_scale = (self_attn._resolve_softmax_scale(attn) * LOG2_E) if prescale else 1.0
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
 
     cos, sin = rotary_emb
-    cos_3d = rope._table_3d(cos, seq_local, head_dim).expand(batch, seq_local, head_dim)
-    sin_3d = rope._table_3d(sin, seq_local, head_dim).expand(batch, seq_local, head_dim)
-    valid_len_t = rope._get_valid_local_len_tensor(attn, seq_local, hidden_states.device)
+    cos_3d = self_attn._table_3d(cos, seq_local, head_dim).expand(batch, seq_local, head_dim)
+    sin_3d = self_attn._table_3d(sin, seq_local, head_dim).expand(batch, seq_local, head_dim)
+    valid_len_t = self_attn._get_valid_local_len_tensor(attn, seq_local, hidden_states.device)
 
     op = get_qkv_rope_d2d_op(
         outer,

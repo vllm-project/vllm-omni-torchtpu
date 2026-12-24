@@ -26,14 +26,24 @@ each ring shard of ``shard_real = seq_len // R`` rows is padded at its end by
 ``18,944 = 148 * 128`` rows on all 4 ranks). Every attention path masks K/V
 beyond ``kv_seq_len = shard_real`` via ``ctx.sp_original_seq_len``, and
 ``proj_out`` gather drops the ``pad_per_ring`` tail from each ring shard.
+
+The fused head-major ops mask the padding themselves. The default attention
+kernels in ``attention.py`` do not know about it, so
+``patch_wan_lane_pad_attention`` sends the padded calls that reach them to
+masking kernels.
 """
 
 from __future__ import annotations
 
+import functools
+import math
 import os
 from typing import Any
 
+import jax
 import torch
+from jax.sharding import PartitionSpec
+from torch_tpu._internal import pallas
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -42,6 +52,7 @@ WAN_LANE_PAD_ENV = "VLLM_OMNI_TPU_WAN_LANE_PAD"
 _LANES = 128
 _PATCHED = "_tpu_wan_lane_pad_patched"
 _GATHER_PATCHED = "_tpu_wan_lane_pad_gather_patched"
+_ATTENTION_PATCHED = "_tpu_wan_lane_pad_attention_patched"
 
 
 def wan_lane_pad_enabled() -> bool:
@@ -58,9 +69,7 @@ def lane_pad_size(seq_len: int, world_size: int) -> int:
     return (-seq_len) % (world_size * _LANES)
 
 
-def ring_lane_pad_spec(
-    seq_len: int, ring_size: int, uly_size: int
-) -> tuple[int, int]:
+def ring_lane_pad_spec(seq_len: int, ring_size: int, uly_size: int) -> tuple[int, int]:
     """Return ``(shard_real, pad_per_ring)`` for symmetric per-ring-shard padding."""
     if ring_size <= 0 or uly_size <= 0 or seq_len % ring_size != 0:
         return seq_len, 0
@@ -89,6 +98,231 @@ def padded_self_attn_kv_seq_len(
     if kv_len != shard_real + shard_pad:
         return None
     return shard_real
+
+
+def padded_ring_kv_seq_len(q_len: int, kv_len: int, ring_size: int) -> int | None:
+    """Real K/V rows per ring shard when ``patch_wan_lane_pad`` padded each one."""
+    from vllm_omni.diffusion.forward_context import (
+        get_forward_context,
+        is_forward_context_available,
+    )
+
+    if not is_forward_context_available() or not getattr(
+        get_forward_context(), "sp_ring_shard_padded", False
+    ):
+        return None
+    return padded_self_attn_kv_seq_len(q_len, kv_len, ring_size=ring_size)
+
+
+@functools.cache
+def _masked_flash_attention_op(kv_seq_len: int) -> Any:
+    """Flash attention op over ``(B, S, H, D)`` that ignores K/V rows past the end."""
+    from vllm_omni_torchtpu.ulysses_bhsd import flash_attention_bhsd_local
+
+    def masked_flash_attention(
+        q: jax.Array, k: jax.Array, v: jax.Array, scale: float
+    ) -> jax.Array:
+        out = flash_attention_bhsd_local(
+            q.swapaxes(1, 2),
+            k.swapaxes(1, 2),
+            v.swapaxes(1, 2),
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+        )
+        return out.transpose(0, 3, 1, 2).astype(q.dtype)
+
+    op = pallas.jax_op(
+        f"pallas::wan_masked_flash_attention_kv{kv_seq_len}", masked_flash_attention
+    )
+    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1])))
+    return op
+
+
+@functools.cache
+def _masked_ring_attention_op(
+    outer_size: int, ring_size: int, uly_size: int, kv_seq_len: int
+) -> Any:
+    """1D ring attention op that ignores each ring shard's K/V rows past the end."""
+    from vllm_omni_torchtpu.attention import validate_ring_mesh_groups
+    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+        ring_flash_attention_bshd,
+    )
+
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    mesh = pallas.get_pallas_mesh(
+        axis_names=("batch", "ring", "uly"),
+        mesh_shape=(outer_size, ring_size, uly_size),
+    )
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+
+    def _body(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
+        out = ring_flash_attention_bshd(
+            q[0, 0, 0],
+            k[0, 0, 0],
+            v[0, 0, 0],
+            ring_axis="ring",
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+        )
+        return out[None, None, None]
+
+    def _fn(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(_body, scale=scale),
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )(q, k, v)
+
+    # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::wan_masked_ring_attn_{outer_size}_{ring_size}_{uly_size}"
+        f"_kv{kv_seq_len}",
+        _fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec, spec, None),
+        output_partition_specs=(spec,),
+    )
+    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:6], v.shape[-1])))
+    return op
+
+
+def _masked_ring_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: float | None,
+    *,
+    ring_size: int,
+    uly_size: int,
+    outer_size: int | None,
+    kv_seq_len: int,
+) -> torch.Tensor:
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    if outer_size is None:
+        block = ring_size * uly_size
+        world_size = (
+            torch.distributed.get_world_size()
+            if torch.distributed.is_initialized()
+            else block
+        )
+        outer_size = max(1, world_size // block)
+    op = _masked_ring_attention_op(outer_size, ring_size, uly_size, kv_seq_len)
+    q, k, v = (t.contiguous()[None, None, None] for t in (query, key, value))
+    return op(q, k, v, float(scale)).reshape(*query.shape[:3], value.shape[-1])
+
+
+def patch_wan_lane_pad_attention() -> None:
+    """Mask the K/V padding in the calls that reach the default kernels.
+
+    Must run before ``_patch_ring_attention``, which binds
+    ``can_fuse_tpu_ring_ulysses`` and ``tpu_ring_flash_attention`` when it
+    installs its hooks. Off unless ``VLLM_OMNI_TPU_WAN_LANE_PAD`` is set.
+    """
+    if not wan_lane_pad_enabled():
+        return
+    from vllm_omni_torchtpu import attention as attn_mod
+
+    impl_cls = attn_mod.TpuFlashAttentionImpl
+    if getattr(impl_cls.forward, _ATTENTION_PATCHED, False):
+        return
+    orig_forward = impl_cls.forward
+    orig_can_fuse = attn_mod.can_fuse_tpu_ring_ulysses
+    orig_ring = attn_mod.tpu_ring_flash_attention
+
+    @functools.wraps(orig_forward)
+    def _masked_forward(
+        self: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: Any = None,
+    ) -> torch.Tensor:
+        kv_len = padded_self_attn_kv_seq_len(query.shape[1], key.shape[1])
+        if (
+            kv_len is None
+            or query.shape[2] % key.shape[2] != 0
+            or self._sdpa_fallback_reason(query.dtype, attn_metadata) is not None
+        ):
+            return orig_forward(self, query, key, value, attn_metadata)
+        extra = getattr(attn_metadata, "extra", None)
+        prescaled = isinstance(extra, dict) and bool(
+            extra.get(attn_mod.Q_PRESCALED_LOG2_KEY)
+        )
+        scale = 1.0 / attn_mod.LOG2_E if prescaled else self.softmax_scale
+        return _masked_flash_attention_op(kv_len)(query, key, value, scale)
+
+    @functools.wraps(orig_can_fuse)
+    def _unpadded_can_fuse(
+        attn_layer: Any,
+        strategy: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        # The fused 2D kernel does not mask: run Ulysses outside and mask in
+        # the 1D ring below.
+        sp_group = getattr(getattr(attn_layer, "ring_runner", None), "_sp_group", None)
+        ring_size = int(getattr(sp_group, "ring_world_size", 1))
+        uly_size = int(getattr(sp_group, "ulysses_world_size", 1))
+        padded = padded_ring_kv_seq_len(
+            query.shape[1] * uly_size, key.shape[1] * uly_size, ring_size
+        )
+        return padded is None and orig_can_fuse(
+            attn_layer, strategy, query, key, *args, **kwargs
+        )
+
+    @functools.wraps(orig_ring)
+    def _masked_ring(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        scale: float | None,
+        *,
+        ring_size: int,
+        uly_size: int = 1,
+        outer_size: int | None = None,
+        fuse_ulysses: bool = False,
+    ) -> torch.Tensor:
+        kv_len = (
+            None
+            if fuse_ulysses
+            else padded_ring_kv_seq_len(query.shape[1], key.shape[1], ring_size)
+        )
+        if kv_len is None or query.shape[2] % key.shape[2] != 0:
+            return orig_ring(
+                query,
+                key,
+                value,
+                scale,
+                ring_size=ring_size,
+                uly_size=uly_size,
+                outer_size=outer_size,
+                fuse_ulysses=fuse_ulysses,
+            )
+        return _masked_ring_attention(
+            query,
+            key,
+            value,
+            scale,
+            ring_size=ring_size,
+            uly_size=uly_size,
+            outer_size=outer_size,
+            kv_seq_len=kv_len,
+        )
+
+    setattr(_masked_forward, _ATTENTION_PATCHED, True)
+    impl_cls.forward = _masked_forward
+    attn_mod.can_fuse_tpu_ring_ulysses = _unpadded_can_fuse
+    attn_mod.tpu_ring_flash_attention = _masked_ring
+    logger.info(
+        "Applied TPU patch: %s (default attention kernels mask the K/V padding).",
+        WAN_LANE_PAD_ENV,
+    )
 
 
 def patch_wan_lane_pad() -> None:
@@ -163,9 +397,7 @@ def patch_wan_lane_pad() -> None:
     orig_gather_post = gather_cls.post_forward
     if not getattr(orig_gather_post, _GATHER_PATCHED, False):
 
-        def _ring_aware_gather_post_forward(
-            self: Any, module: Any, output: Any
-        ) -> Any:
+        def _ring_aware_gather_post_forward(self: Any, module: Any, output: Any) -> Any:
             from vllm_omni.diffusion.distributed.parallel_state import (
                 get_ring_parallel_world_size,
             )

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for the diffusion flash-attention block-size search and its options."""
+"""CPU tests for the diffusion flash-attention block-size search."""
 
 import dataclasses
 
@@ -19,16 +19,18 @@ import pytest
 
 from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes as bs
 
+# A 128 MiB-VMEM spec for TPU v6e (Trillium).
 _GEN6_SPEC = dataclasses.replace(
     bs.V7_SPEC, name="v6", generation=6, vmem_bytes=128 * 2**20
 )
 
+# (q_len, kv_len, head_dim): Wan 2.x 480p/720p 81 frames on 1, 4 (Ulysses)
+# and 8 (CFG 2 x Ulysses 4) devices, Wan 480p 17 frames, FLUX, Z-Image,
+# LTX-2 and a narrow-head case; self- and cross-attention.
 _SHAPES = [
     (q, kv, hd)
     for q, hd in [
         (75600, 128),
-        (75776, 128),
-        (37888, 128),
         (32760, 128),
         (18900, 128),
         (8190, 128),
@@ -64,60 +66,17 @@ def test_block_sizes_v6_picks():
 
 def test_block_sizes_v7_picks():
     spec = bs.V7_SPEC
+    # Fixed-m self-attention picks (head_dim 128) are unchanged by the cap.
     for seq, block_q in [(32760, 4096), (8190, 4096), (75600, 3840), (18900, 3840)]:
         assert bs.autotune_block_sizes(seq, 128, 2, spec, seq, "fixedm") == {
             "block_q": block_q,
             "block_kv": 2048,
             "block_kv_compute": 2048,
         }
+    # Wan 720p single-device cross-attention picked block_q 18944, which
+    # needs 64.89 MiB of VMEM on v7x (physical 64 MiB) and failed to compile.
     assert bs.autotune_block_sizes(75600, 128, 2, spec, 512, "online") == {
         "block_q": 15360,
         "block_kv": 512,
         "block_kv_compute": 512,
-    }
-
-
-def test_zero_q_pad_and_block_q_override(monkeypatch):
-    spec = bs.V7_SPEC
-    for seq in (75600, 75776, 37888, 37800):
-        got = bs.autotune_block_sizes(
-            seq, 128, 2, spec, seq, "fixedm", zero_q_pad=True
-        )
-        assert got == {
-            "block_q": 4736,
-            "block_kv": 2048,
-            "block_kv_compute": 2048,
-        }
-        assert bs.vmem_footprint_bytes(4736, 2048, 128, 2048) <= (
-            spec.vmem_bytes - bs._VMEM_RESERVE_BYTES
-        )
-
-    # Env switches work cleanly and leave online cross-attn unchanged.
-    monkeypatch.setenv(bs.ATTN_ZERO_Q_PAD_ENV, "1")
-    assert bs.autotune_block_sizes(75600, 128, 2, spec, 75600, "fixedm") == {
-        "block_q": 4736,
-        "block_kv": 2048,
-        "block_kv_compute": 2048,
-    }
-    assert bs.autotune_block_sizes(75600, 128, 2, spec, 512, "online") == {
-        "block_q": 15360,
-        "block_kv": 512,
-        "block_kv_compute": 512,
-    }
-    monkeypatch.delenv(bs.ATTN_ZERO_Q_PAD_ENV)
-
-    assert bs.autotune_block_sizes(
-        75600, 128, 2, spec, 75600, "fixedm", block_q_override=4736
-    ) == {
-        "block_q": 4736,
-        "block_kv": 2048,
-        "block_kv_compute": 2048,
-    }
-    # Infeasible block_q falls back safely to autotuned size.
-    assert bs.autotune_block_sizes(
-        75600, 128, 2, spec, 75600, "fixedm", block_q_override=7680
-    ) == {
-        "block_q": 3840,
-        "block_kv": 2048,
-        "block_kv_compute": 2048,
     }

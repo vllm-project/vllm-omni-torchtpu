@@ -479,7 +479,7 @@ def test_direct_planar_video_ipc_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
     except RuntimeError:
         pytest.skip("TPU device not available in this test process")
 
-    ipc_patches._patch_diffusion_ipc_cpu_pack()
+    ipc_patches._patch_tpu_ipc_fast_pack()
     pool = ipc_patches._TpuShmPool()
     monkeypatch.setattr(ipc_patches, "_TPU_SHM_POOL", pool)
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")

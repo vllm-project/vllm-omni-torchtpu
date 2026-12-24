@@ -123,20 +123,44 @@ class BuildContext:
 
 
 # Build kind -> (Buildkite job priority, Kueue workload priority class).
-# Nightly builds are unclassed on kube, level with the tpu-inference nightlies.
+# Adapted from vllm-project/vllm-torchtpu `.buildkite/scripts/bootstrap.py` at
+# commit 833f1e07497a5b2f563bee2d11a8e435fae3e3b4 (PRIORITIES and build_kind).
+# Change from upstream: any non-PR build on a release branch (`releases/vX.Y.Z`,
+# whether `NIGHTLY=1` or not) takes the `release` kind, above `main`
+# (`post-merge`: 11 / `post-merge`) at job priority 12 and the fleet's highest
+# Kueue class (`oncall-fix`), because ci_gate.py and release validation should
+# not queue behind `main` or PR traffic.
+# A kube step waits twice: for a Buildkite agent pod, which Buildkite fills by
+# job priority, and then for TPU chips, which Kueue hands out by class. Equal
+# priorities go in order of age. The `nightly` kind on `main` ties with pull
+# requests at job priority 6 and takes the fleet's `nightly` Kueue class, so it
+# waits only for the pull requests queued before it. Unclassed, it waits behind
+# every pull request. Other NIGHTLY=1 builds and TORCHTPU_NIGHTLY canaries stay
+# unclassed.
 PRIORITIES: dict[str, tuple[int, str | None]] = {
+    "release": (12, "oncall-fix"),
     "oncall-fix": (12, "oncall-fix"),
     "post-merge": (11, "post-merge"),
     "pre-merge": (6, "pre-merge"),
     "other": (2, None),
-    "nightly": (1, None),
+    "nightly": (6, "nightly"),
+    "unclassed-nightly": (1, None),
 }
+
+# Keep in sync with RELEASE_BRANCH_REGEX in .buildkite/release/lib.sh.
+_RELEASE_BRANCH_RE = re.compile(
+    r"^releases/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
 
 
 def build_kind(ctx: BuildContext) -> str:
     """Classify the build into one of the `PRIORITIES` keys."""
-    if ctx.nightly_env or ctx.torchtpu_nightly_env:
-        return "nightly"
+    if not ctx.is_pr and _RELEASE_BRANCH_RE.match(ctx.branch):
+        return "release"
+    if ctx.torchtpu_nightly_env:
+        return "unclassed-nightly"
+    if ctx.nightly_env:
+        return "nightly" if ctx.branch == "main" else "unclassed-nightly"
     if ctx.is_oncall_fix:
         return "oncall-fix"
     if ctx.is_pr:
@@ -443,18 +467,23 @@ def run_bootstrap(
         )
 
     # 2. Skip checks ([skip ci], docs-only).
+    # NIGHTLY=1 and run-full-ci builds never skip: both ask for the full suite
+    # explicitly. ci_gate.py checks a NIGHTLY=1 build of the release branch,
+    # and that branch may be cut on a docs-only or [skip ci] commit.
+    nightly = ctx.nightly_env or ctx.is_full_ci
     print("--- :git: Checking if CI build should be skipped")
-    if has_skip_ci_marker(ctx.message):
-        print("Commit message contains [skip ci]. Skipping build.")
-        return 0
-    changed_files = _changed_files(ctx, env=child_env, cwd=repo_root)
-    if changed_files:
-        print("Files changed:")
-        print("\n".join(changed_files))
-        if only_docs_changed(changed_files):
-            print("Only documentation/non-code files changed. Skipping CI build.")
+    if not nightly:
+        if has_skip_ci_marker(ctx.message):
+            print("Commit message contains [skip ci]. Skipping build.")
             return 0
-        print("Code files changed. Proceeding with pipeline upload.")
+        changed_files = _changed_files(ctx, env=child_env, cwd=repo_root)
+        if changed_files:
+            print("Files changed:")
+            print("\n".join(changed_files))
+            if only_docs_changed(changed_files):
+                print("Only documentation/non-code files changed. Skipping CI build.")
+                return 0
+            print("Code files changed. Proceeding with pipeline upload.")
 
     # 3. vLLM commit.
     print("--- Starting Buildkite Bootstrap")
@@ -471,7 +500,6 @@ def run_bootstrap(
     print(f"Using vLLM commit: {vllm_commit_hash}")
 
     # 4. Suite policy, NIGHTLY export, and concurrency group.
-    nightly = ctx.nightly_env or ctx.is_full_ci
     if nightly:
         suite_name = (
             "pr+nightly-suite" if ctx.is_full_ci else ("pr" if ctx.is_pr else "full")

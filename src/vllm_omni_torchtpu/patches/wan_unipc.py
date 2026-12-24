@@ -24,6 +24,9 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+WAN_UNIPC_HOST_MATH_ENV = "VLLM_OMNI_WAN_UNIPC_HOST_MATH"
+WAN_ASYNC_STEP_FLUSH_ENV = "VLLM_OMNI_WAN_ASYNC_STEP_FLUSH"
+
 _UNIPC_HOST_MATH_PATCHED = "_tpu_unipc_host_math_patched"
 _WAN_ASYNC_STEP_FLUSH_PATCHED = "_tpu_wan_async_step_flush_patched"
 _WAN_UNIPC_PIPELINE_MODULES = (
@@ -36,11 +39,99 @@ _WAN_ASYNC_STEP_PIPELINE_TARGETS = (
 )
 
 
-def _env_flag_enabled(name: str, default: bool = True) -> bool:
+def _env_flag_enabled(name: str, default: bool = False) -> bool:
     raw = os.environ.get(name)
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def wan_unipc_host_math_enabled() -> bool:
+    return _env_flag_enabled(WAN_UNIPC_HOST_MATH_ENV)
+
+
+def apply_wan_unipc_patches() -> None:
+    """Install the opt-in host-side FlowUniPC math and the step-boundary flush.
+
+    Both are off by default. ``VLLM_OMNI_WAN_HOST_SCHEDULE``
+    (``wan_host_schedule.py``) replaces the same scheduler class with one that
+    rounds its coefficients on the device; if both flags are set, that one is
+    used.
+    """
+    from vllm_omni_torchtpu.patches import wan_host_schedule
+
+    if wan_unipc_host_math_enabled():
+        if _env_flag_enabled(wan_host_schedule.ENV):
+            logger.warning(
+                "%s is ignored because %s is set.",
+                WAN_UNIPC_HOST_MATH_ENV,
+                wan_host_schedule.ENV,
+            )
+        else:
+            _patch_wan_host_resident_schedule()
+            _patch_wan_unipc_host_scalar_math()
+    _patch_wan_async_step_flush()
+
+
+_HOST_SCHEDULE_PATCHED = "_tpu_host_schedule_patched"
+
+
+def _patch_wan_host_resident_schedule() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Remove this patch once torch_tpu passes view offsets to graphs as
+    # runtime inputs, or vLLM-Omni keeps the denoising schedule on the host.
+    #
+    # With the fresh timestep copy at transformer entry, the first request at a
+    # new step count still recompiles per-step scalar device programs that read
+    # the schedule view `t` and bake its offset: the expert-boundary compare in
+    # the pipeline loop and the UniPC `index_for_timestep` lookup before every
+    # update. Keeping `FlowUniPCMultistepScheduler.timesteps` on the host turns
+    # both into host work and leaves no device program that depends on the step
+    # index; the transformer then receives a host timestep, which the
+    # fresh-timestep hook moves to the device as a plain data transfer. The
+    # sigma arithmetic is unchanged (the scheduler already keeps `sigmas` on
+    # the host and moves each value to the device per step), so the output is
+    # bit-identical.
+    # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    modules: list[Any] = [
+        importlib.import_module(module_name)
+        for module_name in _WAN_UNIPC_PIPELINE_MODULES
+    ]
+    if all(
+        getattr(module.FlowUniPCMultistepScheduler, _HOST_SCHEDULE_PATCHED, False)
+        for module in modules
+    ):
+        return
+
+    class _WanHostFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
+        def set_timesteps(
+            self,
+            num_inference_steps: Any = None,
+            device: Any = None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            super().set_timesteps(num_inference_steps, "cpu", *args, **kwargs)
+
+    setattr(
+        _WanHostFlowUniPCMultistepScheduler,
+        _HOST_SCHEDULE_PATCHED,
+        True,
+    )
+    setattr(
+        _WanHostFlowUniPCMultistepScheduler.set_timesteps,
+        _HOST_SCHEDULE_PATCHED,
+        True,
+    )
+    for module in modules:
+        module.FlowUniPCMultistepScheduler = _WanHostFlowUniPCMultistepScheduler
+    logger.info(
+        "Applied TPU patch: host-resident FlowUniPC denoising schedule for Wan."
+    )
 
 
 def _compute_uni_bh_host_coeffs(
@@ -158,15 +249,11 @@ def _patch_wan_unipc_host_scalar_math() -> None:
     ``einsum`` glue, leaving only direct scalar-multiplied latent tensor ops
     on TPU.
 
-    Gated by ``VLLM_OMNI_WAN_UNIPC_HOST_MATH`` (default ``1``). Must run after
+    Gated by ``VLLM_OMNI_WAN_UNIPC_HOST_MATH`` (off by default). Must run after
     ``_patch_wan_host_resident_schedule`` so it patches only the Wan-scoped
     ``FlowUniPCMultistepScheduler`` subclass.
     """
-    if not _env_flag_enabled("VLLM_OMNI_WAN_UNIPC_HOST_MATH", default=True):
-        logger.info(
-            "Skipping Wan FlowUniPC host scalar math patch "
-            "(VLLM_OMNI_WAN_UNIPC_HOST_MATH=0)."
-        )
+    if not wan_unipc_host_math_enabled():
         return
 
     from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
@@ -436,13 +523,9 @@ def _patch_wan_async_step_flush() -> None:
     cuts the lazy graph cleanly every step without stalling the host.
 
     Scoped to Wan2.2 pipeline classes without modifying ``CFGParallelMixin``
-    globally. Gated by ``VLLM_OMNI_WAN_ASYNC_STEP_FLUSH`` (default ``1``).
+    globally. Gated by ``VLLM_OMNI_WAN_ASYNC_STEP_FLUSH`` (off by default).
     """
-    if not _env_flag_enabled("VLLM_OMNI_WAN_ASYNC_STEP_FLUSH", default=True):
-        logger.info(
-            "Skipping Wan async step boundary flush patch "
-            "(VLLM_OMNI_WAN_ASYNC_STEP_FLUSH=0)."
-        )
+    if not _env_flag_enabled(WAN_ASYNC_STEP_FLUSH_ENV):
         return
 
     patched_any = False

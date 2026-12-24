@@ -5,12 +5,12 @@ Maintainers adapted this guide from the omni testing documentation in
 
 ## Omni Multimodal and Diffusion Tests (`tests/`)
 
-Install `vllm-omni-torchtpu` with the `core-git` and `test` dependency groups
+Install `vllm-omni-torchtpu` with the `test` dependency group
 (see [installation.md](installation.md)), export `VLLM_PLUGINS`, and run
 `pytest` from the repository root:
 
 ```bash
-export VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models
+export VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models
 
 # PR lane on a single-host TPU
 pytest tests -sv --timeout=1200 -m 'not nightly'
@@ -22,14 +22,15 @@ pytest tests -sv --timeout=1800 -m 'not multichip'
 pytest tests -sv --timeout=1800 -m 'multichip'
 
 # CPU checks (no TPU required)
-pytest tests/test_packaging.py
+pytest tests/test_packaging.py tests/test_release_scripts.py
 pytest tests --collect-only -q
 ```
 
 `tests/conftest.py` also sets the `VLLM_PLUGINS` default automatically
-before `pytest` imports `vllm`. Apart from `tests/test_packaging.py`, the
-tests in [`tests/`](../tests/) call `torch.accelerator.synchronize()`
-during fixture setup and require TPU hardware to execute.
+before `pytest` imports `vllm`. Apart from `tests/test_packaging.py` and
+`tests/test_release_scripts.py`, the tests in [`tests/`](../tests/) call
+`torch.accelerator.synchronize()` during fixture setup and require TPU hardware
+to execute.
 
 The FLUX and Qwen-Image tests compare outputs against golden files under
 `$HF_HOME/golden`. Upstream CI stages those files from

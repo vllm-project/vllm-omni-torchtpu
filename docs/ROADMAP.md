@@ -5,7 +5,7 @@ to two quarters. These are plans, not commitments. To work on an item, open an
 issue first and follow [Contributing](omni_plugin.md#contributing). See also the
 upstream project [roadmap](https://github.com/vllm-project/vllm-torchtpu/blob/main/docs/roadmap.md).
 
-Last updated: November 2026.
+Last updated: December 2026.
 
 ## Model Support Scope
 
@@ -37,8 +37,8 @@ We plan to support future hardware.
 
 - The base dependencies in `pyproject.toml` pin a vLLM-Omni release, and
   maintainers bump it as new releases ship.
-- At each pin bump we recheck the runtime patches in `patches/` and drop
-  obsolete ones.
+- At each pin bump we recheck the runtime patches in
+  `src/vllm_omni_torchtpu/patches/` and drop obsolete ones.
 - Omni tests live in [`tests/`](../tests/).
-- Repository maintainers triage omni issues in this repository while standalone
-  `CODEOWNERS` governance is finalized.
+- Repository maintainers (see [`.github/CODEOWNERS`](../.github/CODEOWNERS))
+  triage omni issues and review pull requests in this repository.

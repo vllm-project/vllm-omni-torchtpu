@@ -11,72 +11,97 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import importlib
-import inspect
 import math
 import os
-import pkgutil
+import socket
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
 from diffusers.pipelines.ltx2.vocoder import UpSample1d
+from vllm_omni.diffusion import data as diffusion_data
 from vllm_omni.diffusion import ipc
+from vllm_omni.diffusion.attention import layer as attn_layer
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+from vllm_omni.diffusion.data import (
+    DiffusionOutput,
+    DiffusionParallelConfig,
+    OmniDiffusionConfig,
+)
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
-from vllm_omni.diffusion.models import wan2_2
 from vllm_omni.diffusion.models.ltx2 import (
     ltx2_components,
     ltx2_runtime,
     ltx2_transformer,
 )
 from vllm_omni.diffusion.models.qwen_image import qwen_image_transformer
-from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
-    FlowUniPCMultistepScheduler,
-)
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     ColumnParallelGELU,
     WanSelfAttention,
 )
-from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
+from vllm_omni.diffusion.worker import input_batch
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-from vllm_omni_torchtpu import patches, register_omni_tpu_platform
+from tests.omni_test_utils import restore_class_attrs
+from vllm_omni_torchtpu import (
+    patches,
+    register_omni_general_plugins,
+    register_omni_tpu_platform,
+)
 from vllm_omni_torchtpu import rope as omni_rope
 from vllm_omni_torchtpu.attention import (
+    Q_PRESCALED_LOG2_KEY,
     TpuFlashAttentionBackend,
     TpuFlashAttentionImpl,
     TpuSDPABackend,
     TpuSDPAImpl,
 )
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
-    _CONV_OUT_LANE_PADDING_PATCHED,
     _D2H_STREAM_PATCHED,
-    _HOST_SCHEDULE_PATCHED,
+    _MASTER_PORT_RANGE_PATCHED,
     _SDPA_FALLBACK_PATCHED,
-    _SPLIT_ROPE_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
-    _WAN_HOST_SCHEDULE_PIPELINE_MODULES,
+    _WAIT_DEVICE_READY_PATCHED,
+    _WARMUP_SYNC_PATCHED,
+    _patch_diffusion_master_port_range,
+    _patch_diffusion_output_wait_device_ready,
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
-    _patch_ltx2_split_rope,
     _patch_ltx2_vocoder_cpu_init,
     _patch_sdpa_fallback_dispatch,
-    _patch_wan_host_resident_schedule,
-    _patch_wan_vae_conv_out_lane_padding,
-    _patch_wan_vae_halo_allgather,
+    _patch_wan_fused_qk_norm_rope,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
+)
+from vllm_omni_torchtpu.patches import qwen_image as qwen_image_patches
+from vllm_omni_torchtpu.patches.ltx2 import (
+    _SPLIT_ROPE_PATCHED,
+    _patch_ltx2_split_rope,
+)
+from vllm_omni_torchtpu.patches.qwen_image import (
+    _QWEN_ENCODER_MASK_CACHE_MAXSIZE,
+    _QWEN_IMAGE_FORWARD_PARAMS,
+    _QWEN_IMAGE_MASK_ONCE_PATCHED,
+    _QWEN_INPUT_BATCH_REFRESH_PATCHED,
+    _STEP_ENTRY_FLUSH_HOOK_REGISTERED,
+    _patch_qwen_image_mask_once,
+    _resolve_qwen_encoder_mask,
+)
+from vllm_omni_torchtpu.patches.wan_vae_multichip import (
+    _patch_wan_vae_halo_allgather,
+    apply_wan_vae_multichip_patches,
 )
 from vllm_omni_torchtpu.platform import OmniTpuPlatform
 from vllm_omni_torchtpu.rope import (
@@ -93,11 +118,17 @@ from vllm_omni_torchtpu.rope import (
 # good. Tests that reinstall a patch start from the functions captured here,
 # at collection, before any test has run.
 _UPSTREAM_SDPA_FORWARD = SDPAImpl.forward
+_UPSTREAM_SDPA_FORWARD_OOT = SDPAImpl.forward_oot
 _UPSTREAM_ROPE_FORWARD = ltx2_transformer.LTX2AudioVideoRotaryPosEmbed.forward
 _UPSTREAM_APPLY_SPLIT_ROTARY_EMB = ltx2_transformer.apply_split_rotary_emb
 _UPSTREAM_RESTORE_BWE_FILTER = ltx2_runtime._restore_ltx_bwe_resampler_filter
-_UPSTREAM_WAN_CONV_FORWARD = WanCausalConv3d._conv_forward
-_UPSTREAM_FLOW_UNIPC_SET_TIMESTEPS = FlowUniPCMultistepScheduler.set_timesteps
+_UPSTREAM_QWEN_IMAGE_FORWARD = (
+    qwen_image_transformer.QwenImageTransformer2DModel.forward
+)
+_UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
+_UPSTREAM_WAIT_DEVICE_READY = DiffusionOutput._wait_device_ready
+_UPSTREAM_SETTLE_PORT = OmniDiffusionConfig.settle_port
+_UPSTREAM_WAN_SELF_ATTN_FORWARD = WanSelfAttention.forward
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -106,6 +137,48 @@ def test_register_omni_tpu_platform(monkeypatch):
 
     monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 8)
     assert register_omni_tpu_platform() == "vllm_omni_torchtpu.platform.OmniTpuPlatform"
+
+
+def test_general_plugin_is_noop_without_tpu(monkeypatch):
+    def _unpatched(self):
+        return None
+
+    monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched)
+    monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 0)
+    register_omni_general_plugins()
+    assert DiffusionEngine.run_startup_warmup is _unpatched
+
+
+@pytest.mark.parametrize(
+    "vllm_plugins",
+    [
+        None,
+        "torchtpu,torchtpu_omni",
+        "torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models",
+    ],
+    ids=["unset", "minimal_allowlist", "full_allowlist"],
+)
+def test_general_plugin_patches_warmup_sync_cold_import(vllm_plugins):
+    # A fresh process on a (simulated) TPU host in which vLLM-Omni loads its
+    # general plugins, as StageDiffusionProc.run_diffusion_proc does before
+    # building the engine, patches DiffusionEngine.run_startup_warmup.
+    probe_path = Path(__file__).with_name("_cold_import_general_plugin_probe.py")
+    env = os.environ.copy()
+    if vllm_plugins is None:
+        env.pop("VLLM_PLUGINS", None)
+    else:
+        env["VLLM_PLUGINS"] = vllm_plugins
+    result = subprocess.run(
+        [sys.executable, str(probe_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+        check=True,
+    )
+    # load_omni_plugins_by_group logs failures without raising, so rc=0 misses them.
+    for error in ("ImportError", "RecursionError", "Failed to load plugin"):
+        assert error not in result.stderr, result.stderr
 
 
 def test_vllm_platform_accepts_omni_knobs():
@@ -231,7 +304,23 @@ def test_tpu_flash_attention_backend(monkeypatch):
     out = impl.forward(q, k, v)
     assert out.shape == (1, 16, 6, 16)
     mock_op.assert_called_once()
+    assert mock_op.call_args.args[3] == 0.25
     mock_warn.assert_not_called()
+
+    # Pre-scaled flag routes 1 / LOG2_E to the kernel; absent or empty extra
+    # keeps softmax_scale.
+    for meta, expected_scale in (
+        (
+            SimpleNamespace(attn_mask=None, extra={Q_PRESCALED_LOG2_KEY: True}),
+            1.0 / LOG2_E,
+        ),
+        (SimpleNamespace(attn_mask=None, extra={}), 0.25),
+        (SimpleNamespace(attn_mask=None, extra=None), 0.25),
+    ):
+        mock_op.reset_mock()
+        impl.forward(q, k, v, attn_metadata=meta)
+        mock_op.assert_called_once()
+        assert mock_op.call_args.args[3] == expected_scale
 
     # 1. causal=True falls back to PyTorch SDPA with warning_once
     mock_op.reset_mock()
@@ -277,6 +366,28 @@ def test_tpu_flash_attention_backend(monkeypatch):
     mock_warn.assert_not_called()
 
 
+@pytest.mark.parametrize("reason", ["causal", "attn_mask", "float32"])
+def test_tpu_flash_attention_raises_when_prescaled_falls_back_to_sdpa(
+    monkeypatch, reason
+):
+    mock_op = MagicMock(side_effect=lambda q, k, v, scale: q.clone())
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._flash_attention_op", lambda: mock_op
+    )
+    dtype = torch.float32 if reason == "float32" else torch.bfloat16
+    q = torch.randn(1, 16, 6, 16, dtype=dtype)
+    k = torch.randn(1, 16, 6, 16, dtype=dtype)
+    v = torch.randn(1, 16, 6, 16, dtype=dtype)
+    impl = TpuFlashAttentionImpl(
+        num_heads=6, head_size=16, softmax_scale=0.25, causal=(reason == "causal")
+    )
+    mask = torch.ones(1, 16, dtype=torch.bool) if reason == "attn_mask" else None
+    meta = SimpleNamespace(attn_mask=mask, extra={Q_PRESCALED_LOG2_KEY: True})
+    with pytest.raises(RuntimeError, match="Q_PRESCALED_LOG2_KEY"):
+        impl.forward(q, k, v, attn_metadata=meta)
+    mock_op.assert_not_called()
+
+
 def test_wan_ffn_gelu_fence(monkeypatch):
     # The Wan FFN returns the GELU output passed through the XLA
     # optimization barrier (its result must be used, or XLA drops it).
@@ -297,204 +408,6 @@ def test_wan_ffn_gelu_fence(monkeypatch):
     torch.testing.assert_close(ffn(x), want * 2, rtol=0, atol=0)
     assert len(fenced) == 1
     torch.testing.assert_close(fenced[0], want, rtol=0, atol=0)
-
-
-def _reset_wan_host_schedule(monkeypatch):
-    monkeypatch.setattr(
-        FlowUniPCMultistepScheduler,
-        "set_timesteps",
-        _UPSTREAM_FLOW_UNIPC_SET_TIMESTEPS,
-    )
-    for module_name in _WAN_HOST_SCHEDULE_PIPELINE_MODULES:
-        monkeypatch.setattr(
-            importlib.import_module(module_name),
-            "FlowUniPCMultistepScheduler",
-            FlowUniPCMultistepScheduler,
-        )
-
-
-def _pipeline_mro_model_modules(pipeline_cls: type) -> list:
-    return [
-        sys.modules[base.__module__]
-        for base in pipeline_cls.__mro__
-        if base.__module__.startswith("vllm_omni.diffusion.models.")
-    ]
-
-
-def _build_pipeline_unipc_schedulers(pipeline_cls: type) -> list:
-    schedulers = []
-    for mod in _pipeline_mro_model_modules(pipeline_cls):
-        if hasattr(mod, "build_wan_scheduler"):
-            schedulers.append(mod.build_wan_scheduler("unipc", 5.0))
-        if hasattr(mod, "FlowUniPCMultistepScheduler"):
-            schedulers.append(
-                mod.FlowUniPCMultistepScheduler(
-                    num_train_timesteps=1000,
-                    shift=1.0,
-                    prediction_type="flow_prediction",
-                )
-            )
-    return schedulers
-
-
-def test_flow_unipc_schedule_stays_on_host(monkeypatch):
-    # The Wan UniPC schedule is created on the host whatever device the Wan
-    # pipeline asks for, while FlowUniPCMultistepScheduler instances created
-    # outside the Wan pipelines keep upstream device behaviour.
-    _reset_wan_host_schedule(monkeypatch)
-    _patch_wan_host_resident_schedule()
-    target_modules = [
-        importlib.import_module(name) for name in _WAN_HOST_SCHEDULE_PIPELINE_MODULES
-    ]
-    patched_cls = target_modules[0].FlowUniPCMultistepScheduler
-    assert getattr(patched_cls, _HOST_SCHEDULE_PATCHED, False)
-    assert getattr(patched_cls.set_timesteps, _HOST_SCHEDULE_PATCHED, False)
-    for mod in target_modules:
-        assert mod.FlowUniPCMultistepScheduler is patched_cls
-    assert (
-        FlowUniPCMultistepScheduler.set_timesteps is _UPSTREAM_FLOW_UNIPC_SET_TIMESTEPS
-    )
-    infos = []
-    monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.info", infos.append)
-    _patch_wan_host_resident_schedule()
-    assert infos == []
-    assert target_modules[0].FlowUniPCMultistepScheduler is patched_cls
-
-    want_scheduler = FlowUniPCMultistepScheduler(
-        num_train_timesteps=1000,
-        shift=1.0,
-        prediction_type="flow_prediction",
-    )
-    _UPSTREAM_FLOW_UNIPC_SET_TIMESTEPS(want_scheduler, 4, device="cpu", shift=5.0)
-
-    schedulers = []
-    for model_arch, (mod_folder, mod_relname, cls_name) in _DIFFUSION_MODELS.items():
-        if "wan" not in model_arch.lower() and "wan" not in mod_folder.lower():
-            continue
-        mod = importlib.import_module(
-            f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
-        )
-        schedulers.extend(_build_pipeline_unipc_schedulers(getattr(mod, cls_name)))
-    assert schedulers
-
-    for scheduler in schedulers:
-        assert isinstance(scheduler, FlowUniPCMultistepScheduler)
-        assert type(scheduler) is patched_cls
-        scheduler.set_timesteps(4, device="meta", shift=5.0)
-        assert scheduler.timesteps.device.type == "cpu"
-        assert scheduler.num_inference_steps == 4
-        assert torch.equal(scheduler.timesteps, want_scheduler.timesteps)
-        assert torch.equal(scheduler.sigmas, want_scheduler.sigmas)
-
-        scheduler.set_timesteps(num_inference_steps=3, device=torch.device("meta"))
-        assert scheduler.timesteps.device.type == "cpu"
-        assert len(scheduler.timesteps) == 3
-
-        scheduler.set_timesteps(3, "meta")
-        assert scheduler.timesteps.device.type == "cpu"
-        assert scheduler.index_for_timestep(scheduler.timesteps[1]) == 1
-
-    # A scheduler instance created outside the Wan pipeline keeps upstream
-    # device behaviour.
-    outside_scheduler = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=3.0)
-    outside_scheduler.set_timesteps(4, device="meta", shift=5.0)
-    assert outside_scheduler.timesteps.device.type == "meta"
-    assert outside_scheduler.num_inference_steps == 4
-
-
-def test_flow_unipc_schedule_stays_on_host_registry_scope(monkeypatch):
-    # Walk vllm-omni's diffusion pipeline registry in both directions so every
-    # Wan pipeline using FlowUniPCMultistepScheduler gets the host-schedule
-    # subclass and no non-Wan pipeline gets it.
-    _reset_wan_host_schedule(monkeypatch)
-
-    wan_folders = set()
-    importable = {}
-    for model_arch, (mod_folder, mod_relname, _) in _DIFFUSION_MODELS.items():
-        is_wan = "wan" in model_arch.lower() or "wan" in mod_folder.lower()
-        if is_wan:
-            wan_folders.add(mod_folder)
-        try:
-            importable[model_arch] = importlib.import_module(
-                f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
-            )
-        except ImportError:
-            # Some non-Wan pipelines need optional or newer dependencies
-            # (e.g. a transformers symbol) that the test image may lack.
-            # Every Wan pipeline must still import.
-            if is_wan:
-                raise
-    for _, submod_name, _ in pkgutil.walk_packages(
-        wan2_2.__path__, f"{wan2_2.__name__}."
-    ):
-        importlib.import_module(submod_name)
-
-    wan_unipc_modules = set()
-    non_wan_unipc_modules = set()
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or not mod_name.startswith("vllm_omni.diffusion.models."):
-            continue
-        if mod_name.startswith("vllm_omni.diffusion.models.schedulers"):
-            continue
-        sched_cls = getattr(mod, "FlowUniPCMultistepScheduler", None)
-        if not (
-            isinstance(sched_cls, type)
-            and issubclass(sched_cls, FlowUniPCMultistepScheduler)
-        ):
-            continue
-        assert sched_cls is FlowUniPCMultistepScheduler, mod_name
-        if mod_name.split(".")[3] in wan_folders:
-            wan_unipc_modules.add(mod_name)
-        else:
-            non_wan_unipc_modules.add(mod_name)
-
-    assert len(_WAN_HOST_SCHEDULE_PIPELINE_MODULES) == len(
-        set(_WAN_HOST_SCHEDULE_PIPELINE_MODULES)
-    )
-    assert wan_unipc_modules == set(_WAN_HOST_SCHEDULE_PIPELINE_MODULES)
-    assert non_wan_unipc_modules
-
-    _patch_wan_host_resident_schedule()
-    patched_cls = importlib.import_module(
-        _WAN_HOST_SCHEDULE_PIPELINE_MODULES[0]
-    ).FlowUniPCMultistepScheduler
-    assert issubclass(patched_cls, FlowUniPCMultistepScheduler)
-    assert patched_cls is not FlowUniPCMultistepScheduler
-
-    for mod_name in wan_unipc_modules:
-        assert sys.modules[mod_name].FlowUniPCMultistepScheduler is patched_cls
-    for mod_name in non_wan_unipc_modules:
-        assert (
-            sys.modules[mod_name].FlowUniPCMultistepScheduler
-            is FlowUniPCMultistepScheduler
-        )
-
-    wan_unipc_pipelines = set()
-    for model_arch, (mod_folder, _, cls_name) in _DIFFUSION_MODELS.items():
-        mod = importable.get(model_arch)
-        if mod is None:
-            continue
-        pipeline_cls = getattr(mod, cls_name)
-        mro_mods = _pipeline_mro_model_modules(pipeline_cls)
-        if mod_folder in wan_folders:
-            for mro_mod in mro_mods:
-                if "FlowUniPCMultistepScheduler" in inspect.getsource(mro_mod):
-                    assert (
-                        getattr(mro_mod, "FlowUniPCMultistepScheduler", None)
-                        is patched_cls
-                    ), (model_arch, mro_mod.__name__)
-            built = _build_pipeline_unipc_schedulers(pipeline_cls)
-            if built:
-                wan_unipc_pipelines.add(model_arch)
-                assert all(type(s) is patched_cls for s in built), model_arch
-        else:
-            for mro_mod in mro_mods:
-                assert (
-                    getattr(mro_mod, "FlowUniPCMultistepScheduler", None)
-                    is not patched_cls
-                ), model_arch
-                assert not hasattr(mro_mod, "build_wan_scheduler"), model_arch
-    assert wan_unipc_pipelines
 
 
 def test_device_control_env_var():
@@ -553,10 +466,42 @@ def test_dist_backend_after_world_size_pop(monkeypatch):
     assert OmniTpuPlatform().dist_backend == "tpu_dist"
 
 
-@pytest.mark.parametrize("chips, warns", [(None, False), ("0,1", False), ("1,2", True)])
-def test_set_device_warns_on_pinned_multi_rank_stage(monkeypatch, chips, warns):
+def test_dist_backend_after_second_set_device(monkeypatch):
+    # vLLM-Omni's init_distributed_environment calls set_device again after
+    # init_process_group, once WORLD_SIZE is popped: multi-rank groups must
+    # stay on tpu_dist and a single-rank worker on gloo.
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "a:1")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.setattr(OmniTpuPlatform, "_worker_world_size", 1)
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        staticmethod(lambda world_size: None),
+    )
+    monkeypatch.setattr(torch, "accelerator", MagicMock(), raising=False)
+    for world_size, backend in (("8", "tpu_dist"), (None, "gloo")):
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+        if world_size is None:
+            monkeypatch.delenv("WORLD_SIZE", raising=False)
+        else:
+            monkeypatch.setenv("WORLD_SIZE", world_size)
+        with patch("torch.empty"), patch("torch.device"):
+            OmniTpuPlatform.set_device(None)
+            monkeypatch.delenv("WORLD_SIZE", raising=False)
+            monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+            OmniTpuPlatform.set_device(None)
+        assert OmniTpuPlatform._worker_world_size == int(world_size or 1)
+        assert OmniTpuPlatform().dist_backend == backend
+
+
+@pytest.mark.parametrize(
+    "chips, rejects", [(None, False), ("0,1", False), ("1,2", True), ("2,3", True)]
+)
+def test_set_device_rejects_pinned_multi_rank_stage(monkeypatch, chips, rejects):
     # Ranks bind chips 0..N-1 by local rank, so a stage pinned to other chips
-    # (e.g. a diffusion stage in a multi-stage pipeline) is flagged.
+    # (e.g. a diffusion stage in a multi-stage pipeline) must not start.
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("MASTER_PORT", "29500")
     monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:1")
@@ -571,13 +516,12 @@ def test_set_device_warns_on_pinned_multi_rank_stage(monkeypatch, chips, warns):
         staticmethod(lambda world_size: None),
     )
     monkeypatch.setattr(torch, "accelerator", MagicMock(), raising=False)
-    with (
-        patch("vllm_omni_torchtpu.platform.logger.warning") as mock_warning,
-        patch("torch.empty"),
-        patch("torch.device"),
-    ):
-        OmniTpuPlatform.set_device(None)
-    assert mock_warning.called == warns
+    with patch("torch.empty"), patch("torch.device"):
+        if rejects:
+            with pytest.raises(ValueError, match="not supported on TPU yet"):
+                OmniTpuPlatform.set_device(None)
+        else:
+            OmniTpuPlatform.set_device(None)
 
 
 def test_memory_methods(monkeypatch):
@@ -720,6 +664,754 @@ def test_qwen_image_rope_txt_freqs_clone(rope_cls_name):
     assert vid_freqs.shape == (4, 64)
 
 
+def _make_dummy_qwen_image_transformer(
+    *,
+    sp_size: int = 1,
+    mask_sp_padding: bool = True,
+    zero_cond_t: bool = False,
+):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.parallel_config = SimpleNamespace(
+        sequence_parallel_size=sp_size,
+        mask_sp_padding=mask_sp_padding,
+    )
+    model.zero_cond_t = zero_cond_t
+    model.reference_precision = False
+    model.image_rope_prepare = lambda h, img_shapes, txt_seq_lens: (
+        h + 1.0,
+        torch.ones(h.shape[1], 4, device=h.device, dtype=h.dtype),
+        torch.ones(1, 4, device=h.device, dtype=h.dtype),
+    )
+    model.txt_norm = lambda e: e
+    model.txt_in = lambda e: e + 0.5
+    model.modulate_index_prepare = lambda t, img_shapes: (
+        (torch.cat([t, t * 0], dim=0), torch.zeros(1, 4, dtype=torch.int))
+        if zero_cond_t
+        else (t, None)
+    )
+    model.time_text_embed = lambda t, h, add_cond=None: t.unsqueeze(-1).expand(
+        t.shape[0], h.shape[-1]
+    )
+
+    seen_masks: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+
+    class _DummyBlock(torch.nn.Module):
+        def forward(
+            self,
+            *,
+            hidden_states,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            temb,
+            image_rotary_emb,
+            joint_attention_kwargs,
+            modulate_index,
+            hidden_states_mask,
+        ):
+            seen_masks.append((encoder_hidden_states_mask, hidden_states_mask))
+            out_h = hidden_states + temb[: hidden_states.shape[0]].unsqueeze(1)
+            if encoder_hidden_states_mask is not None:
+                out_h = out_h + encoder_hidden_states_mask.float().mean(
+                    dim=-1, keepdim=True
+                ).unsqueeze(-1)
+            if hidden_states_mask is not None:
+                out_h = out_h * hidden_states_mask.unsqueeze(-1).to(out_h.dtype)
+            return encoder_hidden_states, out_h
+
+    model.transformer_blocks = torch.nn.ModuleList([_DummyBlock(), _DummyBlock()])
+    model.norm_out = lambda h, temb: h + temb.unsqueeze(1)
+    model.proj_out = lambda h: h * 2.0
+    return model, seen_masks
+
+
+@pytest.fixture
+def qwen_mask_once(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        _UPSTREAM_INPUT_BATCH_REFRESH,
+    )
+    _patch_qwen_image_mask_once()
+    assert getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert getattr(
+        input_batch.InputBatch._refresh_static_fields,
+        _QWEN_INPUT_BATCH_REFRESH_PATCHED,
+        False,
+    )
+    return cls
+
+
+@pytest.mark.parametrize("inference", [False, True], ids=["grad", "inference"])
+def test_qwen_image_mask_once_caches_encoder_mask(
+    monkeypatch, qwen_mask_once, inference
+):
+    model, seen_masks = _make_dummy_qwen_image_transformer()
+
+    # Calling _patch_qwen_image_mask_once again is a no-op.
+    patched_fn = qwen_mask_once.forward
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
+    _patch_qwen_image_mask_once()
+    assert qwen_mask_once.forward is patched_fn
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
+
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    with torch.inference_mode(inference):
+        h = torch.randn(2, 8, 4)
+        e = torch.randn(2, 6, 4)
+        t = torch.tensor([500.0, 500.0])
+        pos_mask = torch.ones((2, 6), dtype=torch.bool)
+        neg_mask = torch.ones((2, 6), dtype=torch.bool)
+        partial_mask = torch.ones((2, 6), dtype=torch.bool)
+        partial_mask[1, 4:] = False
+
+        # 1. All-True positive & negative masks across 4 steps: .all() runs
+        # once per distinct mask tensor, blocks receive None.
+        for _ in range(4):
+            out_pos = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=pos_mask,
+                timestep=t,
+            ).sample
+            out_neg = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=neg_mask,
+                timestep=t,
+            ).sample
+        assert len(all_calls) == 2
+        assert all(enc_m is None and sp_m is None for enc_m, sp_m in seen_masks)
+
+        want_pos = _UPSTREAM_QWEN_IMAGE_FORWARD(
+            model,
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=pos_mask,
+            timestep=t,
+        ).sample
+        assert torch.equal(out_pos, want_pos)
+        assert torch.equal(out_neg, want_pos)
+
+        # 2. Partial-False mask across 4 steps: wrapper resolves it once (1
+        # call) and passes partial_mask through to upstream forward (which runs
+        # its own .all() once per step, 4 calls); blocks receive partial_mask.
+        all_calls.clear()
+        seen_masks.clear()
+        for _ in range(4):
+            out_partial = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=partial_mask,
+                timestep=t,
+            ).sample
+        assert len(all_calls) == 5
+        assert _resolve_qwen_encoder_mask(model, partial_mask) is partial_mask
+        assert len(all_calls) == 5
+        assert all(enc_m is partial_mask for enc_m, _ in seen_masks)
+
+        want_partial = _UPSTREAM_QWEN_IMAGE_FORWARD(
+            model,
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=partial_mask,
+            timestep=t,
+        ).sample
+        assert torch.equal(out_partial, want_partial)
+
+    if not inference:
+        # In-place mutation of pos_mask invalidates cache: wrapper recomputes
+        # once (1 call) and passes pos_mask through to upstream (3 calls).
+        all_calls.clear()
+        seen_masks.clear()
+        pos_mask[0, -1] = False
+        for _ in range(3):
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=pos_mask,
+                timestep=t,
+            )
+        assert len(all_calls) == 4
+        assert _resolve_qwen_encoder_mask(model, pos_mask) is pos_mask
+        assert len(all_calls) == 4
+        assert all(enc_m is pos_mask for enc_m, _ in seen_masks)
+
+
+def test_qwen_image_mask_once_inference_mode_cache_safety(monkeypatch, qwen_mask_once):
+    model, seen_masks = _make_dummy_qwen_image_transformer()
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.untyped_storage().data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    with torch.inference_mode():
+        h = torch.randn(2, 8, 4)
+        e = torch.randn(2, 4, 4)
+        t = torch.tensor([500.0, 500.0])
+
+        # Inference tensors raise on ._version and views have _base is None.
+        base = torch.tensor(
+            [[True, True, True, True, False, False]] * 2, dtype=torch.bool
+        )
+        assert base.is_inference()
+        with pytest.raises(RuntimeError, match="version"):
+            _ = base._version
+        assert base[:, :4]._base is None
+
+        # Fresh all-True views of the same layout hit without calling .all().
+        for _ in range(3):
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=base[:, :4],
+                timestep=t,
+            )
+        assert len(all_calls) == 1
+        assert all(enc_m is None for enc_m, _ in seen_masks)
+
+        # Another slice on the same storage (different storage_offset, contains
+        # False) misses the cache on view_a (+1 wrapper, +1 upstream) and hits
+        # the cache on view_b (+0 wrapper, +1 upstream), forwarding each
+        # caller's exact view object.
+        seen_masks.clear()
+        view_a = base[:, 2:6]
+        view_b = base[:, 2:6]
+        assert view_a is not view_b
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=view_a,
+            timestep=t,
+        )
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=view_b,
+            timestep=t,
+        )
+        assert len(all_calls) == 4
+        assert seen_masks[0][0] is view_a and seen_masks[2][0] is view_b
+
+        # Bounded LRU eviction across > maxsize temporary inference tensors:
+        # live entries hold strong tensor refs so their addresses cannot be
+        # reused while cached, and cache size stays bounded.
+        for i in range(_QWEN_ENCODER_MASK_CACHE_MAXSIZE + 4):
+            tmp = torch.ones((2, 4), dtype=torch.bool)
+            if i % 2 == 1:
+                tmp[0, -1] = False
+            seen_masks.clear()
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=tmp,
+                timestep=t,
+            )
+            want_mask = tmp if i % 2 == 1 else None
+            assert all(enc_m is want_mask for enc_m, _ in seen_masks)
+        assert len(model._tpu_encoder_mask_cache) == _QWEN_ENCODER_MASK_CACHE_MAXSIZE
+
+        # Explicit storage invalidation (resize_(0)) sets data_ptr to 0, so a
+        # freshly allocated mask cannot match the stale cache entry even if the
+        # allocator reuses the freed address.
+        resizable = torch.ones((2, 4), dtype=torch.bool)
+        all_calls.clear()
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=resizable,
+            timestep=t,
+        )
+        assert len(all_calls) == 1
+        old_ptr = resizable.untyped_storage().data_ptr()
+        resizable.untyped_storage().resize_(0)
+        cached_tensors = [entry[0] for entry in model._tpu_encoder_mask_cache.values()]
+        assert any(t is resizable for t in cached_tensors)
+        assert resizable.untyped_storage().data_ptr() == 0
+
+        orig_storage_data_ptr = qwen_image_patches._storage_data_ptr
+        fresh = torch.zeros(2, 4, dtype=torch.bool)
+        monkeypatch.setattr(
+            qwen_image_patches,
+            "_storage_data_ptr",
+            lambda tensor: old_ptr
+            if tensor is fresh
+            else orig_storage_data_ptr(tensor),
+        )
+        seen_masks.clear()
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=fresh,
+            timestep=t,
+        )
+        # 1 from resizable + 1 wrapper miss on fresh + 1 upstream on fresh.
+        assert len(all_calls) == 3
+        assert all(enc_m is fresh for enc_m, _ in seen_masks)
+
+
+def test_qwen_image_mask_once_wrapper_passes_resolved_mask_upstream(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    upstream_calls: list[dict[str, object]] = []
+    sentinel = object()
+
+    def _spy_upstream(
+        self,
+        hidden_states,
+        encoder_hidden_states=None,
+        encoder_hidden_states_mask=None,
+        timestep=None,
+        img_shapes=None,
+        txt_seq_lens=None,
+        guidance=None,
+        attention_kwargs=None,
+        additional_t_cond=None,
+        return_dict=True,
+    ):
+        upstream_calls.append(
+            {
+                "self": self,
+                "hidden_states": hidden_states,
+                "encoder_hidden_states": encoder_hidden_states,
+                "encoder_hidden_states_mask": encoder_hidden_states_mask,
+                "timestep": timestep,
+                "img_shapes": img_shapes,
+                "txt_seq_lens": txt_seq_lens,
+                "guidance": guidance,
+                "attention_kwargs": attention_kwargs,
+                "additional_t_cond": additional_t_cond,
+                "return_dict": return_dict,
+            }
+        )
+        return sentinel
+
+    monkeypatch.setattr(cls, "forward", _spy_upstream)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        _UPSTREAM_INPUT_BATCH_REFRESH,
+    )
+    _patch_qwen_image_mask_once()
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    model, _ = _make_dummy_qwen_image_transformer()
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 6, 4)
+    t = torch.tensor([500.0, 500.0])
+    guidance = torch.tensor([3.5, 3.5])
+    img_shapes = [(1, 2, 4)]
+    txt_seq_lens = [6]
+    attention_kwargs = {"scale": 1.0}
+    additional_t_cond = torch.zeros(2, 4)
+    all_true_mask = torch.ones((2, 6), dtype=torch.bool)
+    partial_mask = torch.ones((2, 6), dtype=torch.bool)
+    partial_mask[1, 4:] = False
+
+    # 1. All-True mask is resolved once and None is passed upstream; all other
+    # arguments and the return value are forwarded unchanged.
+    for _ in range(3):
+        out = model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=all_true_mask,
+            timestep=t,
+            img_shapes=img_shapes,
+            txt_seq_lens=txt_seq_lens,
+            guidance=guidance,
+            attention_kwargs=attention_kwargs,
+            additional_t_cond=additional_t_cond,
+            return_dict=False,
+        )
+        assert out is sentinel
+    assert len(all_calls) == 1
+    assert len(upstream_calls) == 3
+    for call in upstream_calls:
+        assert call["self"] is model
+        assert call["hidden_states"] is h
+        assert call["encoder_hidden_states"] is e
+        assert call["encoder_hidden_states_mask"] is None
+        assert call["timestep"] is t
+        assert call["img_shapes"] is img_shapes
+        assert call["txt_seq_lens"] is txt_seq_lens
+        assert call["guidance"] is guidance
+        assert call["attention_kwargs"] is attention_kwargs
+        assert call["additional_t_cond"] is additional_t_cond
+        assert call["return_dict"] is False
+
+    # 2. Partial mask is resolved once by the wrapper and passed through
+    # unchanged on every call.
+    upstream_calls.clear()
+    all_calls.clear()
+    for _ in range(3):
+        out = model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=partial_mask,
+            timestep=t,
+        )
+        assert out is sentinel
+    assert len(all_calls) == 1
+    assert len(upstream_calls) == 3
+    assert all(
+        call["encoder_hidden_states_mask"] is partial_mask for call in upstream_calls
+    )
+
+    # 3. None mask skips .all() and passes None upstream.
+    upstream_calls.clear()
+    all_calls.clear()
+    model.forward(
+        h,
+        encoder_hidden_states=e,
+        encoder_hidden_states_mask=None,
+        timestep=t,
+    )
+    assert all_calls == []
+    assert upstream_calls[0]["encoder_hidden_states_mask"] is None
+
+
+def test_qwen_image_mask_once_block0_pre_hook_registered_once(
+    monkeypatch, qwen_mask_once
+):
+    model, _ = _make_dummy_qwen_image_transformer()
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 6, 4)
+    t = torch.tensor([500.0, 500.0])
+
+    block0, block1 = model.transformer_blocks[0], model.transformer_blocks[1]
+    assert len(block0._forward_pre_hooks) == 0
+    assert len(block1._forward_pre_hooks) == 0
+
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+    assert len(block1._forward_pre_hooks) == 0
+    assert getattr(block0, _STEP_ENTRY_FLUSH_HOOK_REGISTERED, False) is True
+
+    # Running the patch a second time and invoking forward again must not stack
+    # another pre-hook on block 0.
+    _patch_qwen_image_mask_once()
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+    assert len(block1._forward_pre_hooks) == 0
+
+    # Even if the class forward is re-wrapped from upstream, the block-0 marker
+    # prevents duplicate registration on an existing model.
+    monkeypatch.setattr(qwen_mask_once, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    _patch_qwen_image_mask_once()
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+
+    # Missing or empty transformer_blocks skips hook registration without error.
+    qwen_image_patches._ensure_block0_step_entry_flush_hook(SimpleNamespace())
+    qwen_image_patches._ensure_block0_step_entry_flush_hook(
+        SimpleNamespace(transformer_blocks=None)
+    )
+    model_empty, _ = _make_dummy_qwen_image_transformer()
+    model_empty.transformer_blocks = torch.nn.ModuleList()
+    model_empty.forward(h, encoder_hidden_states=e, timestep=t)
+
+
+def test_qwen_image_mask_once_block0_pre_hook_flushes_tpu_tensors(
+    monkeypatch, qwen_mask_once
+):
+    model, _ = _make_dummy_qwen_image_transformer(
+        sp_size=4, mask_sp_padding=True, zero_cond_t=True
+    )
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=6,
+            sp_padding_size=2,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    sync_calls: list[tuple[list[torch.Tensor], bool]] = []
+
+    def _spy_sync(tensors, *, wait=True):
+        sync_calls.append((list(tensors), wait))
+
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", _spy_sync)
+
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 5, 4)
+    t = torch.tensor([250.0, 250.0])
+
+    # 1. CPU tensors: pre-hook is a no-op and synchronize_tensors is not called.
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(model.transformer_blocks[0]._forward_pre_hooks) == 1
+    assert sync_calls == []
+
+    # 2. TPU tensors end-to-end: pre-hook on block 0 flushes all step-entry
+    # tensors with wait=False exactly once per forward (not on block 1).
+    block0_kwargs: list[dict[str, object]] = []
+    orig_block0_forward = model.transformer_blocks[0].forward
+
+    def _capture_block0_forward(**kwargs):
+        block0_kwargs.append(kwargs)
+        return orig_block0_forward(**kwargs)
+
+    monkeypatch.setattr(model.transformer_blocks[0], "forward", _capture_block0_forward)
+    monkeypatch.setattr(
+        qwen_image_patches,
+        "_is_tpu_tensor",
+        lambda val: isinstance(val, torch.Tensor),
+    )
+
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(sync_calls) == 1
+    synced_tensors, wait = sync_calls[0]
+    assert wait is False
+    kw = block0_kwargs[0]
+    vid_freqs, txt_freqs = kw["image_rotary_emb"]
+    expected = [
+        kw["hidden_states"],
+        kw["encoder_hidden_states"],
+        kw["temb"],
+        vid_freqs,
+        txt_freqs,
+        kw["modulate_index"],
+        kw["hidden_states_mask"],
+    ]
+    assert all(isinstance(x, torch.Tensor) for x in expected)
+    assert len(synced_tensors) == len(expected)
+    assert all(got is want for got, want in zip(synced_tensors, expected))
+
+    # 3. Direct pre-hook checks: filters out CPU tensors and None, handles
+    # positional hidden_states and non-tuple image_rotary_emb, and is a no-op
+    # when hidden_states is not on TPU.
+    sync_calls.clear()
+    tpu_h = torch.randn(1, 4, 4)
+    cpu_e = torch.randn(1, 3, 4)
+    tpu_temb = torch.randn(1, 4)
+    tpu_vid = torch.randn(4, 4)
+    cpu_txt = torch.randn(3, 4)
+    tpu_sp_mask = torch.ones(1, 4, dtype=torch.bool)
+    tpu_ids = {id(tpu_h), id(tpu_temb), id(tpu_vid), id(tpu_sp_mask)}
+    monkeypatch.setattr(
+        qwen_image_patches,
+        "_is_tpu_tensor",
+        lambda val: isinstance(val, torch.Tensor) and id(val) in tpu_ids,
+    )
+
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (),
+        {
+            "hidden_states": tpu_h,
+            "encoder_hidden_states": cpu_e,
+            "temb": tpu_temb,
+            "image_rotary_emb": (tpu_vid, cpu_txt),
+            "modulate_index": None,
+            "hidden_states_mask": tpu_sp_mask,
+        },
+    )
+    assert len(sync_calls) == 1
+    assert sync_calls[0][1] is False
+    assert [id(x) for x in sync_calls[0][0]] == [
+        id(tpu_h),
+        id(tpu_temb),
+        id(tpu_vid),
+        id(tpu_sp_mask),
+    ]
+
+    sync_calls.clear()
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (tpu_h,),
+        {"image_rotary_emb": tpu_vid},
+    )
+    assert len(sync_calls) == 1
+    assert sync_calls[0][1] is False
+    assert [id(x) for x in sync_calls[0][0]] == [id(tpu_h), id(tpu_vid)]
+
+    sync_calls.clear()
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (),
+        {"hidden_states": cpu_e, "temb": tpu_temb},
+    )
+    assert sync_calls == []
+
+
+def test_qwen_image_mask_once_drift_guard(monkeypatch):
+    import inspect
+
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    warnings_logged: list[str] = []
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.qwen_image.logger.warning",
+        lambda msg, *args: warnings_logged.append(msg % args if args else msg),
+    )
+
+    # 1. Upstream forward matches expected signature.
+    assert (
+        tuple(inspect.signature(_UPSTREAM_QWEN_IMAGE_FORWARD).parameters)
+        == _QWEN_IMAGE_FORWARD_PARAMS
+    )
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    _patch_qwen_image_mask_once()
+    assert getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert warnings_logged == []
+
+    # 2. Signature drift logs a warning and leaves upstream forward in place.
+    def _drifted_sig(self, hidden_states, extra_arg=None):
+        return hidden_states
+
+    monkeypatch.setattr(cls, "forward", _drifted_sig)
+    _patch_qwen_image_mask_once()
+    assert cls.forward is _drifted_sig
+    assert not getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert len(warnings_logged) == 1
+    assert "signature drifted" in warnings_logged[0]
+
+
+def test_qwen_image_mask_once_invalidates_on_input_batch_refresh(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(qwen_image_patches, "_QWEN_MASK_EPOCH", 0)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        lambda self, s: self.prompt_embeds_mask[1, 4:].fill_(False),
+    )
+    orig_refresh = input_batch.InputBatch._refresh_static_fields
+    _patch_qwen_image_mask_once()
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
+    assert patched_refresh is not orig_refresh
+    assert getattr(patched_refresh, _QWEN_INPUT_BATCH_REFRESH_PATCHED, False)
+    # Applying the patch twice must not double-wrap _refresh_static_fields.
+    _patch_qwen_image_mask_once()
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.untyped_storage().data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    model, _ = _make_dummy_qwen_image_transformer()
+    with torch.inference_mode():
+        buf = torch.ones(2, 6, dtype=torch.bool)
+        assert buf.is_inference()
+        # key[0] must remain the storage data pointer; epoch is appended last.
+        key = qwen_image_patches._mask_cache_key(buf)
+        assert key[0] == qwen_image_patches._storage_data_ptr(buf)
+        assert key[-1] == qwen_image_patches._QWEN_MASK_EPOCH == 0
+
+        # 1. First resolve runs .all() and returns None for an all-True mask.
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 2. Second resolve at the same epoch hits the cache (no .all() sync).
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 3. Patched InputBatch._refresh_static_fields bumps the epoch and
+        # refills buf in place; the next resolve misses and returns buf.
+        batch = SimpleNamespace(prompt_embeds_mask=buf)
+        input_batch.InputBatch._refresh_static_fields(batch, [])
+        assert qwen_image_patches._QWEN_MASK_EPOCH == 1
+        assert not bool(orig_tensor_all(buf))
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 4. Subsequent resolve at the new epoch hits the cache again.
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 5. Must-fail control (documents the bug the fix prevents): running
+        # the same in-place refill under inference_mode without the epoch bump
+        # leaves the cache key unchanged and returns the stale None even though
+        # control_buf now has False padding entries.
+        control_model, _ = _make_dummy_qwen_image_transformer()
+        control_buf = torch.ones(2, 6, dtype=torch.bool)
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+        control_batch = SimpleNamespace(prompt_embeds_mask=control_buf)
+        orig_refresh(control_batch, [])
+        assert not bool(orig_tensor_all(control_buf))
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+
+
+def test_qwen_image_mask_once_missing_input_batch_raises(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch.InputBatch, "_refresh_static_fields")
+        with pytest.raises(RuntimeError, match="_refresh_static_fields"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch, "InputBatch")
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "vllm_omni.diffusion.worker.input_batch", None)
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+
 @pytest.mark.parametrize(
     "nbytes",
     [1, 1 << 20],
@@ -756,20 +1448,27 @@ def test_omni_tpu_patches_configuration():
 
 
 def test_startup_warmup_device_sync(monkeypatch):
-    # The startup warmup must be followed by a device sync so that its pending
-    # deferred TPU ops are not fused into the first request.
+    # The startup warmup must be followed by a device sync on every worker so
+    # that its pending deferred TPU ops are not fused into the first request.
     calls = []
 
-    monkeypatch.setattr(
-        torch.accelerator, "synchronize", lambda device=None: calls.append("sync")
-    )
+    class _FakeEngine:
+        def collective_rpc(self, method, *args, **kwargs):
+            calls.append(method)
+
     monkeypatch.setattr(
         DiffusionEngine, "run_startup_warmup", lambda self: calls.append("warmup")
     )
+    monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 8)
+    register_omni_general_plugins()
+    patched = DiffusionEngine.run_startup_warmup
+    assert getattr(patched, _WARMUP_SYNC_PATCHED, False)
+    register_omni_general_plugins()
     _patch_diffusion_startup_warmup_sync()
+    assert DiffusionEngine.run_startup_warmup is patched
 
-    DiffusionEngine.run_startup_warmup(object())
-    assert calls == ["warmup", "sync"]
+    DiffusionEngine.run_startup_warmup(_FakeEngine())
+    assert calls == ["warmup", "synchronize_device"]
 
 
 def _rms_norm(x, w, eps):
@@ -778,7 +1477,7 @@ def _rms_norm(x, w, eps):
     return (w.float() * out).to(x.dtype)
 
 
-def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim):
+def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
     # Semantics of the fused kernel: (T, 3C) in, repeated-pair tables.
     dim = qkv.shape[1] // 3
     swap = _pair_swap_matrix(head_dim, qkv.dtype, qkv.device)
@@ -786,20 +1485,26 @@ def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim):
     for j, w in ((0, wq), (1, wk)):
         y = _rms_norm(qkv[:, j * dim : (j + 1) * dim], w, eps)
         y = y.unflatten(1, (-1, head_dim))
-        out = y * cos[:, None] + (y @ swap) * sin[:, None]
-        outs.append(out.flatten(1))
+        out = (
+            y.float() * cos[:, None].float() + (y @ swap).float() * sin[:, None].float()
+        )
+        if j == 0 and q_scale != 1.0:
+            out = out * q_scale
+        outs.append(out.to(qkv.dtype).flatten(1))
     return tuple(outs)
 
 
-def _make_wan_self_attention(dim=64, heads=2, head_dim=128) -> WanSelfAttention:
+def _make_wan_self_attention(
+    dim=64, heads=2, head_dim=128, dtype: torch.dtype = torch.float32
+) -> WanSelfAttention:
     attn = object.__new__(WanSelfAttention)
     torch.nn.Module.__init__(attn)
     attn.num_heads = attn.num_kv_heads = heads
     attn.head_dim = head_dim
-    qkv = torch.nn.Linear(dim, 3 * heads * head_dim)
+    qkv = torch.nn.Linear(dim, 3 * heads * head_dim).to(dtype)
     attn.to_qkv = lambda x: (qkv(x), None)
-    attn.norm_q = RMSNorm(heads * head_dim)
-    attn.norm_k = RMSNorm(heads * head_dim)
+    attn.norm_q = RMSNorm(heads * head_dim).to(dtype)
+    attn.norm_k = RMSNorm(heads * head_dim).to(dtype)
     with torch.no_grad():
         attn.norm_q.weight.uniform_(0.5, 1.5)
         attn.norm_k.weight.uniform_(0.5, 1.5)
@@ -824,6 +1529,246 @@ def test_wan_self_attention_fused_matches_native(monkeypatch):
     out = wan_self_attention_fused(attn, x, (cos, sin))
     want = WanSelfAttention._tpu_orig_forward(attn, x, (cos, sin))
     torch.testing.assert_close(out, want)
+
+
+def test_wan_self_attention_fused_prescales_q_for_tpu_flash(monkeypatch):
+    # When backed by unmasked, non-causal TpuFlashAttentionImpl without ring
+    # attention or an attention schedule, wan_self_attention_fused passes
+    # softmax_scale * log2(e) as q_scale to qk_norm_rope (leaving norm_q.weight
+    # untouched), signals Q_PRESCALED_LOG2_KEY to TpuFlashAttentionImpl, and
+    # cleans up the flag after the attention call.
+    torch.manual_seed(0)
+    attn = _make_wan_self_attention(dtype=torch.bfloat16)
+    scale = 1.0 / (attn.head_dim**0.5)
+    recorded: dict[str, object] = {}
+
+    def _capture_qk(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
+        recorded["wq"] = wq
+        recorded["q_scale"] = q_scale
+        return _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale)
+
+    def _sdpa_op(q, k, v, eff_scale):
+        recorded["eff_scale"] = eff_scale
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=eff_scale
+        ).transpose(1, 2)
+
+    impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = False
+    impl.softmax_scale = scale
+    impl._op = _sdpa_op
+
+    class _AttnWrapper:
+        attention = impl
+        use_ring = False
+        _schedule_configured = False
+
+        def is_paged_kv_active(self) -> bool:
+            return False
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            recorded["flag_during_call"] = attn_metadata.extra.get(Q_PRESCALED_LOG2_KEY)
+            return impl.forward(q, k, v, attn_metadata)
+
+    attn.attn = _AttnWrapper()
+    meta = AttentionMetadata(attn_mask=None, extra={})
+    x = torch.randn(1, 4, 64, dtype=torch.bfloat16)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _capture_qk)
+
+    out = wan_self_attention_fused(attn, x, (cos, sin), meta)
+
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == float(scale) * LOG2_E
+    assert recorded["flag_during_call"] is True
+    assert recorded["eff_scale"] == 1.0 / LOG2_E
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+    # Same module with _schedule_configured=True takes the unscaled path; the
+    # outputs match within bf16 rounding.
+    recorded.clear()
+    attn.attn._schedule_configured = True
+    ref_out = wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == 1.0
+    assert recorded["flag_during_call"] is None
+    assert recorded["eff_scale"] == scale
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "causal",
+        "use_ring",
+        "schedule_configured",
+        "paged_kv",
+        "mixfusion_plan",
+        "attn_mask",
+        "metadata_none",
+        "extra_none",
+        "softmax_scale_none",
+        "non_flash_impl",
+        "flash_subclass",
+        "float32_input",
+        "prescale_disabled",
+    ],
+)
+def test_wan_self_attention_fused_does_not_prescale(monkeypatch, reason):
+    if reason == "prescale_disabled":
+        monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", False)
+    torch.manual_seed(0)
+    dtype = torch.float32 if reason == "float32_input" else torch.bfloat16
+    attn = _make_wan_self_attention(dtype=dtype)
+    scale = 1.0 / (attn.head_dim**0.5)
+    recorded: dict[str, object] = {}
+
+    def _capture_qk(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
+        recorded["wq"] = wq
+        recorded["q_scale"] = q_scale
+        return _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale)
+
+    class _FlashSubclass(TpuFlashAttentionImpl):
+        pass
+
+    if reason == "non_flash_impl":
+        impl = TpuSDPAImpl.__new__(TpuSDPAImpl)
+    elif reason == "flash_subclass":
+        impl = _FlashSubclass.__new__(_FlashSubclass)
+    else:
+        impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = reason == "causal"
+    impl.softmax_scale = None if reason == "softmax_scale_none" else scale
+
+    class _AttnWrapper:
+        attention = impl
+        use_ring = reason == "use_ring"
+        _schedule_configured = reason == "schedule_configured"
+
+        def is_paged_kv_active(self) -> bool:
+            return reason == "paged_kv"
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            extra = (
+                getattr(attn_metadata, "extra", None)
+                if attn_metadata is not None
+                else None
+            )
+            recorded["flag_during_call"] = (
+                extra.get(Q_PRESCALED_LOG2_KEY) if isinstance(extra, dict) else None
+            )
+            return q
+
+    attn.attn = _AttnWrapper()
+    if reason == "metadata_none":
+        meta = None
+    elif reason == "attn_mask":
+        meta = AttentionMetadata(attn_mask=torch.ones(1, 4, dtype=torch.bool), extra={})
+    elif reason == "extra_none":
+        meta = AttentionMetadata(attn_mask=None, extra=None)
+    elif reason == "mixfusion_plan":
+        meta = AttentionMetadata(attn_mask=None, extra={"mixfusion_plan": object()})
+    else:
+        meta = AttentionMetadata(attn_mask=None, extra={})
+
+    x = torch.randn(1, 4, 64, dtype=dtype)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=dtype)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=dtype)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _capture_qk)
+
+    wan_self_attention_fused(attn, x, (cos, sin), meta)
+
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == 1.0
+    assert recorded["flag_during_call"] is None
+    if meta is not None and isinstance(meta.extra, dict):
+        assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+
+def test_wan_self_attention_fused_clears_flag_when_attention_raises(monkeypatch):
+    torch.manual_seed(0)
+    attn = _make_wan_self_attention(dtype=torch.bfloat16)
+    impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = False
+    impl.softmax_scale = 1.0 / (attn.head_dim**0.5)
+
+    seen_in_attn: list[object] = []
+
+    class _RaisingAttnWrapper:
+        attention = impl
+        use_ring = False
+        _schedule_configured = False
+
+        def is_paged_kv_active(self) -> bool:
+            return False
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            seen_in_attn.append(attn_metadata.extra.get(Q_PRESCALED_LOG2_KEY))
+            raise RuntimeError("attention failed")
+
+    attn.attn = _RaisingAttnWrapper()
+    meta = AttentionMetadata(attn_mask=None, extra={})
+    x = torch.randn(1, 4, 64, dtype=torch.bfloat16)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _reference_qk_norm_rope)
+
+    with pytest.raises(RuntimeError, match="attention failed"):
+        wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert seen_in_attn == [True]
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+    # If the q/k op raises before the attention call, the flag is never set.
+    seen_in_qk: list[bool] = []
+
+    def _raising_qk(*args):
+        seen_in_qk.append(Q_PRESCALED_LOG2_KEY in meta.extra)
+        raise RuntimeError("qk op failed")
+
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _raising_qk)
+    with pytest.raises(RuntimeError, match="qk op failed"):
+        wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert seen_in_qk == [False]
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["_schedule_configured", "is_paged_kv_active", "MIXFUSION_PLAN_KEY"],
+)
+def test_wan_fused_patch_disables_prescale_on_attention_drift(monkeypatch, missing):
+    monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", True)
+    mock_warn = MagicMock()
+    monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.warning", mock_warn)
+    orig_mixfusion_key = attn_layer.MIXFUSION_PLAN_KEY
+    with (
+        restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")),
+        restore_class_attrs(Attention, ("_schedule_configured", "is_paged_kv_active")),
+        patch.object(
+            attn_layer,
+            "MIXFUSION_PLAN_KEY",
+            "changed_key" if missing == "MIXFUSION_PLAN_KEY" else orig_mixfusion_key,
+        ),
+    ):
+        WanSelfAttention.forward = _UPSTREAM_WAN_SELF_ATTN_FORWARD
+        if hasattr(WanSelfAttention, "_tpu_orig_forward"):
+            delattr(WanSelfAttention, "_tpu_orig_forward")
+        if missing != "MIXFUSION_PLAN_KEY":
+            delattr(Attention, missing)
+
+        _patch_wan_fused_qk_norm_rope()
+
+        assert omni_rope._Q_PRESCALE_ENABLED is False
+        mock_warn.assert_called_once()
+        assert "Disabling Wan q pre-scale" in mock_warn.call_args.args[0]
+        assert WanSelfAttention.forward is not _UPSTREAM_WAN_SELF_ATTN_FORWARD
+        assert WanSelfAttention._tpu_orig_forward is _UPSTREAM_WAN_SELF_ATTN_FORWARD
+
+    # Restoring upstream attributes re-enables q pre-scale on a fresh patch call.
+    with restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")):
+        _patch_wan_fused_qk_norm_rope()
+        assert omni_rope._Q_PRESCALE_ENABLED is True
 
 
 def test_can_fuse_qk_norm_rope():
@@ -851,18 +1796,19 @@ def test_wan_self_attention_patch_falls_back_on_f32():
 
 
 def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
-    # Upstream AttentionImpl.forward raises on out-of-tree platforms; after
-    # the patch, sdpa_fallback (a plain SDPAImpl) runs PyTorch SDPA.
-    monkeypatch.setattr(SDPAImpl, "forward", _UPSTREAM_SDPA_FORWARD)
+    # vLLM-Omni's AttentionImpl.forward sends out-of-tree platforms to
+    # SDPAImpl.forward_oot; the patch swaps in TpuSDPAImpl's MATH-pinned body
+    # there and leaves the upstream dispatcher alone.
+    monkeypatch.setattr(SDPAImpl, "forward_oot", _UPSTREAM_SDPA_FORWARD_OOT)
     fallback = SDPAImpl(num_heads=2, head_size=8, softmax_scale=0.3)
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 5, 2, 8) for _ in range(3))
-    with pytest.raises(NotImplementedError):
-        fallback.forward(q, k, v)
+    assert SDPAImpl.forward_oot is not TpuSDPAImpl.forward
 
     _patch_sdpa_fallback_dispatch()
-    assert getattr(SDPAImpl.forward, _SDPA_FALLBACK_PATCHED, False)
-    assert SDPAImpl.forward is TpuSDPAImpl.forward
+    assert getattr(SDPAImpl.forward_oot, _SDPA_FALLBACK_PATCHED, False)
+    assert SDPAImpl.forward_oot is TpuSDPAImpl.forward
+    assert SDPAImpl.forward is _UPSTREAM_SDPA_FORWARD
 
     keep = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
     for mask in (None, keep.bool(), keep.float()):
@@ -872,7 +1818,7 @@ def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
             scores = scores.masked_fill(~keep.bool()[:, None, None, :], -torch.inf)
         want = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), v.double())
         torch.testing.assert_close(
-            fallback.forward(q, k, v, meta), want.float(), rtol=1e-5, atol=1e-5
+            fallback.forward_oot(q, k, v, meta), want.float(), rtol=1e-5, atol=1e-5
         )
 
     # Installing again returns at the flag check, before the info log.
@@ -880,80 +1826,7 @@ def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
     monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.info", infos.append)
     _patch_sdpa_fallback_dispatch()
     assert infos == []
-    assert SDPAImpl.forward is TpuSDPAImpl.forward
-
-
-def _assert_conv_close(out: torch.Tensor, ref: torch.Tensor) -> None:
-    # A 128-channel conv reduces in a different order than a 3-channel one, so
-    # the two agree to fp32 rounding (which scales with the output), not bit
-    # for bit.
-    scale = ref.abs().max().item()
-    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5 * scale)
-
-
-@pytest.mark.parametrize("out_channels", [3, 12])
-@pytest.mark.parametrize("cached_frames", [None, 1, 2])
-@pytest.mark.parametrize("frames", [2, 3])
-def test_wan_vae_conv_out_lane_padding(
-    monkeypatch, out_channels, cached_frames, frames
-):
-    monkeypatch.setattr(WanCausalConv3d, "_conv_forward", _UPSTREAM_WAN_CONV_FORWARD)
-    torch.manual_seed(0)
-    conv = WanCausalConv3d(96, out_channels, kernel_size=3, padding=1)
-    x = torch.randn(1, 96, frames, 8, 8)
-    cache_x = None
-    if cached_frames is not None:
-        # The decoder passes the last frames of the previous chunk.
-        cache_x = torch.randn(1, 96, cached_frames, 8, 8)
-    with torch.no_grad():
-        ref = conv(x, cache_x=cache_x)
-
-    _patch_wan_vae_conv_out_lane_padding()
-    assert getattr(WanCausalConv3d._conv_forward, _CONV_OUT_LANE_PADDING_PATCHED)
-    with torch.no_grad():
-        out = conv(x, cache_x=cache_x)
-
-    assert out.shape == ref.shape
-    if out_channels == 3:
-        _assert_conv_close(out, ref)
-        assert conv._tpu_padded_weight.shape[0] == 128
-    else:
-        # Other convs (Wan 2.2's 12-channel conv_out included) run unchanged.
-        torch.testing.assert_close(out, ref, rtol=0, atol=0)
-        assert "_tpu_padded_weight" not in vars(conv)
-
-
-def test_wan_vae_conv_out_lane_padding_weight_cache(monkeypatch):
-    monkeypatch.setattr(WanCausalConv3d, "_conv_forward", _UPSTREAM_WAN_CONV_FORWARD)
-    _patch_wan_vae_conv_out_lane_padding()
-    patched = WanCausalConv3d._conv_forward
-    assert patched is not _UPSTREAM_WAN_CONV_FORWARD
-
-    # Installing again returns at the flag check, before the info log.
-    infos = []
-    monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.info", infos.append)
-    _patch_wan_vae_conv_out_lane_padding()
-    assert infos == []
-    assert WanCausalConv3d._conv_forward is patched
-
-    conv = WanCausalConv3d(96, 3, kernel_size=3, padding=1)
-    x = torch.randn(1, 96, 2, 8, 8)
-    with torch.no_grad():
-        conv(x)
-        # The padded weight is built once per weight tensor, not per call ...
-        first = conv._tpu_padded_weight
-        conv(x)
-        assert conv._tpu_padded_weight is first
-
-        # ... and rebuilt when the weight changes.
-        conv.weight = torch.nn.Parameter(torch.randn_like(conv.weight))
-        out = conv(x)
-        assert conv._tpu_padded_weight is not first
-        # Upstream's causal padding of a cache-free call, then the plain conv.
-        ref = torch.nn.functional.conv3d(
-            torch.nn.functional.pad(x, conv._padding), conv.weight, conv.bias
-        )
-        _assert_conv_close(out, ref)
+    assert SDPAImpl.forward_oot is TpuSDPAImpl.forward
 
 
 @pytest.fixture
@@ -1309,6 +2182,551 @@ def test_supports_talker_mtp_graph_capture_disabled():
     assert OmniTpuPlatform().supports_talker_mtp_graph_capture() is False
 
 
+def test_set_and_unset_device_control_env_var_single_chip(monkeypatch):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("TPU_RUNTIME_METRICS_PORTS", "8431,8432")
+    monkeypatch.setenv("ALLOW_MULTIPLE_LIBTPU_LOAD", "0")
+    monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", "4")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:29501")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2x1x1")
+    monkeypatch.setenv("TORCH_TPU_XPROF_SESSION_ID", "session-parent")
+
+    OmniTpuPlatform.set_device_control_env_var("2")
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "2"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "2"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8433"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    for cleared in (
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+        "WORLD_SIZE",
+        "RANK",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+    ):
+        assert cleared not in os.environ
+
+    # Integer chip IDs work identically without overwriting _saved_spawn_env.
+    OmniTpuPlatform.set_device_control_env_var(3)
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "3"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "3"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8434"
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431,8432"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "0"
+    assert os.environ["DEBUG_TPU_LOCAL_RANK_OFFSET"] == "4"
+    assert os.environ["WORLD_SIZE"] == "2"
+    assert os.environ["RANK"] == "1"
+    assert os.environ["LOCAL_RANK"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "2"
+    assert os.environ["MASTER_ADDR"] == "127.0.0.1"
+    assert os.environ["MASTER_PORT"] == "29500"
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:29501"
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "2x1x1"
+    assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session-parent"
+
+    # A second unset call is idempotent and preserves restored outer env vars.
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431,8432"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "0"
+
+
+def test_unset_device_control_env_var_restores_parent_visible_chips(monkeypatch):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "4,5,6,7")
+
+    OmniTpuPlatform.set_device_control_env_var("0")
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0"
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "4,5,6,7"
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_set_device_control_env_var_multi_chip_and_empty(monkeypatch):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    for key in (
+        "TPU_VISIBLE_CHIPS",
+        "TPU_VISIBLE_DEVICES",
+        "TPU_RUNTIME_METRICS_PORTS",
+        "ALLOW_MULTIPLE_LIBTPU_LOAD",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+        "WORLD_SIZE",
+        "RANK",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+        "TORCH_TPU_XPROF_SESSION_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+
+    # Contiguous multi-chip slice uses DEBUG_TPU_LOCAL_RANK_OFFSET and never
+    # sets TPU_VISIBLE_DEVICES to a comma-separated list.
+    OmniTpuPlatform.set_device_control_env_var("4, 5, 6, 7")
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "4,5,6,7"
+    assert "TPU_VISIBLE_DEVICES" not in os.environ
+    assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8435,8436,8437,8438"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert os.environ["DEBUG_TPU_LOCAL_RANK_OFFSET"] == "4"
+    assert prepared_world_sizes == [4]
+
+    # Empty / None clears active chips and any inherited distributed bootstrap
+    # vars without running multi-host bootstrap.
+    os.environ["WORLD_SIZE"] = "4"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = "localhost:29501"
+    os.environ["TORCH_TPU_TOPOLOGY"] = "2x2x1"
+    for empty_val in ("", "   ", None):
+        OmniTpuPlatform.set_device_control_env_var(empty_val)
+        assert "TPU_VISIBLE_CHIPS" not in os.environ
+        assert "TPU_VISIBLE_DEVICES" not in os.environ
+        assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+        assert "DEBUG_TPU_LOCAL_RANK_OFFSET" not in os.environ
+        assert "WORLD_SIZE" not in os.environ
+        assert "MASTER_ADDR" not in os.environ
+        assert "MASTER_PORT" not in os.environ
+        assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+        assert "TORCH_TPU_TOPOLOGY" not in os.environ
+    assert prepared_world_sizes == [4]
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    for key in (
+        "TPU_VISIBLE_CHIPS",
+        "TPU_VISIBLE_DEVICES",
+        "TPU_RUNTIME_METRICS_PORTS",
+        "ALLOW_MULTIPLE_LIBTPU_LOAD",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+    ):
+        assert key not in os.environ
+
+
+@pytest.mark.parametrize(
+    "bad_devices",
+    [
+        "abc",
+        "-1",
+        "0,",
+        ",1",
+        "1,,2",
+        "1,1",
+        "0,2",
+        "3,2",
+        "1,2",
+        "2,3,4,5",
+        True,
+        False,
+    ],
+)
+def test_set_device_control_env_var_invalid_inputs_atomic(monkeypatch, bad_devices):
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    with pytest.raises(ValueError, match="Invalid TPU visible devices specification"):
+        OmniTpuPlatform.set_device_control_env_var(bad_devices)
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+    # The snapshot stays until the caller's closing call, which clears it.
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert OmniTpuPlatform._saved_spawn_env is None
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+
+@pytest.mark.parametrize("bad_devices", ["4", 5, "4,5"])
+def test_set_device_control_env_var_rejects_chips_not_on_host(monkeypatch, bad_devices):
+    # A 4-chip v7x host has PjRt devices 0-7 but only chips 0-3.
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 4))
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    with pytest.raises(ValueError, match="do not exist on this host"):
+        OmniTpuPlatform.set_device_control_env_var(bad_devices)
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+    OmniTpuPlatform.unset_device_control_env_var()
+    assert OmniTpuPlatform._saved_spawn_env is None
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+
+
+def test_scoped_spawn_device_env_roundtrip(monkeypatch):
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
+    monkeypatch.setenv("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+
+    lock = threading.Lock()
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", lock, stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8432"
+        assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    # Also check restoration when TPU_VISIBLE_CHIPS was pre-set in parent
+    # (both multi-chip and same-chip cases): scoped_spawn_device_env's finally
+    # calls set_device_control_env_var(previous_visible_devices), which must
+    # restore the exact pre-spawn parent state without running multi-chip PjRt
+    # bootstrap in the parent orchestrator or leaving _saved_spawn_env dirty.
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,1")
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", lock, stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8432"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0,1"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert "DEBUG_TPU_LOCAL_RANK_OFFSET" not in os.environ
+    assert prepared_world_sizes == []
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    # Same-chip case: parent TPU_VISIBLE_CHIPS="0" and stage_visible_devices="0".
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0")
+    with stage_engine_startup.scoped_spawn_device_env(
+        "0", lock, stage_id=0, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "0"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+        assert os.environ["TPU_RUNTIME_METRICS_PORTS"] == "8431"
+        assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_scoped_spawn_device_env_restores_parent_value_that_fails_validation(
+    monkeypatch,
+):
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
+    monkeypatch.delenv("TPU_RUNTIME_METRICS_PORTS", raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
+    # A non-contiguous parent value is legal for the user to set, but a stage
+    # spec like this is rejected by _parse_visible_chip_ids.
+    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,2")
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        "1", threading.Lock(), stage_id=1, replica_id=0
+    ):
+        assert os.environ["TPU_VISIBLE_CHIPS"] == "1"
+        assert os.environ["TPU_VISIBLE_DEVICES"] == "1"
+
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "0,2"
+    assert os.environ["TPU_VISIBLE_DEVICES"] == "0"
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_scoped_spawn_device_env_failed_pin_keeps_parent_env(monkeypatch):
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+    parent_env = {
+        "TPU_VISIBLE_CHIPS": "0,1,2,3,4,5,6,7",
+        "MASTER_PORT": "29500",
+        "WORLD_SIZE": "8",
+    }
+    for key, value in parent_env.items():
+        monkeypatch.setenv(key, value)
+    for key in (
+        "ALLOW_MULTIPLE_LIBTPU_LOAD",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+        "TPU_RUNTIME_METRICS_PORTS",
+        "TPU_VISIBLE_DEVICES",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # "1,2" is rejected as a stage spec. scoped_spawn_device_env's finally then
+    # passes the parent's value, which is a valid stage spec, so it must be
+    # read as a restore and not pinned as a stage.
+    with (
+        pytest.raises(ValueError, match="must start at a multiple of 2"),
+        stage_engine_startup.scoped_spawn_device_env(
+            "1,2", threading.Lock(), stage_id=1, replica_id=0
+        ),
+    ):
+        pass
+
+    for key, value in parent_env.items():
+        assert os.environ[key] == value
+    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in os.environ
+    assert "DEBUG_TPU_LOCAL_RANK_OFFSET" not in os.environ
+    assert "TPU_RUNTIME_METRICS_PORTS" not in os.environ
+    assert "TPU_VISIBLE_DEVICES" not in os.environ
+    assert prepared_world_sizes == []
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+
+def test_multi_chip_pin_runs_bootstrap_without_visible_chips(monkeypatch):
+    # With no chips, the bootstrap must run (and fail loudly in
+    # _get_tpu_topology) instead of spawning a stage with no MASTER_PORT.
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 0))
+    prepared_world_sizes: list[int] = []
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        classmethod(lambda cls, ws: prepared_world_sizes.append(ws)),
+    )
+    try:
+        OmniTpuPlatform.set_device_control_env_var("2,3")
+        assert prepared_world_sizes == [2]
+    finally:
+        OmniTpuPlatform.unset_device_control_env_var()
+
+
+def _find_free_tpu_chips(num_chips: int, needed: int = 2) -> list[str]:
+    """Return unheld TPU chip IDs, preferring non-zero chips first."""
+    from tests.tpu_release import tpu_device_owners
+
+    owners = tpu_device_owners()
+    candidates = [*range(1, num_chips), 0]
+    free: list[str] = []
+    for chip_id in candidates:
+        vfio_path = f"/dev/vfio/{chip_id}"
+        accel_path = f"/dev/accel{chip_id}"
+        if os.path.exists(vfio_path):
+            try:
+                fd = os.open(vfio_path, os.O_RDWR)
+            except OSError:
+                continue
+            os.close(fd)
+        elif accel_path in owners:
+            continue
+        free.append(str(chip_id))
+        if len(free) == needed:
+            break
+    return free
+
+
+def _tpu_stage_probe_worker(barrier, result_queue, stage_id: int) -> None:
+    import os
+
+    import torch
+    import torch_tpu  # noqa: F401
+
+    if barrier is not None:
+        barrier.wait(timeout=60)
+    x = torch.full((4,), float(stage_id + 1), device=torch.device("tpu"))
+    y = (x * 2.0).cpu().tolist()
+    torch.accelerator.synchronize()
+    if barrier is not None:
+        barrier.wait(timeout=60)
+    result_queue.put(
+        (
+            stage_id,
+            os.environ.get("TPU_VISIBLE_CHIPS"),
+            os.environ.get("TPU_VISIBLE_DEVICES"),
+            os.environ.get("TPU_RUNTIME_METRICS_PORTS"),
+            os.environ.get("ALLOW_MULTIPLE_LIBTPU_LOAD"),
+            y,
+        )
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.tpu_test
+def test_tpu_single_stage_subprocess_chip_pinning(monkeypatch):
+    import multiprocessing as mp
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    num_chips = OmniTpuPlatform.device_count()
+    if num_chips < 1:
+        pytest.fail("tpu_test lane has no TPU chip")
+
+    free_chips = _find_free_tpu_chips(num_chips, needed=1)
+    if not free_chips:
+        pytest.fail(f"No free TPU chip on {num_chips}-chip tpu_test host")
+    chip_0 = free_chips[0]
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    lock = threading.Lock()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_0, lock, stage_id=0, replica_id=0
+    ):
+        proc = ctx.Process(target=_tpu_stage_probe_worker, args=(None, result_queue, 0))
+        proc.start()
+
+    assert "TPU_VISIBLE_CHIPS" not in os.environ
+    assert OmniTpuPlatform._saved_spawn_env is None
+
+    proc.join(timeout=120)
+    assert proc.exitcode == 0, f"Stage child failed with exitcode {proc.exitcode}"
+
+    stage_id, chips, vis_dev, metrics_ports, multi_load, vals = result_queue.get(
+        timeout=10
+    )
+    assert (stage_id, chips, vis_dev, metrics_ports, multi_load, vals) == (
+        0,
+        chip_0,
+        chip_0,
+        str(8431 + int(chip_0)),
+        "1",
+        [2.0, 2.0, 2.0, 2.0],
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.tpu_test
+def test_tpu_two_stage_concurrent_subprocess_chip_isolation(monkeypatch):
+    import multiprocessing as mp
+    import threading
+
+    from vllm_omni.engine import stage_engine_startup
+
+    num_chips = OmniTpuPlatform.device_count()
+    if num_chips < 2:
+        pytest.fail(f"multichip lane has {num_chips} TPU chip(s), needs 2")
+
+    free_chips = _find_free_tpu_chips(num_chips, needed=2)
+    if len(free_chips) < 2:
+        pytest.fail(
+            f"Needs 2 free TPU chips on {num_chips}-chip host, found {free_chips}"
+        )
+    chip_a, chip_b = free_chips[0], free_chips[1]
+
+    platform = OmniTpuPlatform()
+    monkeypatch.setattr(stage_engine_startup, "current_omni_platform", platform)
+    monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    result_queue = ctx.Queue()
+    lock = threading.Lock()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_a, lock, stage_id=0, replica_id=0
+    ):
+        proc_a = ctx.Process(
+            target=_tpu_stage_probe_worker, args=(barrier, result_queue, 0)
+        )
+        proc_a.start()
+
+    with stage_engine_startup.scoped_spawn_device_env(
+        chip_b, lock, stage_id=1, replica_id=0
+    ):
+        proc_b = ctx.Process(
+            target=_tpu_stage_probe_worker, args=(barrier, result_queue, 1)
+        )
+        proc_b.start()
+
+    proc_a.join(timeout=120)
+    proc_b.join(timeout=120)
+    assert proc_a.exitcode == 0, f"Stage 0 child failed with exitcode {proc_a.exitcode}"
+    assert proc_b.exitcode == 0, f"Stage 1 child failed with exitcode {proc_b.exitcode}"
+
+    results = {
+        stage_id: (chips, vis_dev, metrics_ports, multi_load, vals)
+        for stage_id, chips, vis_dev, metrics_ports, multi_load, vals in (
+            result_queue.get(timeout=10),
+            result_queue.get(timeout=10),
+        )
+    }
+    assert results[0] == (
+        chip_a,
+        chip_a,
+        str(8431 + int(chip_a)),
+        "1",
+        [2.0, 2.0, 2.0, 2.0],
+    )
+    assert results[1] == (
+        chip_b,
+        chip_b,
+        str(8431 + int(chip_b)),
+        "1",
+        [4.0, 4.0, 4.0, 4.0],
+    )
+
+
 def test_wan_vae_halo_allgather_patch(monkeypatch):
     from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
 
@@ -1329,12 +2747,6 @@ def test_wan_vae_halo_allgather_patch(monkeypatch):
         wan_spatial_shard, "_tpu_orig_all_gather_along_dim", raising=False
     )
 
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "0")
-    _patch_wan_vae_halo_allgather()
-    assert wan_spatial_shard._halo_exchange_p2p is orig_fn
-    assert not hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
-
-    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", raising=False)
     # Only the patch under test; monkeypatch restores both module attributes.
     _patch_wan_vae_halo_allgather()
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
@@ -1344,6 +2756,82 @@ def test_wan_vae_halo_allgather_patch(monkeypatch):
     _patch_wan_vae_halo_allgather()
     assert wan_spatial_shard._halo_exchange_p2p is patched
     assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
+
+
+def test_wan_vae_multichip_patches_applied(monkeypatch):
+    from vllm_omni.diffusion.distributed.autoencoders import (
+        autoencoder_kl_wan,
+        distributed_vae_executor,
+        wan_spatial_shard,
+    )
+
+    executor_cls = distributed_vae_executor.DistributedVaeExecutor
+    vae_cls = autoencoder_kl_wan.DistributedAutoencoderKLWan
+
+    orig_halo = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_halo_exchange_p2p",
+        wan_spatial_shard._halo_exchange_p2p,
+    )
+    orig_ag = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_all_gather_along_dim",
+        wan_spatial_shard.all_gather_along_dim,
+    )
+    orig_compute = getattr(
+        executor_cls,
+        "_tpu_orig_compute_global_padding_shape",
+        executor_cls._compute_global_padding_shape,
+    )
+    orig_gather = getattr(
+        executor_cls,
+        "_tpu_orig_gather_tensors",
+        executor_cls.gather_tensors,
+    )
+    orig_sync = getattr(
+        executor_cls,
+        "_tpu_orig_sync_final_result",
+        executor_cls._sync_final_result,
+    )
+    orig_encode = getattr(vae_cls, "_tpu_orig_encode", vae_cls._encode)
+    orig_tiled_encode = vae_cls.tiled_encode
+
+    def _clear_attr(target, name):
+        monkeypatch.setattr(target, name, None, raising=False)
+        monkeypatch.delattr(target, name)
+
+    monkeypatch.setattr(wan_spatial_shard, "_halo_exchange_p2p", orig_halo)
+    monkeypatch.setattr(wan_spatial_shard, "all_gather_along_dim", orig_ag)
+    _clear_attr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
+    _clear_attr(wan_spatial_shard, "_tpu_orig_all_gather_along_dim")
+
+    monkeypatch.setattr(executor_cls, "_compute_global_padding_shape", orig_compute)
+    monkeypatch.setattr(executor_cls, "gather_tensors", orig_gather)
+    monkeypatch.setattr(executor_cls, "_sync_final_result", orig_sync)
+    _clear_attr(executor_cls, "_tpu_orig_compute_global_padding_shape")
+    _clear_attr(executor_cls, "_tpu_orig_gather_tensors")
+    _clear_attr(executor_cls, "_tpu_orig_sync_final_result")
+
+    monkeypatch.setattr(vae_cls, "_encode", orig_encode)
+    _clear_attr(vae_cls, "_tpu_orig_encode")
+
+    apply_wan_vae_multichip_patches()
+
+    assert wan_spatial_shard._halo_exchange_p2p is not orig_halo
+    assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_halo
+    assert wan_spatial_shard.all_gather_along_dim is not orig_ag
+    assert wan_spatial_shard._tpu_orig_all_gather_along_dim is orig_ag
+
+    assert executor_cls._compute_global_padding_shape is not orig_compute
+    assert executor_cls._tpu_orig_compute_global_padding_shape is orig_compute
+    assert executor_cls.gather_tensors is not orig_gather
+    assert executor_cls._tpu_orig_gather_tensors is orig_gather
+    assert executor_cls._sync_final_result is not orig_sync
+    assert executor_cls._tpu_orig_sync_final_result is orig_sync
+
+    assert vae_cls._encode is not orig_encode
+    assert vae_cls._tpu_orig_encode is orig_encode
+    assert vae_cls.tiled_encode is orig_tiled_encode
 
 
 def _non_ring_reference_bshd(q, k, v, scale):
@@ -1359,44 +2847,11 @@ def _non_ring_reference_bshd(q, k, v, scale):
     return jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep).astype(q.dtype)
 
 
-def _residual_reference_bhsd(query, key, value, *, scale=None):
-    """CPU JAX reference returning f32 log2 attention residuals ``(o_unnorm, m, l)``.
-
-    For ``query`` ``(B, H_q, S_q, D)`` and ``key``/``value`` ``(B, H_kv, S_kv, D_v)``,
-    computes ``scores_log2 = (q @ k^T) * (scale * log2(e))`` in ``float32`` and
-    returns ``float32`` arrays ``o_unnorm`` ``(B, H_q, S_q, D_v)``, row-wise max
-    ``m`` ``(B, H_q, S_q, 1)``, and ``exp2(scores_log2 - m)`` sum ``l``
-    ``(B, H_q, S_q, 1)``.
-    """
-    import jax
-    import jax.numpy as jnp
-
-    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
-
-    head_dim = query.shape[-1]
-    scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else scale
-    q = query.astype(jnp.float32)
-    k = key.astype(jnp.float32)
-    v = value.astype(jnp.float32)
-    q_heads_per_kv = q.shape[1] // k.shape[1]
-    if q_heads_per_kv > 1:
-        k = jnp.repeat(k, q_heads_per_kv, axis=1)
-        v = jnp.repeat(v, q_heads_per_kv, axis=1)
-    highest = jax.lax.Precision.HIGHEST
-    scores = jnp.einsum("bhsd,bhkd->bhsk", q, k, precision=highest)
-    scores = scores * (scale_factor * LOG2_E)
-    m = jnp.max(scores, axis=-1, keepdims=True)
-    p_unnorm = jnp.exp2(scores - m)
-    l_sum = jnp.sum(p_unnorm, axis=-1, keepdims=True)
-    o_un = jnp.einsum("bhsk,bhkd->bhsd", p_unnorm, v, precision=highest)
-    return o_un, m, l_sum
-
-
 _HOST_DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 # Tests whose cases share one CPU-only child pytest run.
 _CPU_CHILD_TESTS = (
     "test_ring_flash_attention_bhsd_matches_non_ring",
-    "test_ring_attention_op_2d_matches_non_ring_reference",
+    "test_ring_ulysses_2d_matches_non_ring_reference",
 )
 _cpu_child_run: subprocess.CompletedProcess[str] | None = None
 
@@ -1470,6 +2925,7 @@ def test_ring_lse_helpers_match_single_pass():
         RING_LSE_INIT,
         merge_partials,
         partial_to_lse,
+        residual_reference_bhsd,
     )
 
     key = jax.random.PRNGKey(0)
@@ -1480,14 +2936,14 @@ def test_ring_lse_helpers_match_single_pass():
     k = jax.random.normal(kk, (b, h_kv, s_kv, d), jnp.bfloat16)
     v = jax.random.normal(kv, (b, h_kv, s_kv, d), jnp.bfloat16)
 
-    o_full_un, m_full, l_full = _residual_reference_bhsd(q, k, v, scale=scale)
+    o_full_un, m_full, l_full = residual_reference_bhsd(q, k, v, scale=scale)
     o_full, lse_full = partial_to_lse(o_full_un, m_full, l_full)
 
     # Merge 4 KV chunks and compare against single-pass attention.
     o_acc = jnp.zeros_like(o_full)
     lse_acc = jnp.full_like(lse_full, RING_LSE_INIT)
     for k_chunk, v_chunk in zip(jnp.split(k, 4, axis=2), jnp.split(v, 4, axis=2)):
-        o_un, m_c, l_c = _residual_reference_bhsd(q, k_chunk, v_chunk, scale=scale)
+        o_un, m_c, l_c = residual_reference_bhsd(q, k_chunk, v_chunk, scale=scale)
         o_c, lse_c = partial_to_lse(o_un, m_c, l_c)
         o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_c, lse_c)
 
@@ -1519,6 +2975,7 @@ def test_ring_flash_attention_bhsd_matches_non_ring(request, ring_size, h_q, h_k
     from jax.sharding import Mesh, PartitionSpec
 
     from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        residual_reference_bhsd,
         ring_flash_attention_bhsd,
     )
 
@@ -1554,7 +3011,7 @@ def test_ring_flash_attention_bhsd_matches_non_ring(request, ring_size, h_q, h_k
             v_s[0],
             ring_axis="ring",
             scale=scale,
-            residual_fn=_residual_reference_bhsd,
+            residual_fn=residual_reference_bhsd,
         )
         return out[None]
 
@@ -1576,20 +3033,6 @@ def test_ring_flash_attention_bhsd_matches_non_ring(request, ring_size, h_q, h_k
     )
 
 
-class _EagerJaxOp:
-    """Stands in for ``pallas.jax_op``: calls the JAX function directly."""
-
-    def __init__(self, name, fn, **kwargs):
-        self.name = name
-        self.fn = fn
-
-    def register_fake(self, fake):
-        pass
-
-    def __call__(self, *args):
-        return self.fn(*args)
-
-
 @pytest.mark.parametrize(
     "cfg_size,ring_size,uly_size,h_q,h_kv",
     [
@@ -1600,131 +3043,160 @@ class _EagerJaxOp:
         (2, 2, 1, 4, 2),
     ],
 )
-def test_ring_attention_op_2d_matches_non_ring_reference(
+def test_ring_ulysses_2d_matches_non_ring_reference(
     request, cfg_size, ring_size, uly_size, h_q, h_kv
 ):
-    """_ring_attention_op on a (cfg, ring, uly) mesh vs full attention.
-
-    vLLM-Omni runs the Ulysses all-to-all before run_attention, so the rank
-    at (c, r, u) holds ring chunk r of CFG branch c for head slice u. Each
-    (branch, head slice) must match full attention over the whole sequence.
-    """
-    import functools
-
     import jax
     import jax.numpy as jnp
     import numpy as np
-    from jax.sharding import Mesh
+    from jax.sharding import Mesh, PartitionSpec
 
-    from vllm_omni_torchtpu import attention as omni_attention
     from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
-        ring_flash_attention_bshd,
+        residual_reference_bhsd,
+        ring_ulysses_flash_attention_bshd,
     )
 
-    cpu_devices = _cpu_devices_or_rerun(request, cfg_size * ring_size * uly_size)
+    n_dev = cfg_size * ring_size * uly_size
+    cpu_devices = _cpu_devices_or_rerun(request, n_dev)
     if cpu_devices is None:
         return
     mesh = Mesh(
         np.array(cpu_devices).reshape(cfg_size, ring_size, uly_size),
         ("batch", "ring", "uly"),
     )
-    b, s_per_ring, d = 1, 12, 16
-    s_total = s_per_ring * ring_size
+    b, s_per_sp, d = 1, 12, 16
+    sp_size = ring_size * uly_size
+    s_total = s_per_sp * sp_size
     scale = 1.0 / math.sqrt(d)
-    hq_slice, hkv_slice = h_q // uly_size, h_kv // uly_size
 
     kq, kk, kv = jax.random.split(jax.random.PRNGKey(42), 3)
     q_full = jax.random.normal(kq, (cfg_size, b, s_total, h_q, d), jnp.bfloat16)
     k_full = jax.random.normal(kk, (cfg_size, b, s_total, h_kv, d), jnp.bfloat16)
     v_full = jax.random.normal(kv, (cfg_size, b, s_total, h_kv, d), jnp.bfloat16)
 
-    def _heads(x, u, n):
-        return x[:, :, u * n : (u + 1) * n]
+    want_branches = [
+        _non_ring_reference_bshd(q_full[c], k_full[c], v_full[c], scale)
+        for c in range(cfg_size)
+    ]
+    want = jnp.stack(want_branches, axis=0)
 
-    want = jnp.stack(
-        [
-            jnp.concatenate(
-                [
-                    _non_ring_reference_bshd(
-                        _heads(q_full[c], u, hq_slice),
-                        _heads(k_full[c], u, hkv_slice),
-                        _heads(v_full[c], u, hkv_slice),
-                        scale,
-                    )
-                    for u in range(uly_size)
-                ],
-                axis=2,
-            )
-            for c in range(cfg_size)
-        ]
-    )
-
-    def _shard(x):
-        # (cfg, B, S, H, D) -> (cfg, ring, uly, B, S / ring, H / uly, D)
+    def _shard_sp(x):
         return x.reshape(
-            cfg_size, b, ring_size, s_per_ring, uly_size, x.shape[3] // uly_size, d
-        ).transpose(0, 2, 4, 1, 3, 5, 6)
+            cfg_size, b, ring_size, uly_size, s_per_sp, x.shape[3], d
+        ).transpose(0, 2, 3, 1, 4, 5, 6)
 
-    omni_attention._ring_attention_op.cache_clear()
-    try:
-        with (
-            patch("torch.tpu.pallas.get_pallas_mesh", return_value=mesh) as get_mesh,
-            patch.object(omni_attention.pallas, "jax_op", _EagerJaxOp),
-            patch.object(
-                omni_attention,
-                "ring_flash_attention_bshd",
-                functools.partial(
-                    ring_flash_attention_bshd, residual_fn=_residual_reference_bhsd
-                ),
-            ),
-        ):
-            op = omni_attention._ring_attention_op(cfg_size, ring_size, uly_size)
-            got = jax.jit(lambda q, k, v: op(q, k, v, scale))(
-                _shard(q_full), _shard(k_full), _shard(v_full)
-            )
-    finally:
-        omni_attention._ring_attention_op.cache_clear()
-    get_mesh.assert_called_once_with(
-        axis_names=("batch", "ring", "uly"),
-        mesh_shape=(cfg_size, ring_size, uly_size),
+    q_in = _shard_sp(q_full)
+    k_in = _shard_sp(k_full)
+    v_in = _shard_sp(v_full)
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+
+    def _body(q_loc, k_loc, v_loc):
+        out = ring_ulysses_flash_attention_bshd(
+            q_loc[0, 0, 0],
+            k_loc[0, 0, 0],
+            v_loc[0, 0, 0],
+            ring_axis="ring",
+            uly_axis="uly" if uly_size > 1 else None,
+            scale=scale,
+            residual_fn=residual_reference_bhsd,
+        )
+        return out[None, None, None]
+
+    got_sharded = jax.jit(
+        jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )(q_in, k_in, v_in)
+    got = got_sharded.transpose(0, 3, 1, 2, 4, 5, 6).reshape(
+        cfg_size, b, s_total, h_q, d
     )
-    assert op.name == f"pallas::diffusion_ring_attn_{cfg_size}_{ring_size}_{uly_size}"
     np.testing.assert_allclose(
         np.asarray(got, np.float32),
-        np.asarray(_shard(want), np.float32),
+        np.asarray(want, np.float32),
         rtol=2e-2,
         atol=2e-2,
     )
 
 
-def test_tpu_ring_attention_stablehlo_export():
+def test_tpu_ring_ulysses_pallas_stablehlo_export():
     import jax
     import jax.export
     import jax.numpy as jnp
     import numpy as np
-    from jax.sharding import Mesh
-    from torch_tpu._internal.pallas import pallas as pallas_impl
+    from jax.sharding import Mesh, PartitionSpec
     from torch_tpu._internal.pallas.pallas import _PallasDevice
 
-    from vllm_omni_torchtpu import attention as omni_attention
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        _RING_MEASURED_BLOCK_OVERRIDES,
+        ring_ulysses_flash_attention_bshd,
+    )
+
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 37800, 37800)] == {
+        "block_q": 6400,
+        "block_kv": 2048,
+        "block_kv_compute": 2048,
+    }
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 18900, 18900)] == {
+        "block_q": 9472,
+        "block_kv": 1024,
+        "block_kv_compute": 1024,
+    }
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 55800, 55800)] == {
+        "block_q": 6400,
+        "block_kv": 2048,
+        "block_kv_compute": 2048,
+    }
 
     devs = [_PallasDevice(id=i, process_index=i, device_kind="TPU7x") for i in range(8)]
     mesh = Mesh(np.array(devs).reshape(2, 2, 2), ("batch", "ring", "uly"))
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
     scale = 1.0 / math.sqrt(128)
 
-    orig_jax_op = omni_attention.pallas.jax_op
-    built = {}
+    def _body(q, k, v):
+        out = ring_ulysses_flash_attention_bshd(
+            q[0, 0, 0],
+            k[0, 0, 0],
+            v[0, 0, 0],
+            ring_axis="ring",
+            uly_axis="uly",
+            scale=scale,
+        )
+        return out[None, None, None]
 
-    def _jax_op(name, fn, **kwargs):
-        built[name] = fn
-        return orig_jax_op(name, fn, **kwargs)
+    fn = jax.jit(
+        jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )
+    shape = jax.ShapeDtypeStruct((2, 2, 2, 1, 1024, 4, 128), jnp.bfloat16)
+    exported = jax.export.export(
+        fn,
+        platforms=["tpu"],
+        disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("ALL")],
+    )(shape, shape, shape)
+    mlir = str(exported.mlir_module())
+    assert "stablehlo.collective_permute" in mlir
+    assert "stablehlo.all_to_all" in mlir
+    assert "stablehlo.all_gather" not in mlir
+    assert "tpu_custom_call" in mlir
 
+    from torch_tpu._internal.pallas import pallas as pallas_impl
+
+    from vllm_omni_torchtpu.attention import _ring_ulysses_attention_op
+
+    _ring_ulysses_attention_op.cache_clear()
     orig_tp = pallas_impl.torch_placeholder
     registered_names: list[str] = []
-    omni_attention._ring_attention_op.cache_clear()
     with (
-        patch("torch.tpu.pallas.get_pallas_mesh", return_value=mesh),
-        patch.object(omni_attention.pallas, "jax_op", side_effect=_jax_op),
+        patch("vllm_omni_torchtpu.attention.pallas.get_pallas_mesh", return_value=mesh),
         patch.object(pallas_impl, "_validate_pallas_mesh_world_size"),
         patch.object(
             pallas_impl.tpu_torch_pallas, "lookup_custom_kernel", return_value=False
@@ -1747,93 +3219,162 @@ def test_tpu_ring_attention_stablehlo_export():
             ),
         ),
     ):
-        op = omni_attention._ring_attention_op(2, 2, 2)
+        op = _ring_ulysses_attention_op(2, 2, 2, True)
         q = torch.empty((1, 1, 1, 1, 1024, 4, 128), dtype=torch.bfloat16)
         out = op(q, q, q, scale)
         assert out.shape == q.shape
-    omni_attention._ring_attention_op.cache_clear()
-    assert registered_names == ["pallas::diffusion_ring_attn_2_2_2"]
-    assert list(built) == registered_names
+    assert registered_names == ["pallas::diffusion_ring_ulysses_attn_2_2_2"]
+    _ring_ulysses_attention_op.cache_clear()
 
-    # Export the JAX function the op wraps.
-    fn = built["pallas::diffusion_ring_attn_2_2_2"]
-    shape = jax.ShapeDtypeStruct((2, 2, 2, 1, 1024, 4, 128), jnp.bfloat16)
-    exported = jax.export.export(
-        jax.jit(lambda q, k, v: fn(q, k, v, scale)),
-        platforms=["tpu"],
-        disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("ALL")],
-    )(shape, shape, shape)
-    mlir = str(exported.mlir_module())
-    assert "stablehlo.collective_permute" in mlir
-    assert "stablehlo.all_to_all" not in mlir
-    assert "stablehlo.all_gather" not in mlir
-    assert "tpu_custom_call" in mlir
+
+def _make_ring_attention_layer(
+    ring_runner=None, strategy=None, softmax_scale=0.25, causal=False
+):
+    layer = object.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.use_ring = ring_runner is not None
+    layer.ring_runner = ring_runner
+    layer._no_parallel_strategy = object()
+    layer.parallel_strategy = strategy or layer._no_parallel_strategy
+    layer.softmax_scale = softmax_scale
+    layer.causal = causal
+    layer._explicit_cross_contract = False
+    layer.attention = None
+    layer._disable_kv_quant = True
+    layer._kv_cache_dtype = None
+    layer._kv_cache_skip_steps = None
+    layer._kv_cache_skip_layers = None
+    layer.paged_kv_cache_role = None
+    return layer
 
 
 def test_ring_attention_patch_and_dispatch(monkeypatch):
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import tpu_ring_flash_attention
-    from vllm_omni_torchtpu.patches import _patch_ring_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 
     def _orig_run(
         self, query, key, value, attn_metadata=None, softmax_scale=None, causal=False
     ):
         return "native_ring"
 
+    def _orig_forward_impl(self, query, key, value, attn_metadata=None):
+        if self.use_ring and self.ring_runner is not None:
+            return self.ring_runner.run_attention(
+                query,
+                key,
+                value,
+                attn_metadata,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+            )
+        return "native_attn"
+
     monkeypatch.setattr(RingParallelAttention, "run_attention", _orig_run)
+    monkeypatch.setattr(Attention, "_forward_impl", _orig_forward_impl)
     _patch_ring_attention()
     calls = []
 
-    def _fake_op(outer_size, ring_size, uly_size):
+    def _fake_op(outer_size, ring_size, uly_size, fuse_ulysses):
         def _run(q, k, v, scale):
-            calls.append((outer_size, ring_size, uly_size, scale))
+            calls.append((outer_size, ring_size, uly_size, fuse_ulysses, scale))
             return q.clone()
 
         return _run
 
-    monkeypatch.setattr("vllm_omni_torchtpu.attention._ring_attention_op", _fake_op)
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._ring_ulysses_attention_op", _fake_op
+    )
 
-    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2, ring_group=None)
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
     runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    strategy = SimpleNamespace(name="ulysses", _scatter_idx=2, _gather_idx=1)
+    layer = _make_ring_attention_layer(
+        ring_runner=runner,
+        strategy=strategy,
+        softmax_scale=0.125,
+    )
+    monkeypatch.setattr(
+        layer, "_get_active_parallel_strategy", lambda: layer.parallel_strategy
+    )
+    monkeypatch.setattr(layer, "is_paged_kv_active", lambda: False)
+
     q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
     k = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
     v = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
 
-    # 1. run_attention runs the Pallas ring op over the (cfg, ring, uly) mesh.
-    out = runner.run_attention(q, k, v, softmax_scale=0.25)
+    # 1. Hybrid Ring+Ulysses Attention._forward_impl fuses Ulysses all-to-all.
+    out = layer._forward_impl(q, k, v)
     assert out.shape == q.shape
-    assert calls == [(1, 2, 2, 0.25)]
+    assert calls == [(1, 2, 2, True, 0.125)]
 
-    # 2. Calls the kernel cannot run (causal, float32, attn_mask, joint
-    # tensors) raise when ring_world_size > 1; SDPA preference raises at init.
+    # 2. Direct RingParallelAttention.run_attention runs 1D ring (fuse_ulysses=False).
     calls.clear()
-    masked_meta = AttentionMetadata(attn_mask=torch.ones(1, 16, dtype=torch.bool))
-    joint_meta = AttentionMetadata(joint_query=q)
-    unsupported = [
-        lambda r: r.run_attention(q, k, v, causal=True),
-        lambda r: r.run_attention(q.float(), k.float(), v.float()),
-        lambda r: r.run_attention(q, k, v, attn_metadata=masked_meta),
-        lambda r: r.run_attention(q, k, v, attn_metadata=joint_meta),
-    ]
-    for call in unsupported:
-        with pytest.raises(NotImplementedError, match="not supported on TPU"):
-            call(runner)
-    with pytest.raises(NotImplementedError, match="attn_backend_pref=TPU_SDPA"):
-        RingParallelAttention(sp_group, attn_backend_pref="TPU_SDPA")
-    assert calls == []
+    out_ring = runner.run_attention(q, k, v, softmax_scale=0.25)
+    assert out_ring.shape == q.shape
+    assert calls == [(1, 2, 2, False, 0.25)]
 
-    # 3. With ring_world_size == 1 they warn once and run vLLM-Omni's ring.
-    single_group = SimpleNamespace(
-        ring_world_size=1, ulysses_world_size=2, ring_group=None
-    )
-    single_runner = RingParallelAttention(
-        single_group, attn_backend_pref="TPU_FLASH_ATTN"
-    )
-    for call in unsupported:
-        with patch("vllm_omni_torchtpu.patches.logger.warning_once") as warn:
-            assert call(single_runner) == "native_ring"
-        warn.assert_called_once()
-        assert "ring_world_size is 1" in warn.call_args.args[0]
+    # 3. Calls that do not fit the TPU ring kernel (causal=True, float32,
+    # attn_mask, joint_query, or SDPA pref) raise at ring_world_size > 1: the
+    # vLLM-Omni P2P ring fallback is not supported on TPU.
+    calls.clear()
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        with pytest.raises(NotImplementedError, match="causal=True"):
+            runner.run_attention(q, k, v, causal=True)
+        with pytest.raises(NotImplementedError, match="dtype=torch.float32"):
+            runner.run_attention(q.float(), k.float(), v.float())
+        masked_meta = SimpleNamespace(attn_mask=torch.ones(1, 16, dtype=torch.bool))
+        with pytest.raises(NotImplementedError, match="metadata=SimpleNamespace"):
+            runner.run_attention(q, k, v, attn_metadata=masked_meta)
+        # joint_meta: the fused path logs why it cannot fuse Ulysses, then the
+        # 1-D ring runner raises.
+        joint_meta = SimpleNamespace(joint_query=q, extra={})
+        with pytest.raises(NotImplementedError, match="not supported on TPU"):
+            layer._forward_impl(q, k, v, attn_metadata=joint_meta)
+        sdpa_runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_SDPA")
+        with pytest.raises(NotImplementedError, match="attn_backend_pref="):
+            sdpa_runner.run_attention(q, k, v)
     assert calls == []
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert not any("does not fit the TPU Pallas ring kernel" in w for w in warned)
+    assert sum("cannot fuse Ulysses" in w for w in warned) == 1
+
+    # 3b. With ring_world_size == 1 a call that does not fit the kernel still
+    # logs once and runs upstream (no P2P ring exchange happens).
+    single_runner = RingParallelAttention(
+        SimpleNamespace(ring_world_size=1, ulysses_world_size=2),
+        attn_backend_pref="TPU_FLASH_ATTN",
+    )
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        assert single_runner.run_attention(q, k, v, causal=True) == "native_ring"
+    assert calls == []
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert sum("does not fit the TPU Pallas ring kernel" in w for w in warned) == 1
+
+    # 3c. Pure ring (ulysses_world_size == 1): the ring runner is the TPU kernel
+    # path, so no "cannot fuse Ulysses" warning, whatever the strategy name.
+    pure_runner = RingParallelAttention(
+        SimpleNamespace(ring_world_size=2, ulysses_world_size=1),
+        attn_backend_pref="TPU_FLASH_ATTN",
+    )
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        for pure_strategy in (strategy, SimpleNamespace(name="ring")):
+            pure_layer = _make_ring_attention_layer(
+                ring_runner=pure_runner,
+                strategy=pure_strategy,
+                softmax_scale=0.125,
+            )
+            monkeypatch.setattr(
+                pure_layer,
+                "_get_active_parallel_strategy",
+                lambda pure_layer=pure_layer: pure_layer.parallel_strategy,
+            )
+            monkeypatch.setattr(pure_layer, "is_paged_kv_active", lambda: False)
+            assert pure_layer._forward_impl(q, k, v).shape == q.shape
+    assert calls == [(1, 2, 1, False, 0.125)] * 2
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert not any("cannot fuse Ulysses" in w for w in warned)
+    calls.clear()
 
     # 4. Non-divisible GQA heads raise ValueError in tpu_ring_flash_attention.
     with pytest.raises(ValueError, match="num_heads"):
@@ -1842,82 +3383,194 @@ def test_ring_attention_patch_and_dispatch(monkeypatch):
         )
 
     # 5. Re-applying _patch_ring_attention is idempotent.
-    init_fn = RingParallelAttention.__init__
     run_fn = RingParallelAttention.run_attention
+    fwd_fn = Attention._forward_impl
     _patch_ring_attention()
-    assert RingParallelAttention.__init__ is init_fn
     assert RingParallelAttention.run_attention is run_fn
+    assert Attention._forward_impl is fwd_fn
 
 
-def test_ring_attention_init_rejects_invalid_backend_pref(monkeypatch):
-    from vllm_omni_torchtpu import attention as omni_attention
-    from vllm_omni_torchtpu.patches import _patch_ring_attention
+def _patch_fake_dist_groups(
+    monkeypatch,
+    *,
+    rank: int,
+    world_size: int,
+    ring_ranks: list[int],
+    uly_ranks: list[int],
+    cfg_ranks: list[int] | None,
+) -> list[str]:
+    from vllm_omni.diffusion.distributed import parallel_state
 
-    _patch_ring_attention()
+    queries: list[str] = []
+    sp_group = SimpleNamespace(ring_group="ring_pg", ulysses_group="uly_pg")
+    cfg_group = SimpleNamespace(ranks=cfg_ranks) if cfg_ranks is not None else None
 
-    class _FakeGroup:
-        def __init__(self, ranks):
-            self.ranks = ranks
+    def _get_pg_ranks(pg):
+        queries.append(pg)
+        if pg == "ring_pg":
+            return list(ring_ranks)
+        if pg == "uly_pg":
+            return list(uly_ranks)
+        raise AssertionError(f"unexpected process group {pg!r}")
 
-    monkeypatch.setattr(torch.distributed, "ProcessGroup", _FakeGroup)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
-    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda g: g.ranks)
-    monkeypatch.setattr(omni_attention, "_checked_ring_layouts", set())
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda: rank)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda: world_size)
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", _get_pg_ranks)
+    monkeypatch.setattr(parallel_state, "_SP", sp_group)
+    monkeypatch.setattr(parallel_state, "_CFG", cfg_group)
+    return queries
 
-    valid_group = SimpleNamespace(
-        ring_world_size=2, ulysses_world_size=2, ring_group=_FakeGroup([0, 2])
+
+def test_validate_ring_mesh_groups_matching_and_cached(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    from vllm_omni_torchtpu.attention import (
+        _validate_ring_mesh_ranks_cached,
+        validate_ring_mesh_groups,
     )
-    for valid_pref in (None, "TPU_FLASH_ATTN", "FLASH_ATTN"):
-        runner = RingParallelAttention(valid_group, attn_backend_pref=valid_pref)
-        assert runner.attn_backend_pref == valid_pref
 
-    for bad_pref in ("SDPA", "TPU_SDPA", "TORCH_SDPA", "torch_sdpa"):
-        with pytest.raises(NotImplementedError, match=f"attn_backend_pref={bad_pref}"):
-            RingParallelAttention(valid_group, attn_backend_pref=bad_pref)
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    try:
+        # Uninitialized distributed / SP state returns early without caching.
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
 
-    bad_layout_group = SimpleNamespace(
-        ring_world_size=2, ulysses_world_size=2, ring_group=_FakeGroup([0, 4])
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+        monkeypatch.setattr(parallel_state, "_SP", None)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
+
+        # Valid c2r2u2 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            ring_ranks = [cfg_base + (r % 2), cfg_base + (r % 2) + 2]
+            uly_base = (r // 2) * 2
+            uly_ranks = [uly_base, uly_base + 1]
+            cfg_ranks = [r % 4, (r % 4) + 4]
+            queries = _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=ring_ranks,
+                uly_ranks=uly_ranks,
+                cfg_ranks=cfg_ranks,
+            )
+            validate_ring_mesh_groups(2, 2, 2)
+            assert queries == ["ring_pg", "uly_pg"]
+
+        # Repeat call with the same shape hits the cache.
+        validate_ring_mesh_groups(2, 2, 2)
+        assert queries == ["ring_pg", "uly_pg"]
+
+        # Valid c2r4u1 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=list(range(cfg_base, cfg_base + 4)),
+                uly_ranks=[r],
+                cfg_ranks=[r % 4, (r % 4) + 4],
+            )
+            validate_ring_mesh_groups(2, 4, 1)
+    finally:
+        _validate_ring_mesh_ranks_cached.cache_clear()
+
+
+def test_validate_ring_mesh_groups_mismatches_raise(monkeypatch):
+    from vllm_omni_torchtpu.attention import (
+        RingCfgLaneMismatchError,
+        _ring_ulysses_attention_op,
+        _validate_ring_mesh_ranks_cached,
+        tpu_ring_flash_attention,
+        validate_ring_mesh_groups,
     )
-    with pytest.raises(NotImplementedError, match="tensor/pipeline parallel"):
-        RingParallelAttention(bad_layout_group, attn_backend_pref="TPU_FLASH_ATTN")
 
-    single_group = SimpleNamespace(
-        ring_world_size=1, ulysses_world_size=2, ring_group=_FakeGroup([0])
-    )
-    single_sdpa = RingParallelAttention(single_group, attn_backend_pref="TPU_SDPA")
-    assert single_sdpa.attn_backend_pref == "TPU_SDPA"
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    _ring_ulysses_attention_op.cache_clear()
+    try:
+        # 1. Mismatched ring group (e.g. stride-1 instead of stride-2) raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 1],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
 
+        # 2. Mismatched Ulysses group raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 2],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
 
-def test_ring_rank_layout_check(monkeypatch):
-    from vllm_omni_torchtpu import attention as omni_attention
+        # 3. Ring spanning two CFG lanes raises (even when fiber matches mesh).
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 2],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
 
-    class _FakeGroup:
-        def __init__(self, ranks):
-            self.ranks = ranks
+        # 4. Upstream ring group crossing CFG lanes directly raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
 
-    world = {"size": 8}
-    monkeypatch.setattr(torch.distributed, "ProcessGroup", _FakeGroup)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world["size"])
-    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda g: g.ranks)
-    monkeypatch.setattr(omni_attention, "_checked_ring_layouts", set())
-    groups = []
+        # 5. World size mismatch raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=4,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="World size"):
+            validate_ring_mesh_groups(2, 2, 2)
 
-    def _check(ranks):
-        groups.append(SimpleNamespace(ring_group=_FakeGroup(ranks)))
-        omni_attention.check_ring_rank_layout(groups[-1], ring_size=2, uly_size=2)
-
-    # cfg 2 x ring 2 x ulysses 2: ring partners are uly_size ranks apart.
-    for ranks in ([0, 2], [1, 3], [4, 6], [5, 7]):
-        _check(ranks)
-    # tp=2 sits innermost, so ring partners are 4 apart or cross a block.
-    for ranks in ([0, 4], [2, 4]):
-        with pytest.raises(NotImplementedError, match="tensor/pipeline parallel"):
-            _check(ranks)
-    world["size"] = 6
-    with pytest.raises(NotImplementedError, match="cfg x ring x ulysses"):
-        _check([0, 2])
+        # 6. tpu_ring_flash_attention enforces the check before op construction.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            tpu_ring_flash_attention(
+                q, q, q, 0.25, ring_size=2, uly_size=2, outer_size=2, fuse_ulysses=True
+            )
+    finally:
+        _validate_ring_mesh_ranks_cached.cache_clear()
+        _ring_ulysses_attention_op.cache_clear()
 
 
 @pytest.fixture
@@ -2056,3 +3709,241 @@ def test_get_diffusion_worker_cls_wraps_init_device_idempotently(
         assert os.environ["LIBTPU_INIT_ARGS"] == f"--xla_foo=1 {flag}=true"
 
     assert len(observed_in_orig) == 7
+
+
+def test_can_fuse_tpu_ring_ulysses_requires_strict_ulysses_mode(monkeypatch):
+    from vllm_omni.diffusion.forward_context import set_forward_context
+
+    from vllm_omni_torchtpu.attention import can_fuse_tpu_ring_ulysses
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    monkeypatch.setattr(
+        Attention, "_forward_impl", lambda self, q, k, v, attn_metadata=None: "fallback"
+    )
+    _patch_ring_attention()
+
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
+    runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    strategy = SimpleNamespace(name="ulysses", _scatter_idx=2, _gather_idx=1)
+    layer = _make_ring_attention_layer(ring_runner=runner, strategy=strategy)
+    monkeypatch.setattr(
+        layer, "_get_active_parallel_strategy", lambda: layer.parallel_strategy
+    )
+    monkeypatch.setattr(layer, "is_paged_kv_active", lambda: False)
+
+    q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is True
+
+    strict_cfg = SimpleNamespace(parallel_config=SimpleNamespace(ulysses_mode="strict"))
+    with set_forward_context(vllm_config=None, omni_diffusion_config=strict_cfg):
+        assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is True
+
+    uaa_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(ulysses_mode="advanced_uaa")
+    )
+    with set_forward_context(vllm_config=None, omni_diffusion_config=uaa_cfg):
+        assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is False
+        assert layer._forward_impl(q, q, q) == "fallback"
+
+
+def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
+    """Layers without a ring runner reach upstream before any ring helper runs."""
+    import vllm_omni_torchtpu.attention as omni_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("non-ring layer ran ring dispatch work")
+
+    monkeypatch.setattr(omni_attention, "can_fuse_tpu_ring_ulysses", _fail)
+    monkeypatch.setattr(omni_attention, "tpu_ring_flash_attention", _fail)
+    monkeypatch.setattr(
+        Attention, "_forward_impl", lambda self, q, k, v, attn_metadata=None: "fallback"
+    )
+    _patch_ring_attention()
+
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
+    runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    no_runner = _make_ring_attention_layer(ring_runner=None)
+    flag_without_runner = _make_ring_attention_layer(ring_runner=None)
+    flag_without_runner.use_ring = True
+    runner_without_flag = _make_ring_attention_layer(ring_runner=runner)
+    runner_without_flag.use_ring = False
+
+    q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    for layer in (no_runner, flag_without_runner, runner_without_flag):
+        monkeypatch.setattr(layer, "_get_active_parallel_strategy", _fail)
+        monkeypatch.setattr(layer, "_with_kv_cache_dtype", _fail)
+        assert layer._forward_impl(q, q, q) == "fallback"
+
+
+class _StreamRecordingTensor:
+    """Stand-in device tensor; record_stream raises on TPU like torch_tpu."""
+
+    def __init__(self, device_type: str) -> None:
+        self.device = SimpleNamespace(type=device_type)
+        self.recorded_streams: list = []
+
+    def record_stream(self, stream) -> None:
+        if self.device.type == "tpu":
+            raise RuntimeError(
+                "operator 'aten::record_stream' is not implemented for TPU."
+            )
+        self.recorded_streams.append(stream)
+
+
+def test_diffusion_output_wait_device_ready_skips_tpu_record_stream(monkeypatch):
+    # vLLM-Omni 0.34.0's UNI executor path calls record_stream on every device
+    # tensor of the output (DiffusionOutput._wait_device_ready); torch_tpu
+    # raises there. The patch drops TPU tensors and keeps other devices.
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda device=None: "consumer-stream"
+    )
+    tpu = _StreamRecordingTensor("tpu")
+    other = _StreamRecordingTensor("cuda")
+    output = DiffusionOutput(output=None)
+
+    output._ready_tensors = (tpu, other)
+    with pytest.raises(RuntimeError, match="record_stream"):
+        output._wait_device_ready()
+
+    _patch_diffusion_output_wait_device_ready()
+    patched = DiffusionOutput._wait_device_ready
+    assert getattr(patched, _WAIT_DEVICE_READY_PATCHED, False)
+    _patch_diffusion_output_wait_device_ready()
+    assert DiffusionOutput._wait_device_ready is patched
+
+    event = MagicMock()
+    output._ready_event = event
+    output._ready_tensors = (tpu, other)
+    output._wait_device_ready()
+    event.wait.assert_called_once_with()
+    assert other.recorded_streams == ["consumer-stream"]
+    assert output._ready_tensors == ()
+    assert output._ready_event is None
+
+
+def test_general_plugin_patches_wait_device_ready(monkeypatch):
+    def _unpatched_warmup(self):
+        return None
+
+    # Keep the warmup-sync and master-port patches that the general plugin also
+    # installs scoped to this test.
+    monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched_warmup)
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    patches.apply_omni_general_plugin_patches()
+    assert getattr(
+        DiffusionOutput._wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False
+    )
+    assert getattr(OmniDiffusionConfig.settle_port, _MASTER_PORT_RANGE_PATCHED, False)
+
+
+def test_tpu_reports_no_pinned_memory():
+    # OmniVoice's chunked decode creates its side copy stream, and calls the
+    # Tensor.record_stream that torch_tpu lacks, only when
+    # is_pin_memory_available(). TPU must keep reporting False so that
+    # _copy_audio_to_cpu stays on its synchronous path without a TPU patch.
+    assert TpuPlatform.is_pin_memory_available() is False
+
+
+def _make_od_config(
+    num_gpus: int | None = None,
+    parallel_config: DiffusionParallelConfig | dict | None = None,
+) -> OmniDiffusionConfig:
+    od_config = object.__new__(OmniDiffusionConfig)
+    od_config.num_gpus = num_gpus
+    od_config.parallel_config = parallel_config
+    return od_config
+
+
+def test_master_port_range_skips_taken_slicebuilder_port(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    patched = OmniDiffusionConfig.settle_port
+    assert getattr(patched, _MASTER_PORT_RANGE_PATCHED, False)
+    _patch_diffusion_master_port_range()
+    assert OmniDiffusionConfig.settle_port is patched
+
+    # Hold a real TCP listener on a port so real is_port_available rejects it
+    # when it lands inside [base + 1, base + world_size].
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        taken_port = holder.getsockname()[1]
+        base = taken_port - 2
+        od_config = _make_od_config(num_gpus=4)
+        settled = od_config.settle_port(base, port_inc=37)
+        assert settled != base, (
+            f"settle_port kept {base} despite busy slicebuilder port {taken_port}"
+        )
+        assert taken_port not in range(settled, settled + 5), (
+            f"settled range {settled}..{settled + 4} overlaps taken port {taken_port}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "parallel_config"),
+    [
+        (4, None),
+        (None, DiffusionParallelConfig(tensor_parallel_size=4)),
+        (None, {"ulysses_degree": 2, "cfg_parallel_size": 2}),
+    ],
+    ids=["num_gpus", "parallel_config_obj", "parallel_config_dict"],
+)
+def test_master_port_range_resolves_world_size_before_post_init(
+    monkeypatch, num_gpus, parallel_config
+):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    # Port 29500 is free, but slicebuilder port 29504 (base + 4) is busy.
+    monkeypatch.setattr(diffusion_data, "is_port_available", lambda p: p != 29504)
+    od_config = _make_od_config(num_gpus=num_gpus, parallel_config=parallel_config)
+    settled = od_config.settle_port(29500, port_inc=37)
+    assert settled == 29537, f"expected advance by port_inc=37 to 29537, got {settled}"
+
+
+def test_master_port_range_single_device_delegates_unchanged(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    probed: list[int] = []
+
+    def _probe(port: int) -> bool:
+        probed.append(port)
+        return port == 29500
+
+    monkeypatch.setattr(diffusion_data, "is_port_available", _probe)
+    od_config = _make_od_config(num_gpus=1)
+    assert od_config.settle_port(29500, port_inc=37) == 29500
+    assert probed == [29500], f"single-device settle_port probed extra ports: {probed}"
+
+
+def test_master_port_range_wraps_past_port_65535(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    probed: list[int] = []
+
+    def _probe(port: int) -> bool:
+        probed.append(port)
+        return True
+
+    monkeypatch.setattr(diffusion_data, "is_port_available", _probe)
+    od_config = _make_od_config(num_gpus=8)
+    settled = od_config.settle_port(65532, port_inc=37)
+    assert 5000 <= settled <= 6000, (
+        f"expected wrapped port in 5000..6000, got {settled}"
+    )
+    assert all(p <= 65535 for p in probed), f"probed out-of-range port: {probed}"
+
+
+def test_master_port_range_raises_when_exhausted(monkeypatch):
+    monkeypatch.setattr(OmniDiffusionConfig, "settle_port", _UPSTREAM_SETTLE_PORT)
+    _patch_diffusion_master_port_range()
+    monkeypatch.setattr(diffusion_data, "is_port_available", lambda _p: False)
+    od_config = _make_od_config(num_gpus=8)
+    with pytest.raises(RuntimeError, match="9 consecutive available ports"):
+        od_config.settle_port(29500, port_inc=37, max_attempts=3)

@@ -20,7 +20,8 @@ steps:
 ```
 
 `bootstrap.py` skips builds when a commit message contains `[skip ci]` or
-`[ci skip]`, or when a change touches only documentation files.
+`[ci skip]`, or when a change touches only documentation files. Builds with
+`NIGHTLY=1` or the `run-full-ci` PR label never skip.
 
 ## Pipeline Steps (`pipeline.yml`)
 
@@ -45,8 +46,11 @@ This pipeline shares infrastructure and scheduling rules with
   on `cpu_64_core`, and TPU steps run on `kube` (`podTemplate: tpu-launcher`)
   using `tpu7x-standard-1t/1x1x1` and `tpu7x-standard-4t/2x2x1`.
 - **Priority classes**: `bootstrap.py` sets `priority:` (`JOB_PRIORITY`) and
-  Kueue `WORKLOAD_PRIORITY` to `oncall-fix` (`12`), `post-merge` (`11`),
-  `pre-merge` (`6`), `other` (`2`, unclassed), or `nightly` (`1`, unclassed).
+  Kueue `WORKLOAD_PRIORITY` to `release` (`12`, Kueue `oncall-fix`, for any
+  non-PR build on `releases/vX.Y.Z`, nightly or not), `oncall-fix` (`12`),
+  `post-merge` (`11`, `main`), `pre-merge` (`6`), `nightly` (`6`, `NIGHTLY=1`
+  on `main`), `other` (`2`, unclassed), or `unclassed-nightly` (`1`, other
+  `NIGHTLY=1` builds and `TORCHTPU_NIGHTLY=1`).
 - **Per-author PR cap**: `cap_pr_tpu_concurrency.py` puts PR TPU steps in
   `tpu-pr/<author-email>` (`concurrency: 40`, `eager`), sharing one 40-job cap
   across `vllm-torchtpu` and `vllm-omni-torchtpu` PRs.
@@ -100,3 +104,21 @@ wire that secret into `/opt/launcher/launch` for this pipeline. Changing only
 - `kubernetes/run.sh` and `kubernetes/common.sh`: Submit single-pod TPU jobs
   through `/opt/launcher/launch` and forward `VLLM_PLUGINS` and Buildkite Test
   Engine (`bktec`) settings.
+
+## Release and Nightly Image Publishing
+
+A separate pipeline, `vllm-omni-torchtpu-release`, publishes the
+`vllm-omni-torchtpu` wheel and sdist to PyPI and the
+`vllm/vllm-omni-torchtpu` images to Docker Hub. It runs on the locked
+`release-vllm-torchtpu` queue, never on the CI agents above. See
+[`release/README.md`](release/README.md) for how to cut a release and how the
+nightly image is built.
+
+- `release/pipeline.yml`: Release steps (preflight, build, check, approval,
+  publish) and the `main` nightly-image upload.
+- `pipeline_nightly_image.yml` and `scripts/publish_nightly_images.sh`: Build
+  the `dev` image on `vllm/vllm-torchtpu:nightly` and push
+  `vllm/vllm-omni-torchtpu:nightly`.
+- `scripts/build_wheel.sh`, `scripts/publish_wheel.sh`, and
+  `scripts/wheel_utils.py`: Build, check, and upload the wheel and sdist with
+  PyPI Trusted Publishing.

@@ -2466,6 +2466,19 @@ def _log_fallback_once(vae: Any, reason: str) -> None:
         )
 
 
+def wan_vae_device_gather_enabled() -> bool:
+    """Whether this decoder, not ``wan_vae_whole.py``, serves the shared flag.
+
+    ``wan_vae_whole.py`` returns the video on the host. The on-device u8
+    packing of ``VLLM_OMNI_TPU_FAST_U8_D2H`` needs it on the TPU, which is what
+    this one returns.
+    """
+    return (
+        env_bool(WAN_VAE_JAX_WHOLE_ENV, False)()
+        and env_bool("VLLM_OMNI_TPU_FAST_U8_D2H", False)()
+    )
+
+
 def patch_wan_vae_jax_whole() -> None:
     """Install opt-in whole-VAE Pallas hook on ``spatial_shard_decode``."""
     if not env_bool(WAN_VAE_JAX_WHOLE_ENV, False)():

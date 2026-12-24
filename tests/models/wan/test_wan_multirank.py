@@ -42,14 +42,14 @@ CASES = [
     (WAN2_1_T2V_1_3B, {"ulysses_degree": 2}, "u2", ()),
     (WAN2_1_T2V_1_3B, {"tensor_parallel_size": 2}, "tp2", ()),
     (WAN2_1_T2V_14B, {"cfg_parallel_size": 2, "ulysses_degree": 4}, "cfg2xu4", ()),
-    (WAN2_1_T2V_14B, {"ulysses_degree": 8}, "u8", ()),
-    (WAN2_1_T2V_1_3B, {"ring_degree": 2}, "ring2", ()),
     (
         WAN2_1_T2V_14B,
-        {"cfg_parallel_size": 2, "ulysses_degree": 2, "ring_degree": 2},
+        {"cfg_parallel_size": 2, "ring_degree": 2, "ulysses_degree": 2},
         "cfg2xr2xu2",
         (),
     ),
+    (WAN2_1_T2V_14B, {"ulysses_degree": 8}, "u8", ()),
+    (WAN2_1_T2V_1_3B, {"ring_degree": 2}, "ring2", ()),
 ]
 
 

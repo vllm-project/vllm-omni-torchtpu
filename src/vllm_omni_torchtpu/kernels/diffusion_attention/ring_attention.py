@@ -46,16 +46,18 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_sp
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     FIXED_M_SAFE_BOUND,
     LOG2_E,
+    max_row_norm_per_head,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
     LSE_EPS,
     _slice_seq,
     can_use_uly_split_residual,
-    max_row_norm_per_head,
     merge_partials,
     partial_to_lse,
     residual_flash_attention_bhsd,
     residual_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
     ring_flash_attention_bhsd as _online_ring_flash_attention_bhsd,
 )
 

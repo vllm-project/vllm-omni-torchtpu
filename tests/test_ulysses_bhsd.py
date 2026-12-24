@@ -18,7 +18,7 @@ import torch
 from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
 
-from vllm_omni_torchtpu import ulysses_bhsd, wan_lane_pad
+from vllm_omni_torchtpu import ulysses_bhsd, wan_lane_pad, wan_self_attention
 
 _UPSTREAM_SHARD = sp_hooks.SequenceParallelSplitHook._shard_with_auto_pad
 _UPSTREAM_GATHER = sp_hooks.SequenceParallelGatherHook.post_forward
@@ -28,7 +28,7 @@ def test_switches_default_off(monkeypatch):
     monkeypatch.delenv(ulysses_bhsd.ULYSSES_BHSD_ENV, raising=False)
     monkeypatch.delenv(wan_lane_pad.WAN_LANE_PAD_ENV, raising=False)
     forward = WanSelfAttention.forward
-    ulysses_bhsd.patch_wan_ulysses_bhsd()
+    wan_self_attention.patch_wan_self_attention_bhsd()
     wan_lane_pad.patch_wan_lane_pad()
     assert WanSelfAttention.forward is forward
     assert sp_hooks.SequenceParallelSplitHook._shard_with_auto_pad is _UPSTREAM_SHARD
@@ -145,30 +145,139 @@ def test_padded_self_attn_kv_seq_len(monkeypatch):
     assert wan_lane_pad.padded_self_attn_kv_seq_len(18944, 512, ring_size=2) is None
 
 
-def test_masked_flash_attn_forwards_qk_prescaled(monkeypatch):
-    from vllm_omni.diffusion import forward_context as fc_mod
-
+@pytest.fixture
+def lane_pad_attention(monkeypatch):
+    """``patch_wan_lane_pad_attention`` with the masked ops replaced by recorders."""
     from vllm_omni_torchtpu import attention as attn_mod
 
-    monkeypatch.setenv(wan_lane_pad.WAN_LANE_PAD_ENV, "1")
-    ctx = SimpleNamespace(sp_original_seq_len=75600, sp_padding_size=176)
-    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(fc_mod, "get_forward_context", lambda: ctx)
-
+    for owner, name in (
+        (attn_mod.TpuFlashAttentionImpl, "forward"),
+        (attn_mod, "can_fuse_tpu_ring_ulysses"),
+        (attn_mod, "tpu_ring_flash_attention"),
+    ):
+        # Register the restore before the patch under test rebinds the name.
+        monkeypatch.setattr(owner, name, getattr(owner, name))
     calls = []
+
+    def recorder(name):
+        def _op(*key):
+            def _run(q, k, v, scale):
+                calls.append((name, *key, scale))
+                return q.clone()
+
+            return _run
+
+        return _op
+
+    monkeypatch.setattr(wan_lane_pad, "_masked_flash_attention_op", recorder("flash"))
+    monkeypatch.setattr(wan_lane_pad, "_masked_ring_attention_op", recorder("ring"))
+    monkeypatch.setenv(wan_lane_pad.WAN_LANE_PAD_ENV, "1")
+    return attn_mod, calls
+
+
+def _set_forward_context(monkeypatch, **fields):
+    from vllm_omni.diffusion import forward_context as fc_mod
+
+    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        attn_mod,
-        "_flash_attention_masked_op",
-        lambda kv_len, qk_prescaled=False: lambda q, k, v, scale: (
-            calls.append((kv_len, qk_prescaled, scale)) or q
-        ),
+        fc_mod, "get_forward_context", lambda: SimpleNamespace(**fields)
     )
+
+
+def test_lane_pad_attention_off_by_default(monkeypatch, lane_pad_attention):
+    attn_mod, _ = lane_pad_attention
+    before = (
+        attn_mod.TpuFlashAttentionImpl.forward,
+        attn_mod.can_fuse_tpu_ring_ulysses,
+        attn_mod.tpu_ring_flash_attention,
+    )
+    monkeypatch.delenv(wan_lane_pad.WAN_LANE_PAD_ENV)
+    wan_lane_pad.patch_wan_lane_pad_attention()
+    assert before == (
+        attn_mod.TpuFlashAttentionImpl.forward,
+        attn_mod.can_fuse_tpu_ring_ulysses,
+        attn_mod.tpu_ring_flash_attention,
+    )
+
+
+def test_masked_flash_attn_forwards_prescaled_scale(monkeypatch, lane_pad_attention):
+    attn_mod, calls = lane_pad_attention
+    monkeypatch.setattr(
+        attn_mod, "_flash_attention_op", lambda: lambda q, *a: "default"
+    )
+    wan_lane_pad.patch_wan_lane_pad_attention()
+    _set_forward_context(monkeypatch, sp_original_seq_len=75600, sp_padding_size=176)
 
     impl = attn_mod.TpuFlashAttentionImpl(
         num_heads=10, head_size=128, softmax_scale=0.5
     )
     q = torch.empty((1, 75776, 10, 128), dtype=torch.bfloat16)
     impl.forward(q, q, q)
-    impl._tpu_qk_prescaled = True
-    impl.forward(q, q, q)
-    assert calls == [(75600, False, 0.5), (75600, True, 0.5)]
+    # A q that already carries scale * log2(e) must not be scaled again.
+    meta = SimpleNamespace(attn_mask=None, extra={attn_mod.Q_PRESCALED_LOG2_KEY: True})
+    impl.forward(q, q, q, meta)
+    assert calls == [("flash", 75600, 0.5), ("flash", 75600, 1.0 / attn_mod.LOG2_E)]
+
+    # Cross-attention and unpadded sequences keep the default kernel.
+    text = torch.empty((1, 512, 10, 128), dtype=torch.bfloat16)
+    assert impl.forward(q, text, text) == "default"
+    _set_forward_context(monkeypatch, sp_original_seq_len=None, sp_padding_size=0)
+    assert impl.forward(q, q, q) == "default"
+    assert len(calls) == 2
+
+
+def test_masked_ring_attention_replaces_fused_ring(monkeypatch, lane_pad_attention):
+    """Padded ring calls run Ulysses outside and mask K/V in the 1D ring op."""
+    from vllm_omni.diffusion.attention.layer import Attention
+    from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    attn_mod, calls = lane_pad_attention
+    fused = []
+    monkeypatch.setattr(
+        attn_mod, "can_fuse_tpu_ring_ulysses", lambda *a, **k: fused.append(a) or True
+    )
+
+    def upstream_forward_impl(self, query, key, value, attn_metadata=None):
+        # What upstream does around the ring runner: Ulysses gathers rows.
+        q, k, v = (torch.cat([t, t], dim=1) for t in (query, key, value))
+        return self.ring_runner.run_attention(q, k, v, softmax_scale=0.25)
+
+    monkeypatch.setattr(Attention, "_forward_impl", upstream_forward_impl)
+    monkeypatch.setattr(RingParallelAttention, "run_attention", lambda *a, **k: "p2p")
+    wan_lane_pad.patch_wan_lane_pad_attention()
+    _patch_ring_attention()
+
+    runner = RingParallelAttention(
+        SimpleNamespace(ring_world_size=2, ulysses_world_size=2),
+        attn_backend_pref="TPU_FLASH_ATTN",
+    )
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.use_ring, layer.ring_runner, layer.softmax_scale = True, runner, 0.25
+    monkeypatch.setattr(
+        layer, "_get_active_parallel_strategy", lambda: SimpleNamespace(name="ulysses")
+    )
+    monkeypatch.setattr(layer, "_with_kv_cache_dtype", lambda meta: meta)
+
+    _set_forward_context(
+        monkeypatch,
+        sp_original_seq_len=2 * 248,
+        sp_padding_size=2 * 8,
+        sp_ring_shard_padded=True,
+    )
+    q = torch.randn(1, 128, 4, 16, dtype=torch.bfloat16)
+    assert layer._forward_impl(q, q, q).shape == (1, 256, 4, 16)
+    assert calls == [("ring", 1, 2, 2, 248, 0.25)]
+    assert fused == []
+
+    # The same layer fuses again once the sequence is not padded.
+    monkeypatch.setattr(
+        attn_mod,
+        "_ring_ulysses_attention_op",
+        lambda *key: lambda q, k, v, scale: calls.append(("fused", *key)) or q,
+    )
+    _set_forward_context(monkeypatch, sp_original_seq_len=None, sp_padding_size=0)
+    assert layer._forward_impl(q, q, q).shape == q.shape
+    assert calls[1:] == [("fused", 1, 2, 2, True)] and len(fused) == 1

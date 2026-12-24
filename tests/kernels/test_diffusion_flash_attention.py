@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Numerics tests for the diffusion flash-attention Pallas kernel and its variants."""
+"""Numerics tests for the diffusion flash-attention Pallas kernel."""
 
 import math
 
@@ -21,16 +21,16 @@ import numpy as np
 import pytest
 
 from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes as bs
-from vllm_omni_torchtpu.kernels.diffusion_attention import kernel as kernel_mod
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     FIXED_M_SAFE_BOUND,
     LOG2_E,
     fixed_m_operands,
-    flash_attention_bhsd,
     flash_attention_bshd,
-    partial_to_lse,
     residual_flash_attention_bhsd,
+    residual_reference_bhsd,
 )
+
+pytestmark = pytest.mark.tpu_test
 
 
 def _reference(q, k, v, scale):
@@ -61,178 +61,46 @@ def _check(out, ref, max_rel=3e-2, mean_rel=1e-2):
     assert err.mean() / np.abs(ref).mean() < mean_rel, err.mean()
 
 
-def _on_tpu() -> bool:
-    return bool(jax.devices() and jax.devices()[0].platform == "tpu")
-
-
-@pytest.mark.parametrize("uniform", [False, True])
-@pytest.mark.parametrize("prescale", [False, True])
-def test_g5_variants_cpu_interpret(uniform, prescale):
-    """CPU Pallas-interpret verification of single-body & prescale numerics."""
-    # Use kv_len=2113 (>2048 so fixed-m triggers, ragged 2113 % 8 != 0) and 2112.
-    for q_len, kv_len in [(300, 2113), (300, 2112)]:
-        q, k, v = _inputs(1, q_len, kv_len, 2, 2, 128, seed=7)
-        scale = 1.0 / math.sqrt(128)
-        ref = _reference(q, k, v, scale)
-        q_in = (
-            (q.astype(jnp.float32) * (scale * LOG2_E)).astype(jnp.bfloat16)
-            if prescale
-            else q
-        )
-        out = flash_attention_bshd(
-            q_in,
-            k,
-            v,
-            scale=scale,
-            use_fixed_m=True,
-            uniform_fixed_m=uniform,
-            qk_prescaled=prescale,
-            interpret=not _on_tpu(),
-        )
-        assert out.dtype == jnp.bfloat16
-        _check(out, ref)
-
-
-def test_g5_bhsd_and_residual_uniform_fixed_m_cpu():
-    """Verify BHSD entry point (padded sequence) and uniform fixed-m ring residuals."""
-    q, k, v = _inputs(1, 280, 2112, 4, 2, 128, seed=11)
-    scale = 1.0 / math.sqrt(128)
-    ref = _reference(q, k, v, scale)
-
-    # BHSD with trailing padded tokens masked out via q_seq_len / kv_seq_len.
-    pad = ((0, 0), (0, 0), (0, 8), (0, 0))
-    qb = jnp.pad(jnp.swapaxes(q, 1, 2), pad, constant_values=99.0)
-    kb = jnp.pad(jnp.swapaxes(k, 1, 2), pad, constant_values=99.0)
-    vb = jnp.pad(jnp.swapaxes(v, 1, 2), pad, constant_values=99.0)
-    out_bhsd = flash_attention_bhsd(
-        qb,
-        kb,
-        vb,
-        scale=scale,
-        q_seq_len=280,
-        kv_seq_len=2112,
-        use_fixed_m=True,
-        uniform_fixed_m=True,
-        interpret=not _on_tpu(),
-    )
-    _check(jnp.swapaxes(out_bhsd, 1, 2), ref)
-
-    # Uniform fixed-m ring residual mode emits exact (o_unnorm, m, lse_denom).
-    qh, kh, vh = (jnp.swapaxes(x, 1, 2) for x in (q, k, v))
-    o_un, m, lse_denom = residual_flash_attention_bhsd(
-        qh,
-        kh,
-        vh,
-        scale=scale,
-        use_fixed_m=True,
-        uniform_fixed_m=True,
-        skip_uniform_cond=True,
-        interpret=not _on_tpu(),
-    )
-    o_norm, lse = partial_to_lse(o_un, m, lse_denom)
-    _check(jnp.swapaxes(o_norm, 1, 2), ref)
-    k_rep = jnp.repeat(k, 2, axis=2).astype(jnp.float32)
-    s = jnp.einsum("bqhd,bkhd->bhqk", q.astype(jnp.float32), k_rep) * scale
-    ref_lse = jax.nn.logsumexp(s, axis=-1, keepdims=True) * LOG2_E
-    np.testing.assert_allclose(np.asarray(lse), np.asarray(ref_lse), atol=1e-2)
-
-
-def test_g5_uniform_fixed_m_outlier_fallback_cpu():
-    """Uniform fixed-m falls back to hybrid fixed+online via lax.cond on outliers."""
-    q, k, v = _inputs(1, 280, 2112, 2, 2, 128, seed=1)
-    q = q.at[:, :, 0].multiply(12.0)
-    scale = 1.0 / math.sqrt(128)
-    out = flash_attention_bshd(
-        q,
-        k,
-        v,
-        scale=scale,
-        use_fixed_m=True,
-        uniform_fixed_m=True,
-        interpret=not _on_tpu(),
-    )
-    _check(out, _reference(q, k, v, scale))
-
-    # Hybrid residual path with mixed heads (head 0 online, head 1 fixed) via mk.
-    qh, kh, vh = (jnp.swapaxes(x, 1, 2) for x in (q, k, v))
-    mk_mixed = jnp.array([[200.0, 20.0], [0.0, 1.0]], dtype=jnp.float32)
-    o_un, m, lse_denom = residual_flash_attention_bhsd(
-        qh,
-        kh,
-        vh,
-        scale=scale,
-        use_fixed_m=True,
-        uniform_fixed_m=False,
-        mk=mk_mixed,
-        interpret=not _on_tpu(),
-    )
-    o_norm, _ = partial_to_lse(o_un, m, lse_denom)
-    _check(jnp.swapaxes(o_norm, 1, 2), _reference(q, k, v, scale))
-
-
-@pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "batch,q_len,kv_len,heads,kv_heads,head_dim,fixed_m,uniform",
+    "batch,q_len,kv_len,heads,kv_heads,head_dim,fixed_m",
     [
-        (1, 4133, 4133, 4, 4, 128, True, False),
-        (1, 4133, 4133, 4, 4, 128, True, True),
-        (1, 4133, 4133, 4, 4, 128, False, False),
-        (2, 2600, 2600, 4, 2, 128, True, True),
-        (1, 3000, 512, 4, 4, 128, True, False),
-        (1, 75600, 512, 1, 1, 128, True, False),
-        (1, 2304, 2304, 2, 2, 64, True, True),
-        (1, 4133, 4133, 24, 24, 128, True, True),
-        (1, 69632, 512, 1, 1, 128, False, False),
+        # Self-attention spanning several K/V blocks with ragged tails.
+        (1, 4133, 4133, 4, 4, 128, True),
+        (1, 4133, 4133, 4, 4, 128, False),
+        # Batch folding and GQA.
+        (2, 2600, 2600, 4, 2, 128, True),
+        # Cross-attention: K/V fits one block (online path only).
+        (1, 3000, 512, 4, 4, 128, True),
+        # Wan 720p single-device cross-attention: the largest query block,
+        # sized by the VMEM cap.
+        (1, 75600, 512, 1, 1, 128, True),
+        # Non-lane-aligned head_dim and fixed-m paths keep seq_axis=2 without
+        # column-heads.
+        (1, 2304, 2304, 2, 2, 64, True),
+        (1, 4133, 4133, 24, 24, 128, True),
+        # Lane-aligned head_dim with use_fixed_m=False takes the column-heads path.
+        (1, 69632, 512, 1, 1, 128, False),
+        # Short full-extent block_q (not a multiple of 128) on the column-heads
+        # and non-column paths to cover the in-kernel output transpose.
+        (1, 100, 100, 2, 2, 128, True),
+        (1, 100, 100, 2, 2, 64, True),
     ],
 )
-def test_matches_reference(
-    batch, q_len, kv_len, heads, kv_heads, head_dim, fixed_m, uniform
-):
+def test_matches_reference(batch, q_len, kv_len, heads, kv_heads, head_dim, fixed_m):
     q, k, v = _inputs(batch, q_len, kv_len, heads, kv_heads, head_dim)
     scale = 1.0 / math.sqrt(head_dim)
     out = jax.jit(
-        lambda q, k, v: flash_attention_bshd(
-            q, k, v, scale=scale, use_fixed_m=fixed_m, uniform_fixed_m=uniform
-        )
+        lambda q, k, v: flash_attention_bshd(q, k, v, scale=scale, use_fixed_m=fixed_m)
     )(q, k, v)
     assert out.dtype == jnp.bfloat16
     _check(out, _reference(q, k, v, scale))
 
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize(
-    "seq_len,heads,kv_heads,fixed_m,uniform",
-    [
-        (4133, 4, 2, False, False),
-        (18900, 2, 1, False, False),
-        (18900, 2, 1, True, True),
-    ],
-)
-def test_residual_mode_matches_reference(seq_len, heads, kv_heads, fixed_m, uniform):
-    q, k, v = _inputs(1, seq_len, seq_len, heads, kv_heads, 128, seed=3)
-    scale = 1.0 / math.sqrt(128)
-
-    def _run(q, k, v):
-        q, k, v = (jnp.swapaxes(x, 1, 2) for x in (q, k, v))
-        return partial_to_lse(
-            *residual_flash_attention_bhsd(
-                q, k, v, scale=scale, use_fixed_m=fixed_m, uniform_fixed_m=uniform
-            )
-        )
-
-    o_norm, lse = jax.jit(_run)(q, k, v)
-    assert o_norm.dtype == lse.dtype == jnp.float32
-    _check(jnp.swapaxes(o_norm, 1, 2), _reference(q, k, v, scale))
-
-    k_rep = jnp.repeat(k, heads // kv_heads, axis=2).astype(jnp.float32)
-    s = jnp.einsum("bqhd,bkhd->bhqk", q.astype(jnp.float32), k_rep) * scale
-    ref_lse = jax.nn.logsumexp(s, axis=-1, keepdims=True) * LOG2_E
-    np.testing.assert_allclose(np.asarray(lse), np.asarray(ref_lse), atol=1e-2)
-
-
-@pytest.mark.tpu_test
 def test_outlier_heads_fall_back_to_online():
+    """Heads above the fixed-m gate must stay exact via online softmax."""
     q, k, v = _inputs(1, 4133, 4133, 4, 4, 128, seed=1)
+    # Head 0 gets logits far above the gate; keys get a large common offset
+    # (removed by the mean-centring) on head 1.
     q = q.at[:, :, 0].multiply(12.0)
     k = k.at[:, :, 1].add(3.0)
     scale = 1.0 / math.sqrt(128)
@@ -245,17 +113,17 @@ def test_outlier_heads_fall_back_to_online():
         )
     )[1]
     assert flags[0] == 0.0 and flags[1:].min() == 1.0
-    for uniform in (False, True):
-        out = jax.jit(
-            lambda q, k, v, u=uniform: flash_attention_bshd(
-                q, k, v, scale=scale, uniform_fixed_m=u
-            )
-        )(q, k, v)
-        _check(out, _reference(q, k, v, scale))
+    out = jax.jit(lambda q, k, v: flash_attention_bshd(q, k, v, scale=scale))(q, k, v)
+    _check(out, _reference(q, k, v, scale))
 
 
-@pytest.mark.tpu_test
 def test_fixed_m_gate_boundary_accuracy(monkeypatch):
+    # Verify per-row accuracy on inputs with a 1e3x dynamic range of query row
+    # norms (geomspace 1e-3..1.0): Head 0 sits just below FIXED_M_SAFE_BOUND
+    # (fixed-m fast path) and Head 1 sits in (210, 213) where the old 213 gate
+    # flushed low-norm rows to zero.
+    import vllm_omni_torchtpu.kernels.diffusion_attention.kernel as kernel_mod
+
     rng = np.random.default_rng(0)
     seq_len, num_heads, head_dim = 4133, 2, 128
     scale = 1.0 / math.sqrt(head_dim)
@@ -263,6 +131,7 @@ def test_fixed_m_gate_boundary_accuracy(monkeypatch):
     k_raw = rng.normal(size=(1, seq_len, num_heads, head_dim)).astype(np.float32)
     k_centered = k_raw - k_raw.mean(axis=1, keepdims=True)
     k = jnp.asarray(k_centered, dtype=jnp.bfloat16)
+    # The kernel's fixed-m bound uses f32 scaled queries and f32 centred keys.
     k32 = k.astype(jnp.float32)
     k_smoothed = k32 - k32.mean(axis=1, keepdims=True)
 
@@ -304,6 +173,108 @@ def test_fixed_m_gate_boundary_accuracy(monkeypatch):
     row_rel_err = np.abs(out - ref).max(axis=-1) / ref_row_max
     assert row_rel_err.max() < 3e-2
 
+    # Must-fail calibration check: raising the gate back to 213.0 routes Head 1
+    # through fixed-m, flushing its low-norm query rows on TPU.
+    monkeypatch.setattr(kernel_mod, "FIXED_M_SAFE_BOUND", 213.0)
+    out_213 = np.asarray(
+        flash_attention_bshd(q, k, v, scale=scale).astype(jnp.float32),
+        dtype=np.float64,
+    )
+    head1_row_rel_err = (
+        np.abs(out_213[0, :, 1, :] - ref[0, :, 1, :]).max(axis=-1)
+        / ref_row_max[0, :, 1]
+    )
+    assert head1_row_rel_err.max() > 0.05
+
+
+def _bf16(x):
+    return np.asarray(jnp.asarray(x, jnp.float32).astype(jnp.bfloat16), np.float64)
+
+
+@pytest.mark.parametrize(
+    "seq_len,heads,kv_heads,blocks",
+    [
+        # GQA; autotuned blocks leave a partial last Q and KV block.
+        (4133, 4, 2, None),
+        # Block-size override path: 37-row partial last Q block, KV block and
+        # KV compute sub-block.
+        (4133, 4, 2, {"block_q": 1024, "block_kv": 1024, "block_kv_compute": 512}),
+        # A measured ring shard (its v7x override when run on v7x), with GQA.
+        (18900, 2, 1, None),
+    ],
+)
+def test_residual_mode_matches_reference(monkeypatch, seq_len, heads, kv_heads, blocks):
+    """emit_residuals=True returns f32 unnormalized o and the m / l residuals."""
+    import vllm_omni_torchtpu.kernels.diffusion_attention.kernel as kernel_mod
+
+    if blocks is not None:
+        key = (bs.detect_spec().generation, seq_len, seq_len)
+        monkeypatch.setitem(kernel_mod._RING_MEASURED_BLOCK_OVERRIDES, key, blocks)
+    q, k, v = (
+        jnp.swapaxes(x, 1, 2)
+        for x in _inputs(1, seq_len, seq_len, heads, kv_heads, 128, seed=3)
+    )
+    scale = 1.0 / math.sqrt(128)
+    o_un, m, l_sum = jax.jit(
+        lambda q, k, v: residual_flash_attention_bhsd(q, k, v, scale=scale)
+    )(q, k, v)
+    ref_o_un, ref_m, ref_l_sum = residual_reference_bhsd(q, k, v, scale=scale)
+
+    assert o_un.dtype == m.dtype == l_sum.dtype == jnp.float32
+    assert o_un.shape == ref_o_un.shape == (1, heads, seq_len, 128)
+    assert m.shape == ref_m.shape == (1, heads, seq_len, 1)
+    assert l_sum.shape == ref_l_sum.shape == (1, heads, seq_len, 1)
+    np.testing.assert_allclose(np.asarray(m), np.asarray(ref_m), rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(
+        np.asarray(l_sum), np.asarray(ref_l_sum), rtol=5e-3, atol=1e-3
+    )
+    _check(o_un, ref_o_un)
+    _check(o_un / l_sum, ref_o_un / ref_l_sum)
+
+
+@pytest.mark.parametrize("fixed_m", [True, False])
+def test_error_at_bf16_floor(fixed_m):
+    """Per-row error vs float64 stays at the floor of a bf16-output kernel.
+
+    Large logits and keys with a common offset, as in Wan's attention, make
+    any extra bf16 rounding of the kernel's inputs (pre-scaled q, centred k)
+    show up several times above the floor: the error of rounding the
+    normalized probabilities and the output to bf16.
+    """
+    q, k, v = _inputs(1, 4133, 4133, 2, 2, 128, seed=2)
+    q = (q.astype(jnp.float32) * 4.0).astype(jnp.bfloat16)
+    k = (k.astype(jnp.float32) + 0.6).astype(jnp.bfloat16)
+    scale = 1.0 / math.sqrt(128)
+    rows = np.random.default_rng(0).choice(4133, size=128, replace=False)
+    qn, kn, vn = (np.asarray(x, np.float64) for x in (q, k, v))
+    ref, floor = [], []
+    for h in range(2):
+        s = qn[0, rows, h] @ kn[0, :, h].T * scale
+        p = np.exp(s - s.max(axis=-1, keepdims=True))
+        p /= p.sum(axis=-1, keepdims=True)
+        ref.append(p @ vn[0, :, h])
+        floor.append(_bf16(_bf16(p) @ vn[0, :, h]))
+    ref, floor = np.stack(ref, axis=1), np.stack(floor, axis=1)
+
+    def max_row_rel(out):
+        err = np.abs(out - ref).max(axis=-1)
+        return (err / np.abs(ref).max(axis=-1)).max()
+
+    if fixed_m:
+        mk = fixed_m_operands(
+            q.astype(jnp.float32) * (scale * LOG2_E),
+            k,
+            gate=FIXED_M_SAFE_BOUND,
+            seq_axis=1,
+        )
+        assert np.array_equal(np.asarray(mk[1]), [1.0, 1.0])
+
+    out = jax.jit(
+        lambda q, k, v: flash_attention_bshd(q, k, v, scale=scale, use_fixed_m=fixed_m)
+    )(q, k, v)
+    out = np.asarray(out.astype(jnp.float32), np.float64)[0, rows]
+    assert max_row_rel(out) < 1.5 * max_row_rel(floor)
+
 
 def test_block_sizes():
     spec = bs.V7_SPEC
@@ -313,8 +284,67 @@ def test_block_sizes():
     assert fixed["block_q"] <= 4096
     assert fixed["block_q"] % spec.mxu_dim == 0
     assert online["block_q"] > fixed["block_q"]
+    # K/V shorter than the safe tile uses one full-extent block.
     cross = bs.autotune_block_sizes(32760, 128, 2, spec, 512)
     assert cross["block_kv"] == cross["block_kv_compute"] == 512
     assert bs.autotune_block_sizes(32760, 128, 2, spec, 769)["block_kv"] == 769
+    # Short queries use one full-extent block.
     tiny = bs.autotune_block_sizes(100, 128, 2, spec, 100)
     assert tiny["block_q"] == 100 and tiny["block_kv"] == 100
+
+
+@pytest.mark.parametrize("kv_len", [4133, 512])
+@pytest.mark.parametrize("fixed_m", [True, False])
+def test_prescaled_log2_matches_reference(fixed_m, kv_len):
+    """Pre-scaled Q with scale=1/LOG2_E matches the f32 attention reference."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(4), 3)
+    q32 = jax.random.normal(kq, (1, 4133, 4, 128), jnp.float32)
+    k = jax.random.normal(kk, (1, kv_len, 4, 128), jnp.float32).astype(jnp.bfloat16)
+    v = jax.random.normal(kv, (1, kv_len, 4, 128), jnp.float32).astype(jnp.bfloat16)
+    scale = 1.0 / math.sqrt(128)
+    c = scale * LOG2_E
+    q_prescaled = (q32 * c).astype(jnp.bfloat16)
+    if fixed_m and kv_len == 4133:
+        flags = np.asarray(
+            fixed_m_operands(
+                q_prescaled.astype(jnp.float32),
+                k,
+                gate=FIXED_M_SAFE_BOUND,
+                seq_axis=1,
+            )
+        )[1]
+        assert np.array_equal(flags, np.ones(4, dtype=np.float32))
+    out = jax.jit(
+        lambda q, k, v: flash_attention_bshd(
+            q, k, v, scale=1.0 / LOG2_E, use_fixed_m=fixed_m
+        )
+    )(q_prescaled, k, v)
+    _check(out, _reference(q_prescaled.astype(jnp.float32) / c, k, v, scale))
+
+
+def test_prescaled_log2_outlier_head_falls_back_to_online():
+    """Pre-scaled outlier head exceeds fixed-m gate and matches reference."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(4), 3)
+    shape = (1, 4133, 4, 128)
+    q32 = jax.random.normal(kq, shape, jnp.float32)
+    k = jax.random.normal(kk, shape, jnp.float32).astype(jnp.bfloat16)
+    v = jax.random.normal(kv, shape, jnp.float32).astype(jnp.bfloat16)
+    scale = 1.0 / math.sqrt(128)
+    c = scale * LOG2_E
+    q_prescaled = (q32 * c).astype(jnp.bfloat16)
+    q_prescaled = q_prescaled.at[:, :, 0].multiply(15.0)
+    flags = np.asarray(
+        fixed_m_operands(
+            q_prescaled.astype(jnp.float32),
+            k,
+            gate=FIXED_M_SAFE_BOUND,
+            seq_axis=1,
+        )
+    )[1]
+    assert flags[0] == 0.0 and flags[1:].min() == 1.0
+    out = jax.jit(
+        lambda q, k, v: flash_attention_bshd(
+            q, k, v, scale=1.0 / LOG2_E, use_fixed_m=True
+        )
+    )(q_prescaled, k, v)
+    _check(out, _reference(q_prescaled.astype(jnp.float32) / c, k, v, scale))

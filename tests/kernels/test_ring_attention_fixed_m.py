@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
     FIXED_M_RECENTER,
     LOG2_E,
     LSE_EPS,

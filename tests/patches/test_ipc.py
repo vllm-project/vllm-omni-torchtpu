@@ -192,8 +192,8 @@ def test_fast_u8_d2h_and_zero_copy_shm_default_off(
     monkeypatch.setattr(
         diffusion_ipc, "_pack_tensor_if_large", _UPSTREAM_PACK_TENSOR_IF_LARGE
     )
-    ipc_patches._patch_diffusion_ipc_cpu_pack()
-    ipc_patches._patch_diffusion_ipc_cpu_pack()  # idempotent
+    ipc_patches._patch_tpu_ipc_fast_pack()
+    ipc_patches._patch_tpu_ipc_fast_pack()  # idempotent
 
     monkeypatch.delenv("VLLM_OMNI_TPU_FAST_U8_D2H", raising=False)
     monkeypatch.delenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", raising=False)
@@ -424,7 +424,7 @@ def test_o2_failure_atomicity_releases_pooled_slot_without_unlinking(
     monkeypatch.setattr(
         diffusion_ipc, "_pack_tensor_if_large", _UPSTREAM_PACK_TENSOR_IF_LARGE
     )
-    ipc_patches._patch_diffusion_ipc_cpu_pack()
+    ipc_patches._patch_tpu_ipc_fast_pack()
 
     pool = ipc_patches._TpuShmPool()
     monkeypatch.setattr(ipc_patches, "_TPU_SHM_POOL", pool)
@@ -476,6 +476,8 @@ def test_o2_cross_process_spawn_roundtrip_and_cleanup(
 ) -> None:
     """Verify real multi-process (spawn) Worker -> Parent pooled SHM IPC."""
     monkeypatch.setenv("VLLM_OMNI_TPU_FAST_U8_D2H", "1")
+    # The engine process installs the unpack hooks only with this flag.
+    monkeypatch.setenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_SLOTS", "2")
 
     pool = ipc_patches._TpuShmPool()
@@ -552,7 +554,7 @@ def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         diffusion_ipc, "_unlink_shm_handle", _UPSTREAM_UNLINK_SHM_HANDLE
     )
-    ipc_patches._patch_diffusion_ipc_cpu_pack()
+    ipc_patches._patch_tpu_ipc_fast_pack()
 
     pool = ipc_patches._TpuShmPool()
     monkeypatch.setattr(ipc_patches, "_TPU_SHM_POOL", pool)

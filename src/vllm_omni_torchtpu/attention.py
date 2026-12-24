@@ -19,33 +19,88 @@ sequence lengths. Masked, causal, or non-bf16 calls fall back with a
 one-time warning to ``TpuSDPAImpl`` (PyTorch SDPA). ``TpuSDPAImpl`` runs
 query-broadcast masked calls under ``sdpa_kernel(SDPBackend.MATH)``, which on torch_tpu
 selects the StableHLO SDPA lowering.
-
-``tpu_ring_flash_attention`` runs vLLM-Omni's ring attention
-(``ring_degree > 1``) through the same kernel, rotating K/V between ranks
-inside one Pallas op.
 """
 
 import functools
 import math
 from contextlib import nullcontext
-from functools import cache as run_once
-from typing import Any, cast
+from typing import Any
 
 import jax
+import numpy as np
 import torch
 from jax.sharding import PartitionSpec
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch_tpu._internal import pallas
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
+from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import flash_attention_bshd
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    ring_flash_attention_bhsd,
-    ring_flash_attention_bshd,
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    LOG2_E,
+    flash_attention_bshd,
+    ring_ulysses_flash_attention_bshd,
 )
 
 logger = init_logger(__name__)
+
+
+class RingCfgLaneMismatchError(RuntimeError):
+    """Raised when ring attention partners do not belong to the same CFG lane."""
+
+
+@functools.cache
+def _validate_ring_mesh_ranks_cached(
+    outer_size: int, ring_size: int, uly_size: int
+) -> None:
+    from vllm_omni.diffusion.distributed import parallel_state as ps
+
+    rank = int(torch.distributed.get_rank())
+    world = int(torch.distributed.get_world_size())
+    if world != outer_size * ring_size * uly_size:
+        raise RingCfgLaneMismatchError(
+            f"World size {world} does not match ring mesh shape "
+            f"({outer_size}, {ring_size}, {uly_size})."
+        )
+    sp_group = ps.get_sp_group()
+    ring_ranks = [
+        int(r) for r in torch.distributed.get_process_group_ranks(sp_group.ring_group)
+    ]
+    uly_ranks = [
+        int(r)
+        for r in torch.distributed.get_process_group_ranks(sp_group.ulysses_group)
+    ]
+    mesh = np.arange(world).reshape(outer_size, ring_size, uly_size)
+    b_idx, r_idx, u_idx = np.unravel_index(rank, mesh.shape)
+    ring_fiber = mesh[b_idx, :, u_idx].tolist()
+    uly_fiber = mesh[b_idx, r_idx, :].tolist()
+    if ps.is_cfg_group_initialized():
+        cfg_ranks = [int(r) for r in ps.get_cfg_group().ranks]
+        overlap = sorted(
+            ((set(ring_ranks) | set(ring_fiber)) & set(cfg_ranks)) - {rank}
+        )
+        if overlap:
+            raise RingCfgLaneMismatchError(
+                f"Rank {rank} ring partners {ring_ranks} (mesh fiber {ring_fiber}) "
+                f"span multiple CFG lanes (overlap CFG group {cfg_ranks} on {overlap})."
+            )
+    if ring_ranks != ring_fiber or uly_ranks != uly_fiber:
+        raise RingCfgLaneMismatchError(
+            f"Rank {rank} distributed SP groups (ring={ring_ranks}, uly={uly_ranks}) "
+            f"do not match rank-aligned mesh ({outer_size}, {ring_size}, {uly_size}) "
+            f"fibers (ring={ring_fiber}, uly={uly_fiber})."
+        )
+
+
+def validate_ring_mesh_groups(outer_size: int, ring_size: int, uly_size: int) -> None:
+    """Checks that upstream ring/Ulysses/CFG groups match the rank-aligned mesh."""
+    if ring_size <= 1 or not torch.distributed.is_initialized():
+        return
+    from vllm_omni.diffusion.distributed import parallel_state as ps
+
+    if getattr(ps, "_SP", None) is None:
+        return
+    _validate_ring_mesh_ranks_cached(outer_size, ring_size, uly_size)
 
 
 class TpuSDPAImpl(SDPAImpl):
@@ -105,50 +160,36 @@ class TpuSDPABackend(SDPABackend):
         return TpuSDPAImpl
 
 
-@run_once
-def _flash_attention_op(qk_prescaled: bool = False):
-    """Builds the torch custom op wrapping the Pallas kernel (once, eagerly)."""
-    op_name = (
-        "pallas::diffusion_flash_attention_prescaled"
-        if qk_prescaled
-        else "pallas::diffusion_flash_attention"
-    )
+_flash_attention: Any = None
 
+
+def _flash_attention_op():
+    """Builds the torch custom op wrapping the Pallas kernel (once).
+
+    Not functools.cache: Dynamo ignores that wrapper and re-traces the op
+    builder inside compiled DiT forwards (a graph break). After the first
+    eager call, Dynamo reads the built op from this global.
+    """
+    global _flash_attention
+    if _flash_attention is None:
+        _flash_attention = _build_flash_attention_op()
+    return _flash_attention
+
+
+def _build_flash_attention_op():
     def diffusion_flash_attention(
         q: jax.Array, k: jax.Array, v: jax.Array, scale: float
     ) -> jax.Array:
-        return flash_attention_bshd(q, k, v, scale=scale, qk_prescaled=qk_prescaled)
+        return flash_attention_bshd(q, k, v, scale=scale)
 
-    op = pallas.jax_op(op_name, diffusion_flash_attention)
+    op = pallas.jax_op("pallas::diffusion_flash_attention", diffusion_flash_attention)
     op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1])))
     return op
 
 
-@run_once
-def _flash_attention_masked_op(kv_seq_len: int, qk_prescaled: bool = False):
-    """Builds a Pallas flash attention op masking trailing K/V pad tokens."""
-    from vllm_omni_torchtpu.ulysses_bhsd import flash_attention_bhsd_local
-
-    def diffusion_flash_attention_masked(
-        q: jax.Array, k: jax.Array, v: jax.Array, scale: float
-    ) -> jax.Array:
-        out = flash_attention_bhsd_local(
-            q.swapaxes(1, 2),
-            k.swapaxes(1, 2),
-            v.swapaxes(1, 2),
-            scale=scale,
-            kv_seq_len=kv_seq_len,
-            qk_prescaled=qk_prescaled,
-        )
-        return out.transpose(0, 3, 1, 2).astype(q.dtype)
-
-    ps = "_prescaled" if qk_prescaled else ""
-    op = pallas.jax_op(
-        f"pallas::diffusion_flash_attention_kv{kv_seq_len}{ps}",
-        diffusion_flash_attention_masked,
-    )
-    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1])))
-    return op
+# AttentionMetadata.extra flag signaling that query already carries
+# softmax_scale * log2(e); only TpuFlashAttentionImpl.forward honours it.
+Q_PRESCALED_LOG2_KEY = "_tpu_q_prescaled_log2"
 
 
 class TpuFlashAttentionImpl(TpuSDPAImpl):
@@ -156,9 +197,25 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Build the ops outside any compiled region.
+        # Build the op outside any compiled region.
         self._op = _flash_attention_op()
-        self._prescaled_op: Any | None = None
+
+    def _sdpa_fallback_reason(
+        self,
+        dtype: torch.dtype,
+        attn_metadata: Any | None,
+    ) -> str | None:
+        attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
+        # TODO: Revisit this fallback once torch_tpu SDPA lets callers select its
+        # flash kernel and supports masks; until then masked, causal and non-bf16
+        # calls take PyTorch SDPA.
+        if self.causal:
+            return "causal=True"
+        if attn_mask is not None:
+            return "attn_mask is not None"
+        if dtype != torch.bfloat16:
+            return f"query.dtype={dtype} (requires torch.bfloat16)"
+        return None
 
     def _needs_sdpa_fallback(
         self,
@@ -166,22 +223,15 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
         key: torch.Tensor,
         attn_metadata: Any | None,
     ) -> bool:
-        attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
-        # TODO: Revisit this fallback once torch_tpu SDPA lets callers select its
-        # flash kernel and supports masks; until then masked, causal and non-bf16
-        # calls take PyTorch SDPA.
-        if self.causal:
-            reason = "causal=True"
-        elif attn_mask is not None:
-            reason = "attn_mask is not None"
-        elif query.dtype != torch.bfloat16:
-            reason = f"query.dtype={query.dtype} (requires torch.bfloat16)"
-        else:
+        reason = self._sdpa_fallback_reason(query.dtype, attn_metadata)
+        if reason is None:
             return False
-        logger.warning_once(
-            "TpuFlashAttentionImpl falling back to PyTorch SDPA (%s).",
-            reason,
-        )
+        # Logging inside a compiled DiT forward is a graph break.
+        if not torch.compiler.is_compiling():
+            logger.warning_once(
+                "TpuFlashAttentionImpl falling back to PyTorch SDPA (%s).",
+                reason,
+            )
         return True
 
     def forward(
@@ -197,29 +247,20 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
                 f"num_heads ({query.shape[2]}) must be a multiple of "
                 f"num_kv_heads ({key.shape[2]})"
             )
-        if self._needs_sdpa_fallback(query, key, attn_metadata):
-            return super().forward(query, key, value, attn_metadata)
-        qk_prescaled = bool(getattr(self, "_tpu_qk_prescaled", False))
-        from vllm_omni_torchtpu.wan_lane_pad import (
-            padded_self_attn_kv_seq_len,
-            wan_lane_pad_enabled,
+        extra = (
+            getattr(attn_metadata, "extra", None) if attn_metadata is not None else None
         )
-
-        if wan_lane_pad_enabled():
-            kv_len = padded_self_attn_kv_seq_len(
-                query.shape[1], key.shape[1], ring_size=1
-            )
-            if kv_len is not None:
-                return _flash_attention_masked_op(kv_len, qk_prescaled)(
-                    query, key, value, self.softmax_scale
+        prescaled = isinstance(extra, dict) and bool(extra.get(Q_PRESCALED_LOG2_KEY))
+        if self._needs_sdpa_fallback(query, key, attn_metadata):
+            if prescaled:
+                raise RuntimeError(
+                    "Q_PRESCALED_LOG2_KEY was set on a call that fell back to "
+                    "SDPA; keep rope._q_prescale_factor in sync with "
+                    "_needs_sdpa_fallback."
                 )
-        if qk_prescaled:
-            if self._prescaled_op is None:
-                self._prescaled_op = _flash_attention_op(True)
-            op = self._prescaled_op
-        else:
-            op = self._op
-        return op(query, key, value, self.softmax_scale)
+            return super().forward(query, key, value, attn_metadata)
+        eff_scale = 1.0 / LOG2_E if prescaled else self.softmax_scale
+        return self._op(query, key, value, eff_scale)
 
 
 class TpuFlashAttentionBackend(SDPABackend):
@@ -246,51 +287,29 @@ def uses_tpu_flash_diffusion_backend(backend_name: str | None) -> bool:
 
 
 @functools.cache
-def _ring_attention_op(
+def _ring_ulysses_attention_op(
     outer_size: int,
     ring_size: int,
     uly_size: int,
-    *,
-    is_bhsd: bool = False,
-    qk_prescaled: bool = False,
-    q_seq_len: int | None = None,
-    kv_seq_len: int | None = None,
+    fuse_ulysses: bool,
 ):
-    """Builds the torch custom op wrapping the Pallas ring attention kernel.
-
-    vLLM-Omni lays out sequence-parallel ranks as (cfg, ring, ulysses), so
-    ring partners are ``uly_size`` ranks apart. Ulysses has already moved
-    heads before ``run_attention``; each ``uly`` shard runs its own ring over
-    its slice of heads.
-    """
-    mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
+    """Builds the torch custom op wrapping the 2D Ring-Ulysses Pallas kernel."""
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    mesh = pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
         mesh_shape=(outer_size, ring_size, uly_size),
     )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
-    ring_impl = ring_flash_attention_bhsd if is_bhsd else ring_flash_attention_bshd
+    uly_axis = "uly" if fuse_ulysses else None
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
-        from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-            _accepts_kwarg,
-        )
-
-        extra: dict[str, Any] = {}
-        if _accepts_kwarg(ring_impl, "qk_prescaled"):
-            extra["qk_prescaled"] = bool(qk_prescaled)
-        elif qk_prescaled:
-            extra["qk_prescaled"] = True
-        if q_seq_len is not None:
-            extra["q_seq_len"] = q_seq_len
-        if kv_seq_len is not None:
-            extra["kv_seq_len"] = kv_seq_len
-        out = ring_impl(
+        out = ring_ulysses_flash_attention_bshd(
             q[0, 0, 0],
             k[0, 0, 0],
             v[0, 0, 0],
             ring_axis="ring",
+            uly_axis=uly_axis,
             scale=scale,
-            **extra,
         )
         return out[None, None, None]
 
@@ -303,17 +322,8 @@ def _ring_attention_op(
             check_vma=False,
         )(q, k, v)
 
-    layout = "_bhsd" if is_bhsd else ""
-    ps = "_prescaled" if qk_prescaled else ""
-    seq_tag = (
-        f"_q{q_seq_len or 0}_kv{kv_seq_len or 0}"
-        if (q_seq_len is not None or kv_seq_len is not None)
-        else ""
-    )
-    op_name = (
-        f"pallas::diffusion_ring_attn_{outer_size}_{ring_size}_{uly_size}"
-        f"{layout}{ps}{seq_tag}"
-    )
+    mode = "ring_ulysses" if fuse_ulysses else "ring"
+    op_name = f"pallas::diffusion_{mode}_attn_{outer_size}_{ring_size}_{uly_size}"
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
@@ -323,20 +333,7 @@ def _ring_attention_op(
         input_partition_specs=(spec, spec, spec, None),
         output_partition_specs=(spec,),
     )
-    if is_bhsd and q_seq_len is not None:
-        op.register_fake(
-            lambda q, k, v, scale: q.new_empty((*q.shape[:5], q_seq_len, v.shape[-1]))
-        )
-    elif not is_bhsd and q_seq_len is not None:
-        op.register_fake(
-            lambda q, k, v, scale: q.new_empty(
-                (*q.shape[:4], q_seq_len, q.shape[5], v.shape[-1])
-            )
-        )
-    else:
-        op.register_fake(
-            lambda q, k, v, scale: q.new_empty((*q.shape[:6], v.shape[-1]))
-        )
+    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:6], v.shape[-1])))
     return op
 
 
@@ -349,11 +346,9 @@ def tpu_ring_flash_attention(
     ring_size: int,
     uly_size: int = 1,
     outer_size: int | None = None,
-    qk_prescaled: bool = False,
-    q_seq_len: int | None = None,
-    kv_seq_len: int | None = None,
+    fuse_ulysses: bool = False,
 ) -> torch.Tensor:
-    """Runs Pallas ring flash attention on TPU over (B, S, H, D) inputs."""
+    """Runs 1D ring or fused 2D Ring-Ulysses flash attention on TPU."""
     if query.shape[2] % key.shape[2] != 0:
         raise ValueError(
             f"num_heads ({query.shape[2]}) must be a multiple of "
@@ -368,69 +363,13 @@ def tpu_ring_flash_attention(
             else ring_size * uly_size
         )
         outer_size = max(1, world_size // (ring_size * uly_size))
-    if not qk_prescaled and q_seq_len is None and kv_seq_len is None:
-        op = _ring_attention_op(outer_size, ring_size, uly_size)
-    else:
-        op = _ring_attention_op(
-            outer_size,
-            ring_size,
-            uly_size,
-            is_bhsd=False,
-            qk_prescaled=qk_prescaled,
-            q_seq_len=q_seq_len,
-            kv_seq_len=kv_seq_len,
-        )
+    fuse = bool(fuse_ulysses and uly_size > 1)
+    op = _ring_ulysses_attention_op(outer_size, ring_size, uly_size, fuse)
     q = query.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
     k = key.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
     v = value.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
     out = op(q, k, v, float(scale))
-    out_seq = q_seq_len if q_seq_len is not None else query.shape[1]
-    return out.reshape(query.shape[0], out_seq, query.shape[2], value.shape[-1])
-
-
-def tpu_ring_flash_attention_bhsd(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float | None,
-    *,
-    ring_size: int,
-    uly_size: int = 1,
-    outer_size: int | None = None,
-    qk_prescaled: bool = False,
-    q_seq_len: int | None = None,
-    kv_seq_len: int | None = None,
-) -> torch.Tensor:
-    """Runs Pallas ring flash attention on TPU over head-major (B, H, S, D) inputs."""
-    if query.shape[1] % key.shape[1] != 0:
-        raise ValueError(
-            f"num_heads ({query.shape[1]}) must be a multiple of "
-            f"num_kv_heads ({key.shape[1]})"
-        )
-    if scale is None:
-        scale = 1.0 / math.sqrt(query.shape[-1])
-    if outer_size is None:
-        world_size = (
-            torch.distributed.get_world_size()
-            if torch.distributed.is_initialized()
-            else ring_size * uly_size
-        )
-        outer_size = max(1, world_size // (ring_size * uly_size))
-    op = _ring_attention_op(
-        outer_size,
-        ring_size,
-        uly_size,
-        is_bhsd=True,
-        qk_prescaled=qk_prescaled,
-        q_seq_len=q_seq_len,
-        kv_seq_len=kv_seq_len,
-    )
-    q = query.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
-    k = key.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
-    v = value.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
-    out = op(q, k, v, float(scale))
-    out_seq = q_seq_len if q_seq_len is not None else query.shape[2]
-    return out.reshape(query.shape[0], query.shape[1], out_seq, value.shape[-1])
+    return out.reshape(*query.shape[:3], value.shape[-1])
 
 
 def can_run_tpu_ring_attention(
@@ -443,7 +382,8 @@ def can_run_tpu_ring_attention(
     causal: bool = False,
 ) -> bool:
     """Whether a RingParallelAttention call fits the TPU Pallas ring kernel."""
-    if not uses_tpu_flash_diffusion_backend(ring_runner.attn_backend_pref):
+    pref = getattr(ring_runner, "attn_backend_pref", None)
+    if not uses_tpu_flash_diffusion_backend(pref):
         return False
     if (
         causal
@@ -465,51 +405,67 @@ def can_run_tpu_ring_attention(
         return False
     if attn_metadata is not None:
         if (
-            attn_metadata.attn_mask is not None
-            or attn_metadata.joint_query is not None
-            or attn_metadata.joint_key is not None
-            or attn_metadata.joint_value is not None
+            getattr(attn_metadata, "attn_mask", None) is not None
+            or getattr(attn_metadata, "joint_query", None) is not None
+            or getattr(attn_metadata, "joint_key", None) is not None
+            or getattr(attn_metadata, "joint_value", None) is not None
         ):
             return False
-        extra = attn_metadata.extra
+        extra = getattr(attn_metadata, "extra", None) or {}
         if (
             extra.get("valid_kv_length") is not None
             or extra.get("gate_compress") is not None
             or extra.get("kv_cache_dtype") not in (None, "float")
         ):
             return False
-    return int(ring_runner._sp_group.ring_world_size) >= 1
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    return int(getattr(sp_group, "ring_world_size", 0)) >= 1
 
 
-_checked_ring_layouts: set[tuple[int, int, int]] = set()
-
-
-def check_ring_rank_layout(sp_group: Any, ring_size: int, uly_size: int) -> None:
-    """Raises unless the ring group matches the op's (cfg, ring, uly) mesh.
-
-    The mesh is row-major, so it pairs the right ranks only when vLLM-Omni's
-    tensor and pipeline parallel sizes are 1 (it orders tp innermost).
-    """
-    dist = torch.distributed
-    ring_group = sp_group.ring_group
-    if not dist.is_initialized() or not isinstance(ring_group, dist.ProcessGroup):
-        return
-    key = (id(ring_group), ring_size, uly_size)
-    if key in _checked_ring_layouts:
-        return
-    block = ring_size * uly_size
-    ranks = dist.get_process_group_ranks(ring_group)
-    base = ranks[0] if ranks else 0
-    expected = [base + r * uly_size for r in range(ring_size)]
+def can_fuse_tpu_ring_ulysses(
+    attn_layer: Any,
+    strategy: Any,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_metadata: Any | None,
+) -> bool:
+    """Whether an Attention forward call can fuse Ulysses all-to-all with Ring."""
+    ring_runner = getattr(attn_layer, "ring_runner", None)
+    if not getattr(attn_layer, "use_ring", False) or ring_runner is None:
+        return False
+    if get_ulysses_mode(default="strict") != "strict":
+        return False
     if (
-        dist.get_world_size() % block != 0
-        or ranks != expected
-        or base // block != expected[-1] // block
+        strategy is getattr(attn_layer, "_no_parallel_strategy", None)
+        or getattr(strategy, "name", None) != "ulysses"
+        or getattr(attn_layer, "_explicit_cross_contract", False)
+        or attn_layer.is_paged_kv_active()
     ):
-        raise NotImplementedError(
-            f"TPU ring attention expects ring group ranks {expected} "
-            f"(cfg x ring x ulysses layout), got {ranks} in world size "
-            f"{dist.get_world_size()}; tensor/pipeline parallel > 1 is not "
-            "supported with TPU ring attention."
-        )
-    _checked_ring_layouts.add(key)
+        return False
+    skip = getattr(getattr(attn_layer, "attention", None), "skip", None)
+    if skip is not None and getattr(skip, "configured", False):
+        return False
+    if (
+        getattr(strategy, "_scatter_idx", 2) != 2
+        or getattr(strategy, "_gather_idx", 1) != 1
+    ):
+        return False
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1))
+    if (
+        uly_size <= 1
+        or query.shape[2] % uly_size != 0
+        or key.shape[2] % uly_size != 0
+        or value.shape[2] % uly_size != 0
+        or (query.shape[2] // uly_size) % (key.shape[2] // uly_size) != 0
+    ):
+        return False
+    return can_run_tpu_ring_attention(
+        ring_runner,
+        query,
+        key,
+        value,
+        attn_metadata,
+        causal=bool(getattr(attn_layer, "causal", False)),
+    )

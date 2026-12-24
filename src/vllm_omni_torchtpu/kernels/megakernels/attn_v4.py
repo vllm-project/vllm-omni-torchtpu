@@ -44,7 +44,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    LOG2_E,
+    RING_V_MAX_BOUND,
+    ring_fixed_m_operands_from_stats,
+    ring_fixed_m_operands_uly_split,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
     DEFAULT_MASK_VALUE,
     FIXED_M_RECENTER,
     FIXED_M_SAFE_BOUND,
@@ -56,12 +62,6 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     _resolve_compiler_flags,
     _splash_vmem_limit_bytes,
     _uly_split_plan,
-)
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    LOG2_E,
-    RING_V_MAX_BOUND,
-    ring_fixed_m_operands_from_stats,
-    ring_fixed_m_operands_uly_split,
 )
 
 NUM_LANES = 128
@@ -1130,7 +1130,7 @@ def ring_flash_attention_uly_split_v4(
             )
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
-            from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+            from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
                 merge_partials,
                 partial_to_lse,
                 residual_flash_attention_uly_split_bhsd,

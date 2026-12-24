@@ -89,7 +89,7 @@ def _install_ffn(block: Any, *, cfg: Any) -> None:
 
     def _run(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         scale, shift = pending.pop("mod")
-        from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+        from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2_onepass import (
             wan_ffn_nouter_v2_op,
         )
 
@@ -134,7 +134,7 @@ def patch_wan_ffn_megakernel() -> None:
     if getattr(WanTransformerBlock.forward, _PATCHED, False):
         return
 
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2_onepass import (
         DEFAULT_NOUTER_V2_CONFIG,
     )
 

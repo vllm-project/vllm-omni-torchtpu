@@ -11,19 +11,33 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Flat 2D-grid Pallas Wan FFN megakernels for TPU v7x.
+"""Flat 2D-grid Wan FFN megakernel pair (``mouter_up`` + rolling ``W_dn``) for TPU v7x.
 
-Uses a single flat ``pallas_call`` per phase so Mosaic keeps weight chunks
-resident across row tiles (with automatic double-buffered prefetch when
-enabled) and compiles one kernel body instead of unrolled chunks. Computes
-exact FP32 tanh-GELU via ``lax.logistic(2u)`` (algebraically identical to
-``0.5 * (1 + tanh(u))``).
+Ported from upstream PR #54 by Jitendra Jalwaniya.
+
+Computes the full ``WanTransformerBlock`` feed-forward sub-block in two flat
+2D-grid Pallas kernels without materializing normalized activations in HBM:
+
+1. ``wan_ffn_up_v2`` (``mouter_up``): M-outer fused ``LN3 + AdaLN3 -> W_up ->
+   FP32 tanh-GELU`` reading ``x`` once into VMEM, peeling ``ci == 0``
+   (norm + dot) from ``ci > 0`` (branch-free steady dot), and optionally using
+   single-pass FP32 variance (``one_pass_norm=True``) and snake ``ci`` traversal.
+2. ``wan_ffn_dn_v2``: flat 2D-grid N-outer ``W_dn + bias + gate * residual``
+   with zero-extra-VMEM peeled rolling 4D weight prefetch (``prefetch_w_dn=True``)
+   or standard Mosaic-buffered fallback (``prefetch_w_dn=False``).
+
+When ``seq_len`` is not divisible by ``lcm(bm_up, bm_dn)`` (e.g. ``S = 18900``
+on ``c2r4``), ``wan_ffn_nouter_v2`` zero-pads ``x`` to ``ceil(S / align) * align``
+and slices ``[:, :seq_len, :]`` back. Because every FFN operation is strictly
+token-wise and ``eps > 0``, rows ``0..S-1`` are bit-unaffected by the padded
+tail rows.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import math
 from typing import Any
 
@@ -34,48 +48,81 @@ from jax.experimental import pallas as pl
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
+
 NUM_SUBLANES = 8
 NUM_LANES = 128
 F32 = jnp.float32
 BF16 = jnp.bfloat16
 
-_GELU_SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
-_GELU_SQRT_2_OVER_PI_X_C = _GELU_SQRT_2_OVER_PI * 0.044715
-
 _SUB_M = 256
 _SUB_N = 256
+_GELU_SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
+_GELU_SQRT_2_OVER_PI_X_C = _GELU_SQRT_2_OVER_PI * 0.044715
+_NEG_2_LOG2E = -2.0 * math.log2(math.e)
 _GELU_2_SQRT_2_OVER_PI = 2.0 * _GELU_SQRT_2_OVER_PI
 _GELU_2_SQRT_2_OVER_PI_X_C = 2.0 * _GELU_SQRT_2_OVER_PI_X_C
 
 
 @dataclasses.dataclass(frozen=True)
 class FfnNOuterV2Config:
-    """Tiling configuration for flat 2D-grid Wan FFN megakernels."""
+    """Tiling and scheduling knobs for ``mouter_up`` + rolling ``W_dn`` FFN.
+
+    Note on ``vmem_limit_bytes``: the default ``59 MiB`` budget was verified on
+    TPU v7x with ``--xla_tpu_scoped_vmem_limit_kib=65472`` in
+    ``LIBTPU_INIT_ARGS``. Because ``_cparams`` only checks against physical
+    VMEM, callers running without that flag should lower ``vmem_limit_bytes``
+    to fit within the default scoped VMEM budget.
+    """
 
     bm_up: int = 512
-    bn_up: int = 1536  # 9 chunks for F=13824 -> fits Buffered(2)
-    bk_up: int = 1024  # divides 5120
-    w_buf_up: int = 2  # 2 = automatic Mosaic weight prefetch; 1 = single-buffered
+    bn_up: int = 1536
+    bk_up: int = 1024
+    w_buf_up: int = 2
     bm_dn: int = 512
-    bn_dn: int = 1024  # 5 chunks for D=5120
-    bk_dn: int = 1536  # divides 13824
+    bn_dn: int = 1024
+    bk_dn: int = 1536
+    w_buf_dn: int = 1
     ep_rows_up: int = 64
     ep_rows_dn: int = 64
-    sub_m_dn: int = 512  # inner dot M tile (256 or 512; must divide bm_dn)
-    sub_n_dn: int = 512  # inner dot N tile (256 or 512; must divide bn_dn)
+    sub_m_dn: int = 512
+    sub_n_dn: int = 512
+    # Peeled contiguous 4D (n_c, n_s, F, sub_n_dn) rolling in-place weight
+    # prefetch hiding inter-chunk weight DMAs inside mi == n_m - 1.
+    prefetch_w_dn: bool = True
     vmem_limit_bytes: int = 59 * 1024 * 1024
-    sub_n_up: int = 512  # inner dot N tile for fused M-outer W_up (256 or 512)
-    norm_rows: int = 16  # rows per VREG group in peeled fused LN3
+    lp_scheduler: bool = False
+    gelu_impl: str = "logistic"  # "tanh" | "logistic" | "exp2"
+    sub_n_up: int = 512
+    norm_rows: int = 16
+    snake_up: bool = True
+    f32_bias_up: bool = True
+    # Single-pass FP32 variance (E[x^2] - mean^2) instead of two-pass centered
+    # sum((x - mean)^2). Matches two-pass closely near zero mean, but cancels
+    # when |mean| >> std (in interpret mode, up-kernel one-pass vs two-pass
+    # rel_l2 is ~1.6e-5 at mean=0/std=1.5, ~6.2e-4 at mean=8/std=0.5, and
+    # ~5.4e-3 at mean=30/std=0.05).
+    one_pass_norm: bool = False
 
 
 DEFAULT_NOUTER_V2_CONFIG = FfnNOuterV2Config()
 
 
-def exact_gelu_f32(y: jax.Array) -> jax.Array:
-    """100% exact FP32 tanh-GELU ``0.5 * y * (1 + tanh(u)) == y * sigmoid(2u)``."""
-    # Exact identity folding power-of-2 factor 2 into C0/C1 (zero extra rounding).
-    u2 = y * (F32(_GELU_2_SQRT_2_OVER_PI) + F32(_GELU_2_SQRT_2_OVER_PI_X_C) * (y * y))
-    return y * lax.logistic(u2)
+def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
+    """FP32 tanh-GELU ``0.5 * y * (1 + tanh(u))`` (exact to FP32 formula)."""
+    if impl == "logistic":
+        # Exact identity: 0.5 * (1 + tanh(u)) == sigmoid(2u), folding exact
+        # power-of-2 factor 2 into C0/C1 (zero extra rounding, -1 VALU op).
+        u2 = y * (
+            F32(_GELU_2_SQRT_2_OVER_PI) + F32(_GELU_2_SQRT_2_OVER_PI_X_C) * (y * y)
+        )
+        return y * lax.logistic(u2)
+    u = y * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (y * y))
+    if impl == "exp2":
+        # Exact identity using v7x native EUP exp2.
+        e = jnp.exp2(jnp.clip(F32(_NEG_2_LOG2E) * u, F32(-126.0), F32(126.0)))
+        return y * lax.reciprocal(F32(1.0) + e)
+    return F32(0.5) * y * (F32(1.0) + lax.tanh(u))
 
 
 def _mouter_norm_up_kernel(
@@ -95,8 +142,16 @@ def _mouter_norm_up_kernel(
     ep_rows: int,
     norm_rows: int,
     eps: float,
+    gelu_impl: str,
+    f32_bias: bool,
+    # Single-pass FP32 variance (E[x^2] - mean^2) instead of two-pass centered
+    # sum((x - mean)^2). Matches two-pass closely near zero mean, but cancels
+    # when |mean| >> std (in interpret mode, up-kernel one-pass vs two-pass
+    # rel_l2 is ~1.6e-5 at mean=0/std=1.5, ~6.2e-4 at mean=8/std=0.5, and
+    # ~5.4e-3 at mean=30/std=0.05).
+    one_pass_norm: bool = False,
 ) -> None:
-    """M-outer fused ``LN3 + AdaLN3 -> W_up -> exact FP32 GELU`` (1x x read).
+    """M-outer fused ``LN3 + AdaLN3 -> W_up -> FP32 tanh-GELU`` (1x x read).
 
     Peels ``ci == 0`` (norm + dot) from ``ci > 0`` (branch-free steady dot) so
     Mosaic overlaps LN3+AdaLN3 with the first chunk's dot instead of inserting
@@ -113,14 +168,22 @@ def _mouter_norm_up_kernel(
             sl = slice(r0, r0 + norm_rows)
             xf = x_ref[sl, :].astype(F32)
             mean = jnp.sum(xf, axis=1, keepdims=True) * F32(inv_d)
-            ex2 = jnp.sum(xf * xf, axis=1, keepdims=True) * F32(inv_d)
-            var = jnp.maximum(ex2 - mean * mean, F32(0.0))
-            rstd = lax.rsqrt(var + F32(eps))
-            xn_vmem[sl, :] = ((xf - mean) * rstd * one_plus_sc + sh_f).astype(BF16)
+            if one_pass_norm:
+                ex2 = jnp.sum(xf * xf, axis=1, keepdims=True) * F32(inv_d)
+                var = jnp.maximum(ex2 - mean * mean, F32(0.0))
+                rstd = lax.rsqrt(var + F32(eps))
+                xn_vmem[sl, :] = ((xf - mean) * rstd * one_plus_sc + sh_f).astype(BF16)
+            else:
+                diff = xf - mean
+                var = jnp.sum(diff * diff, axis=1, keepdims=True) * F32(inv_d)
+                rstd = lax.rsqrt(var + F32(eps))
+                xn_vmem[sl, :] = (diff * rstd * one_plus_sc + sh_f).astype(BF16)
 
     def _dot_body() -> None:
         for sn in range(0, bn, sub_n):
             b_row = b_ref[0:1, sn : sn + sub_n]
+            if not f32_bias:
+                b_row = b_row.astype(BF16)
             acc = lax.dot(
                 xn_vmem[:, 0:bk],
                 w_ref[0:bk, sn : sn + sub_n],
@@ -135,8 +198,12 @@ def _mouter_norm_up_kernel(
                 )
             for r0 in range(0, bm, ep_rows):
                 sl = slice(r0, r0 + ep_rows)
-                h = acc[sl, :] + b_row
-                g_ref[sl, sn : sn + sub_n] = exact_gelu_f32(h).astype(BF16)
+                h = (
+                    acc[sl, :] + b_row
+                    if f32_bias
+                    else (acc[sl, :].astype(BF16) + b_row).astype(F32)
+                )
+                g_ref[sl, sn : sn + sub_n] = exact_gelu_f32(h, gelu_impl).astype(BF16)
 
     @pl.when(ci > 0)
     def _steady() -> None:
@@ -178,6 +245,57 @@ def _emit_dn_epilogue(
             ).astype(BF16)
 
 
+def _dn_kernel(
+    g_ref: Any,  # (bm, F) BF16
+    w_ref: Any,  # (F, bn) BF16
+    b_ref: Any,  # (8, bn) FP32
+    gate_ref: Any,  # (8, bn) FP32
+    x_ref: Any,  # (bm, bn) BF16
+    out_ref: Any,  # (bm, bn) BF16
+    *,
+    bm: int,
+    bn: int,
+    ffn_dim: int,
+    bk: int,
+    ep_rows: int,
+    sub_m: int = _SUB_M,
+    sub_n: int = _SUB_N,
+    gate_is_bf16: bool = False,
+) -> None:
+    n_k = ffn_dim // bk
+    for sn in range(0, bn, sub_n):
+        b_row = b_ref[0:1, sn : sn + sub_n].astype(BF16)
+        g_row = gate_ref[0:1, sn : sn + sub_n]
+        if gate_is_bf16:
+            g_row = g_row.astype(BF16)
+        for sm in range(0, bm, sub_m):
+            acc = lax.dot(
+                g_ref[sm : sm + sub_m, 0:bk],
+                w_ref[0:bk, sn : sn + sub_n],
+                preferred_element_type=F32,
+            )
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    g_ref[sm : sm + sub_m, k_sl],
+                    w_ref[k_sl, sn : sn + sub_n],
+                    preferred_element_type=F32,
+                )
+            _emit_dn_epilogue(
+                acc,
+                b_row,
+                g_row,
+                x_ref,
+                out_ref,
+                sm=sm,
+                sn=sn,
+                sub_m=sub_m,
+                sub_n=sub_n,
+                ep_rows=ep_rows,
+                gate_is_bf16=gate_is_bf16,
+            )
+
+
 def _dn_kernel_peeled_prefetch(
     g_ref: Any,  # (bm, F) BF16
     w_hbm: Any,  # (n_c, n_s, F, sub_n) BF16 in HBM
@@ -199,7 +317,7 @@ def _dn_kernel_peeled_prefetch(
     n_m: int,
     gate_is_bf16: bool,
 ) -> None:
-    """Peeled N-outer ``W_dn`` with zero-extra-VMEM rolling in-place weight prefetch.
+    """Peeled N-outer ``W_dn`` with zero-extra-VMEM rolling weight prefetch.
 
     Peels ``mi == 0`` (lazy per-slice DMA wait) and ``mi == n_m - 1`` (async
     in-place overwrite of each finished slice with ``w[ci + 1, si]``) so the
@@ -306,18 +424,26 @@ def _cparams(
     *,
     dimension_semantics: tuple[str, str] = ("parallel", "parallel"),
 ) -> pltpu.CompilerParams:
-    kw: dict[str, Any] = {
-        "dimension_semantics": dimension_semantics,
-    }
+    kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
     if not interpret:
+        spec = detect_spec()
+        if cfg.vmem_limit_bytes > spec.vmem_bytes:
+            req_mib = cfg.vmem_limit_bytes // (1024 * 1024)
+            spec_mib = spec.vmem_bytes // (1024 * 1024)
+            raise ValueError(
+                f"ffn_nouter_v2 requires {req_mib} MiB VMEM, which exceeds "
+                f"detected {spec.name} VMEM ({spec_mib} MiB)."
+            )
         kw["vmem_limit_bytes"] = cfg.vmem_limit_bytes
         kw["disable_bounds_checks"] = True
         kw["skip_device_barrier"] = True
+        if cfg.lp_scheduler:
+            kw["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
     return pltpu.CompilerParams(**kw)
 
 
 def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> None:
-    checks: tuple[tuple[bool, str], ...] = (
+    checks: list[tuple[bool, str]] = [
         (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
         (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
         (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
@@ -356,7 +482,8 @@ def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> 
             cfg.sub_m_dn % cfg.ep_rows_dn == 0 and cfg.ep_rows_dn % NUM_SUBLANES == 0,
             "ep_dn",
         ),
-    )
+        (cfg.gelu_impl in ("tanh", "logistic", "exp2"), "gelu_impl"),
+    ]
     for ok, name in checks:
         if not ok:
             raise ValueError(f"wan_ffn_nouter_v2: bad {name} in {cfg}.")
@@ -374,7 +501,7 @@ def wan_ffn_up_v2(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
     interpret: bool = False,
 ) -> jax.Array:
-    """``gelu_tanh(W_up(AdaLN3(LN3(x))) + b_up)`` via flat 2D-grid Pallas."""
+    """``gelu_tanh(W_up(AdaLN3(LN3(x))) + b_up)`` via M-outer fused Pallas."""
     batch, seq_len, dim = x.shape
     ffn_dim = b_up.shape[-1]
     _check_cfg(seq_len, dim, ffn_dim, cfg)
@@ -383,13 +510,28 @@ def wan_ffn_up_v2(
         x = with_layout_constraint(x, Layout((0, 1, 2)))
 
     n_chunks = ffn_dim // cfg.bn_up
-    expected_shape = (n_chunks, dim, cfg.bn_up)
-    if w_up.shape != expected_shape:
-        raise ValueError(
-            f"wan_ffn_up_v2 expected 3D chunk-packed weight shape "
-            f"{expected_shape}, got {w_up.shape}."
-        )
     n_m = seq_len // cfg.bm_up
+    if w_up.ndim == 3:
+        expected_shape = (n_chunks, dim, cfg.bn_up)
+        if w_up.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_up_v2: expected 3D w_up shape {expected_shape}, "
+                f"got {w_up.shape}."
+            )
+        chunk_packed = True
+    elif w_up.ndim == 2:
+        expected_shape = (dim, ffn_dim)
+        if w_up.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_up_v2: expected 2D w_up shape {expected_shape}, "
+                f"got {w_up.shape}."
+            )
+        chunk_packed = False
+    else:
+        raise ValueError(
+            f"wan_ffn_up_v2: expected 2D ({dim}, {ffn_dim}) or 3D "
+            f"({n_chunks}, {dim}, {cfg.bn_up}) w_up, got shape {w_up.shape}."
+        )
     b_up_8 = jnp.broadcast_to(
         b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
     )
@@ -398,13 +540,22 @@ def wan_ffn_up_v2(
     w_mode = pl.Buffered(cfg.w_buf_up)
 
     def _ci_map(mi: Any, ci: Any) -> Any:
+        if not cfg.snake_up:
+            return ci
         return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
 
-    w_spec = pl.BlockSpec(
-        (None, dim, cfg.bn_up),
-        lambda mi, ci: (_ci_map(mi, ci), 0, 0),
-        pipeline_mode=w_mode,
-    )
+    if chunk_packed:
+        w_spec = pl.BlockSpec(
+            (None, dim, cfg.bn_up),
+            lambda mi, ci: (_ci_map(mi, ci), 0, 0),
+            pipeline_mode=w_mode,
+        )
+    else:
+        w_spec = pl.BlockSpec(
+            (dim, cfg.bn_up),
+            lambda mi, ci: (0, _ci_map(mi, ci)),
+            pipeline_mode=w_mode,
+        )
     cparams = _cparams(cfg, interpret, dimension_semantics=("arbitrary", "arbitrary"))
 
     def _run_fused(x_2d: jax.Array, sc_2d: jax.Array, sh_2d: jax.Array) -> jax.Array:
@@ -419,6 +570,9 @@ def wan_ffn_up_v2(
                 ep_rows=cfg.ep_rows_up,
                 norm_rows=cfg.norm_rows,
                 eps=eps,
+                gelu_impl=cfg.gelu_impl,
+                f32_bias=cfg.f32_bias_up,
+                one_pass_norm=cfg.one_pass_norm,
             ),
             out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
             grid=(n_m, n_chunks),
@@ -464,7 +618,11 @@ def wan_ffn_dn_v2(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
     interpret: bool = False,
 ) -> jax.Array:
-    """``x_res + gate * (g @ W_dn + b_dn)`` via flat 2D-grid Pallas."""
+    """``x_res + gate * (g @ W_dn + b_dn)`` via flat 2D-grid Pallas.
+
+    When ``cfg.prefetch_w_dn=True``, ``w_dn`` must be 4D
+    ``(n_c, n_s, ffn_dim, sub_n_dn)`` (2D/3D weights are rejected).
+    """
     batch, seq_len, ffn_dim = g.shape
     dim = x_res.shape[-1]
     _check_cfg(seq_len, dim, ffn_dim, cfg)
@@ -473,10 +631,12 @@ def wan_ffn_dn_v2(
         g = with_layout_constraint(g, Layout((0, 1, 2)))
         x_res = with_layout_constraint(x_res, Layout((0, 1, 2)))
 
-    if w_dn.ndim != 4:
+    use_prefetch = cfg.prefetch_w_dn and w_dn.ndim == 4
+    chunk_packed = w_dn.ndim == 3
+    if cfg.prefetch_w_dn and w_dn.ndim != 4:
         raise ValueError(
-            f"wan_ffn_dn_v2 requires 4D (n_c, n_s, F, sub_n) "
-            f"weight, got shape {w_dn.shape}."
+            f"wan_ffn_dn_v2: prefetch_w_dn=True requires 4D "
+            f"(n_c, n_s, F, sub_n) weight, got shape {w_dn.shape}."
         )
     n_chunks = dim // cfg.bn_dn
     n_m = seq_len // cfg.bm_dn
@@ -485,47 +645,111 @@ def wan_ffn_dn_v2(
     gate_b = _pack_vec(gate, dim)
     b_dn_8 = jnp.broadcast_to(b_dn.reshape(1, dim).astype(F32), (NUM_SUBLANES, dim))
 
-    n_s = cfg.bn_dn // cfg.sub_n_dn
-    expected_shape = (n_chunks, n_s, ffn_dim, cfg.sub_n_dn)
-    if w_dn.shape != expected_shape:
-        raise ValueError(
-            f"wan_ffn_dn_v2 expected weight shape {expected_shape}, got {w_dn.shape}."
+    if use_prefetch:
+        n_s = cfg.bn_dn // cfg.sub_n_dn
+        expected_shape = (n_chunks, n_s, ffn_dim, cfg.sub_n_dn)
+        if w_dn.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_dn_v2: prefetch_w_dn=True expected weight shape "
+                f"{expected_shape}, got {w_dn.shape}."
+            )
+        cparams = _cparams(
+            cfg, interpret, dimension_semantics=("arbitrary", "arbitrary")
         )
-    cparams = _cparams(cfg, interpret, dimension_semantics=("arbitrary", "arbitrary"))
 
-    def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
-        return pl.pallas_call(
-            functools.partial(
-                _dn_kernel_peeled_prefetch,
-                bm=cfg.bm_dn,
-                bn=cfg.bn_dn,
-                ffn_dim=ffn_dim,
-                bk=cfg.bk_dn,
-                ep_rows=cfg.ep_rows_dn,
-                sub_m=cfg.sub_m_dn,
-                sub_n=cfg.sub_n_dn,
-                n_c=n_chunks,
-                n_m=n_m,
-                gate_is_bf16=gate_is_bf16,
-            ),
-            out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
-            grid=(n_chunks, n_m),
-            in_specs=[
-                pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
-                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
-                pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
-            ],
-            out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
-            scratch_shapes=[
-                pltpu.VMEM((n_s, ffn_dim, cfg.sub_n_dn), w_dn.dtype),
-                pltpu.SemaphoreType.DMA((n_s,)),
-            ],
-            compiler_params=cparams,
-            interpret=interpret,
-            name="wan_ffn_dn_v2_pf",
-        )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
+        def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
+            return pl.pallas_call(
+                functools.partial(
+                    _dn_kernel_peeled_prefetch,
+                    bm=cfg.bm_dn,
+                    bn=cfg.bn_dn,
+                    ffn_dim=ffn_dim,
+                    bk=cfg.bk_dn,
+                    ep_rows=cfg.ep_rows_dn,
+                    sub_m=cfg.sub_m_dn,
+                    sub_n=cfg.sub_n_dn,
+                    n_c=n_chunks,
+                    n_m=n_m,
+                    gate_is_bf16=gate_is_bf16,
+                ),
+                out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
+                grid=(n_chunks, n_m),
+                in_specs=[
+                    pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                ],
+                out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                scratch_shapes=[
+                    pltpu.VMEM((n_s, ffn_dim, cfg.sub_n_dn), w_dn.dtype),
+                    pltpu.SemaphoreType.DMA((n_s,)),
+                ],
+                compiler_params=cparams,
+                interpret=interpret,
+                name="wan_ffn_dn_v2_pf",
+            )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
+
+    else:
+        w_mode = pl.Buffered(cfg.w_buf_dn)
+        if chunk_packed:
+            expected_shape = (n_chunks, ffn_dim, cfg.bn_dn)
+            if w_dn.shape != expected_shape:
+                raise ValueError(
+                    f"wan_ffn_dn_v2: expected 3D w_dn shape {expected_shape}, "
+                    f"got {w_dn.shape}."
+                )
+            w_spec = pl.BlockSpec(
+                (None, ffn_dim, cfg.bn_dn),
+                lambda ci, mi: (ci, 0, 0),
+                pipeline_mode=w_mode,
+            )
+        elif w_dn.ndim == 2:
+            expected_shape = (ffn_dim, dim)
+            if w_dn.shape != expected_shape:
+                raise ValueError(
+                    f"wan_ffn_dn_v2: expected 2D w_dn shape {expected_shape}, "
+                    f"got {w_dn.shape}."
+                )
+            w_spec = pl.BlockSpec(
+                (ffn_dim, cfg.bn_dn), lambda ci, mi: (0, ci), pipeline_mode=w_mode
+            )
+        else:
+            raise ValueError(
+                f"wan_ffn_dn_v2: prefetch_w_dn=False requires 2D ({ffn_dim}, {dim}) "
+                f"or 3D ({n_chunks}, {ffn_dim}, {cfg.bn_dn}) w_dn, "
+                f"got shape {w_dn.shape}."
+            )
+        cparams = _cparams(cfg, interpret)
+
+        def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
+            return pl.pallas_call(
+                functools.partial(
+                    _dn_kernel,
+                    bm=cfg.bm_dn,
+                    bn=cfg.bn_dn,
+                    ffn_dim=ffn_dim,
+                    bk=cfg.bk_dn,
+                    ep_rows=cfg.ep_rows_dn,
+                    sub_m=cfg.sub_m_dn,
+                    sub_n=cfg.sub_n_dn,
+                    gate_is_bf16=gate_is_bf16,
+                ),
+                out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
+                grid=(n_chunks, n_m),
+                in_specs=[
+                    pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
+                    w_spec,
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                ],
+                out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                compiler_params=cparams,
+                interpret=interpret,
+                name="wan_ffn_dn_v2",
+            )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
 
     if batch == 1:
         out = _run_one(g[0], x_res[0], gate_b[0])[None]
@@ -552,19 +776,44 @@ def wan_ffn_nouter_v2(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
     interpret: bool = False,
 ) -> jax.Array:
-    """Full FFN sub-block via flat 2D-grid N-outer pair."""
+    """Full FFN sub-block via ``mouter_up`` + rolling ``W_dn`` megakernel pair."""
+    seq_len = x.shape[1]
+    dim = x.shape[-1]
+    ffn_dim = b_up.shape[-1]
+    if seq_len <= 0:
+        raise ValueError(f"wan_ffn_nouter_v2: expected seq_len > 0, got {seq_len}.")
+    pad_align = math.lcm(cfg.bm_up, cfg.bm_dn)
+    pad_rows = (-seq_len) % pad_align
+    if pad_rows > 0 and eps <= 0:
+        raise ValueError(
+            f"wan_ffn_nouter_v2: eps must be > 0 when padding seq_len={seq_len}."
+        )
+    padded_seq_len = seq_len + pad_rows
+    _check_cfg(padded_seq_len, dim, ffn_dim, cfg)
+
+    x_in = jnp.pad(x, ((0, 0), (0, pad_rows), (0, 0))) if pad_rows > 0 else x
     g = wan_ffn_up_v2(
-        x, scale, shift, w_up, b_up, eps=eps, cfg=cfg, interpret=interpret
+        x_in, scale, shift, w_up, b_up, eps=eps, cfg=cfg, interpret=interpret
     )
-    return wan_ffn_dn_v2(g, x, gate, w_dn, b_dn, cfg=cfg, interpret=interpret)
+    out = wan_ffn_dn_v2(g, x_in, gate, w_dn, b_dn, cfg=cfg, interpret=interpret)
+    if pad_rows > 0:
+        out = out[:, :seq_len, :]
+        if not interpret:
+            out = with_layout_constraint(out, Layout((0, 1, 2)))
+    return out
 
 
 @functools.cache
 def wan_ffn_nouter_v2_op(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
+    chunk_packed: bool = True,
 ) -> Any:
-    """Builds the torch custom op wrapping ``wan_ffn_nouter_v2``."""
-    from torch.tpu import pallas
+    """Build the torch custom op wrapping ``wan_ffn_nouter_v2``.
+
+    ``chunk_packed`` only tags the registered op name; callers must supply
+    matching packed weights (4D ``w_dn`` when ``cfg.prefetch_w_dn=True``).
+    """
+    from torch_tpu._internal import pallas
 
     def _fn(
         x: jax.Array,
@@ -581,11 +830,18 @@ def wan_ffn_nouter_v2_op(
             x, scale, shift, gate, w_up, b_up, w_dn, b_dn, eps=eps, cfg=cfg
         )
 
+    tag = "ck" if chunk_packed else "kn"
+    cfg_hash = hashlib.sha256(repr(dataclasses.astuple(cfg)).encode()).hexdigest()[:8]
+    fn_tag = (
+        f"_fn1_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
+        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}_1p{int(cfg.one_pass_norm)}"
+        f"_{cfg_hash}"
+    )
     name = (
-        f"pallas::wan_ffn_v2_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
-        f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}"
-        f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}"
-        f"_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
+        f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
+        f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}"
+        f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}_pf{int(cfg.prefetch_w_dn)}"
+        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}{fn_tag}"
     )
     op = pallas.jax_op(name, _fn)
     op.register_fake(lambda x, *_: x.new_empty(x.shape))

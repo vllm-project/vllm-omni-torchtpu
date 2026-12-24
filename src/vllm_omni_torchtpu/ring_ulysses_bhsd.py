@@ -54,16 +54,16 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
-    can_use_uly_split_residual,
-    residual_flash_attention_bhsd,
-    residual_flash_attention_uly_split_bhsd,
-)
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_V_MAX_BOUND,
     ring_fixed_m_enabled,
     ring_flash_attention_bhsd,
     ring_flash_attention_uly_split_bhsd,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+    can_use_uly_split_residual,
+    residual_flash_attention_bhsd,
+    residual_flash_attention_uly_split_bhsd,
 )
 
 logger = init_logger(__name__)
@@ -71,7 +71,6 @@ logger = init_logger(__name__)
 RING_ULYSSES_BHSD_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_BHSD"
 RING_OUTPUT_SLICE_A2A_ENV = "VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A"
 RING_ULYSSES_NATIVE_SPLIT_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_NATIVE_SPLIT"
-_PATCHED = "_tpu_ring_ulysses_bhsd_patched"
 
 
 def ring_ulysses_bhsd_enabled() -> bool:
@@ -498,8 +497,8 @@ def ring_ulysses_layout(
         return None
 
     from vllm_omni_torchtpu.attention import (
-        check_ring_rank_layout,
         uses_tpu_flash_diffusion_backend,
+        validate_ring_mesh_groups,
     )
 
     attn_layer = getattr(attn, "attn", None)
@@ -561,8 +560,9 @@ def ring_ulysses_layout(
     block = ring_size * uly_size
     if world_size % block != 0:
         return None
-    check_ring_rank_layout(sp_group, ring_size, uly_size)
-    return world_size // block, ring_size, uly_size
+    outer_size = world_size // block
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    return outer_size, ring_size, uly_size
 
 
 def _ring_padded_kv_seq_len(
@@ -729,71 +729,3 @@ def ring_ulysses_flash_attention(
             float(scale),
         )
     return out.reshape(1, s_local, heads * head_dim)
-
-
-def _qkv_norm_rope(
-    attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """QKV projection + fused q/k RMSNorm + RoPE (matches ``rope.py``)."""
-    from vllm_omni_torchtpu import rope as rope_mod
-
-    _table_3d = rope_mod._table_3d
-    op_for = getattr(rope_mod, "qk_norm_rope_op_for", None)
-    qk_op = op_for(attn) if op_for is not None else rope_mod._qk_norm_rope_op()
-
-    qkv, _ = attn.to_qkv(hidden_states)
-    batch, seq, width = qkv.shape
-    cos, sin = rotary_emb
-
-    def _table(t: torch.Tensor) -> torch.Tensor:
-        t = _table_3d(t, seq, attn.head_dim)
-        return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
-
-    query, key = qk_op(
-        qkv.reshape(batch * seq, width),
-        attn.norm_q.weight,
-        attn.norm_k.weight,
-        _table(cos),
-        _table(sin),
-        attn.norm_q.variance_epsilon,
-        attn.head_dim,
-    )
-    return qkv, query, key
-
-
-def patch_wan_ring_ulysses_bhsd() -> None:
-    """Route ``WanSelfAttention`` through the fused 2D ring op when opted in."""
-    if not ring_ulysses_bhsd_enabled():
-        return
-    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
-
-    from vllm_omni_torchtpu import rope as rope_mod
-    from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
-
-    if getattr(rope_mod, "CALLS_RING_ULYSSES_BHSD", False):
-        return
-
-    current = WanSelfAttention.forward
-    if getattr(current, _PATCHED, False):
-        return
-
-    def _ring_bhsd_forward(
-        self: Any,
-        hidden_states: torch.Tensor,
-        rotary_emb: Any = None,
-        attn_metadata: Any = None,
-    ) -> torch.Tensor:
-        if not can_fuse_qk_norm_rope(self, hidden_states, rotary_emb):
-            return current(self, hidden_states, rotary_emb, attn_metadata)
-        if ring_ulysses_layout(self, hidden_states, attn_metadata) is None:
-            return current(self, hidden_states, rotary_emb, attn_metadata)
-        qkv, query, key = _qkv_norm_rope(self, hidden_states, rotary_emb)
-        out = ring_ulysses_flash_attention(query, key, qkv, self, attn_metadata)
-        return self.dropout(self.to_out(out.type_as(qkv)))
-
-    setattr(_ring_bhsd_forward, _PATCHED, True)
-    WanSelfAttention.forward = _ring_bhsd_forward
-    logger.info(
-        "Applied TPU patch: %s (BHSD-native 2D Ulysses + Ring attention).",
-        RING_ULYSSES_BHSD_ENV,
-    )

@@ -33,9 +33,6 @@ _MAX_OWNED_ROPE_LAYOUTS = 8
 _MAX_ROPE_VIEW_ENTRIES = 16
 _LTX2_PER_BATCH_TIMESTEP_PATCHED = "_tpu_ltx2_per_batch_timestep_patched"
 _LTX2_GUIDANCE_SIGMA_SCALAR_PATCHED = "_tpu_ltx2_guidance_sigma_scalar_patched"
-# Live entries are one video and one audio schedule per stage; the bound only
-# drops entries whose sigma tensors are gone.
-_MAX_SIGMA_CACHE_ENTRIES = 8
 _LTX2_ASYNC_STEP_PATCHED = "_tpu_ltx2_async_step_patched"
 _LTX2_FAST_ATTENTION_DISPATCH_PATCHED = "_tpu_ltx2_fast_attention_dispatch_patched"
 
@@ -47,9 +44,6 @@ def apply_ltx2_patches() -> None:
     _patch_ltx2_guidance_sigma_scalar()
     _patch_ltx2_async_guidance_step()
     _patch_ltx2_fast_attention_dispatch()
-    from vllm_omni_torchtpu.ltx2_compile import apply_ltx2_compile_patches
-
-    apply_ltx2_compile_patches()
 
 
 def _patch_ltx2_split_rope() -> None:
@@ -95,8 +89,7 @@ def _patch_ltx2_split_rope() -> None:
     #     an input and slices it again, in every attention layer. The
     #     rotation reads fresh_buffer copies with a buffer of the slice's
     #     shape instead, built once per table and slice layout and released
-    #     when the rope module replaces the tables; a slice whose storage has
-    #     no data pointer is rotated as before.
+    #     when the rope module replaces the tables.
     #   - The tables are not edited after the rope module builds them
     #     (vLLM-Omni only slices them): the rotation caches below are keyed
     #     on storage and layout, not on a version counter.
@@ -252,13 +245,9 @@ def _patch_ltx2_split_rope() -> None:
         )
         owned = None
         if _is_view(local[0]) or _is_view(local[1]):
-            cos_ptr = local[0].untyped_storage().data_ptr()
-            sin_ptr = local[1].untyped_storage().data_ptr()
-            if cos_ptr == 0 or sin_ptr == 0:
-                return local  # Unknown storage: rotate with the views.
             key = (
-                cos_ptr,
-                sin_ptr,
+                local[0].untyped_storage().data_ptr(),
+                local[1].untyped_storage().data_ptr(),
                 local[0].storage_offset(),
                 tuple(local[0].shape),
                 local[0].stride(),
@@ -317,10 +306,11 @@ def _patch_ltx2_split_rope() -> None:
 
 def _patch_ltx2_per_batch_timestep() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove this patch once vLLM-Omni's LTXRuntime._denoise_timestep_kwargs
-    # stops expanding unconditioned timesteps for sequence parallelism.
+    # TODO(https://github.com/vllm-project/vllm-omni/issues/11381): Remove this
+    # patch once vLLM-Omni's LTXRuntime._denoise_timestep_kwargs stops expanding
+    # unconditioned timesteps for sequence parallelism.
     #
-    # Problem: In vllm-omni 0.32.0rc1
+    # Problem: In vllm-omni 0.32.0rc1 (unchanged in 0.34.0)
     #   (vllm_omni/diffusion/models/ltx2/ltx2_runtime.py::
     #   LTXRuntime._denoise_timestep_kwargs), the method discards forward_ctx
     #   and denoise_ctx and calls guidance_executor.timestep_kwargs with
@@ -386,7 +376,7 @@ def _patch_ltx2_per_batch_timestep() -> None:
 def _patch_ltx2_guidance_sigma_scalar() -> None:
     """Pre-materialize LTX-2 scheduler sigmas on CPU to avoid per-step D2H syncs.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/models/ltx2/ltx2_guidance.py``
     (``LTXGuidanceExecutor.predict_noise``, ``predict_parallel_guidance``, and
     ``_guide_modality``) and ``ltx2_denoise.py`` (``prepare_scheduler_stage``).
@@ -404,11 +394,12 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
     supplying ``sigma_scalar`` eliminates all per-step D2H host syncs while
     preserving the exact IEEE-754 ``float32`` scalar value.
 
-    The cache lives in this closure, keyed by the sigma tensor's identity (a
-    weakref) and version counter, never by storage address and never on the
-    scheduler: ``prepare_scheduler_stage`` deep-copies ``pipeline.scheduler``
-    into ``audio_scheduler``, and a freed schedule's address can be reused by
-    the next one. Each scheduler stage also refreshes it unconditionally.
+    The cache stores the active stage's video and audio ``(sigmas, scalars)``
+    pairs in this closure, never on the scheduler (``prepare_scheduler_stage``
+    deep-copies ``pipeline.scheduler`` into ``audio_scheduler``). Each
+    ``prepare_scheduler_stage`` call refreshes both pairs unconditionally, and
+    ``predict_noise`` checks tensor identity (``is``) in case a schedule is
+    replaced outside it.
 
     Limitations: ``combine_cfg_velocity`` (``ltx2_guidance.py``) still calls
     ``.item()`` per call. It is reached only through the generic
@@ -434,42 +425,21 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
     orig_prepare_scheduler_stage = ltx2_denoise.prepare_scheduler_stage
     orig_predict_noise = executor_cls.predict_noise
     orig_guide_modality = executor_cls._guide_modality
-    active_step_sigma_map: dict[int, float | None] = {}
-    # id(sigmas) -> (weakref to sigmas, version counter or None, scalars).
-    sigma_cache: dict[int, tuple[Any, int | None, tuple[float, ...]]] = {}
+    active_step_sigma_map: dict[int, float] = {}
+    stage_sigmas: dict[str, tuple[torch.Tensor, tuple[float, ...]]] = {}
 
-    def _ensure_sigma_scalars(
-        scheduler: Any, *, refresh: bool = False
-    ) -> tuple[float, ...] | None:
-        sigmas_t = getattr(scheduler, "sigmas", None)
-        if (
-            sigmas_t is None
-            or not isinstance(sigmas_t, torch.Tensor)
-            or sigmas_t.ndim != 1
-        ):
-            return None
-        key = id(sigmas_t)
-        # Inference tensors have no version counter; the per-stage refresh
-        # covers schedules rebuilt in inference mode.
-        version = None if sigmas_t.is_inference() else sigmas_t._version
-        entry = sigma_cache.get(key)
-        if (
-            not refresh
-            and entry is not None
-            and entry[0]() is sigmas_t
-            and entry[1] == version
-        ):
-            return entry[2]
+    def _sigma_scalars(
+        modality: str, scheduler: Any, *, refresh: bool = False
+    ) -> tuple[float, ...]:
+        sigmas_t = scheduler.sigmas
+        entry = stage_sigmas.get(modality)
+        if not refresh and entry is not None and entry[0] is sigmas_t:
+            return entry[1]
         scalars = tuple(
             float(x)
             for x in sigmas_t.detach().to(device="cpu", dtype=torch.float32).tolist()
         )
-        if len(sigma_cache) >= _MAX_SIGMA_CACHE_ENTRIES:
-            for dead in [k for k, e in sigma_cache.items() if e[0]() is None]:
-                del sigma_cache[dead]
-            if len(sigma_cache) >= _MAX_SIGMA_CACHE_ENTRIES:
-                sigma_cache.clear()
-        sigma_cache[key] = (weakref.ref(sigmas_t), version, scalars)
+        stage_sigmas[modality] = (sigmas_t, scalars)
         return scalars
 
     def _cached_prepare_scheduler_stage(
@@ -481,8 +451,8 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
         audio_scheduler, video_audio_step_adapter, timesteps_tensor = (
             orig_prepare_scheduler_stage(pipeline, request_inputs, *args, **kwargs)
         )
-        _ensure_sigma_scalars(getattr(pipeline, "scheduler", None), refresh=True)
-        _ensure_sigma_scalars(audio_scheduler, refresh=True)
+        _sigma_scalars("video", pipeline.scheduler, refresh=True)
+        _sigma_scalars("audio", audio_scheduler, refresh=True)
         return audio_scheduler, video_audio_step_adapter, timesteps_tensor
 
     def _predict_noise_with_cached_sigma(
@@ -496,18 +466,10 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
         denoise_ctx: Any,
         preserve_positive_velocity: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        v_scalars = _ensure_sigma_scalars(getattr(pipeline, "scheduler", None))
-        a_scalars = _ensure_sigma_scalars(getattr(forward_ctx, "audio_scheduler", None))
-        active_step_sigma_map[id(state.video)] = (
-            v_scalars[index]
-            if v_scalars is not None and 0 <= index < len(v_scalars)
-            else None
-        )
-        active_step_sigma_map[id(state.audio)] = (
-            a_scalars[index]
-            if a_scalars is not None and 0 <= index < len(a_scalars)
-            else None
-        )
+        v_scalars = _sigma_scalars("video", pipeline.scheduler)
+        a_scalars = _sigma_scalars("audio", forward_ctx.audio_scheduler)
+        active_step_sigma_map[id(state.video)] = v_scalars[index]
+        active_step_sigma_map[id(state.audio)] = a_scalars[index]
         try:
             return orig_predict_noise(
                 self,
@@ -564,7 +526,7 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
 def _patch_ltx2_async_guidance_step() -> None:
     """Replace CUDA-only per-step device synchronize() with non-blocking flush.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/models/ltx2/ltx2_runtime.py``
     (``LTXRuntime._synchronize_guidance_parallel_step_output``).
 
@@ -585,9 +547,13 @@ def _patch_ltx2_async_guidance_step() -> None:
     ``torch.compile``.
 
     REMOVAL / FIX CONDITION:
-    Remove once vLLM-Omni gates the blocking ``synchronize()`` in
-    ``LTXRuntime._synchronize_guidance_parallel_step_output`` to CUDA (or
-    uses a non-blocking flush on TPU).
+    Cannot be removed while ``_patch_ltx2_guidance_sigma_scalar`` is active
+    (the ``cfg_parallel_size == 1`` and single-pass flush exists because that
+    patch removes the per-step ``.item()`` graph cut). Remove once vLLM-Omni
+    both gates the blocking ``synchronize()`` in
+    ``LTXRuntime._synchronize_guidance_parallel_step_output`` to CUDA and
+    performs a non-blocking per-step flush on TPU for all steps (when
+    per-step ``.item()`` syncs are absent).
     """
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.ltx2.ltx2_runtime import LTXRuntime
@@ -634,16 +600,12 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
     19 ms/step of host time per worker under 8-worker load). The plain 6-arg
     call on the default ``LTX2AudioVideoAttnProcessor`` (which accepts
     ``perturbation_mask``) goes straight to the processor. Any other processor,
-    or extra kwargs, takes upstream's filtering path with the signature cached
-    per processor class.
+    or extra kwargs, delegates to the saved upstream ``forward``.
 
     REMOVAL / FIX CONDITION:
     Remove once vLLM-Omni caches the processor signature in
     ``LTX2Attention.forward``.
     """
-    import inspect
-    import types
-
     from vllm_omni.diffusion.models.ltx2 import ltx2_transformer
 
     attention_cls = ltx2_transformer.LTX2Attention
@@ -651,7 +613,7 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
     if getattr(attention_cls.forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, False):
         return
 
-    sig_cache: dict[Any, frozenset[str]] = {}
+    orig_forward = attention_cls.forward
 
     def _fast_ltx2_attention_forward(
         self: Any,
@@ -677,34 +639,14 @@ def _patch_ltx2_fast_attention_dispatch() -> None:
             )
         if perturbation_mask is not None:
             kwargs["perturbation_mask"] = perturbation_mask
-        if isinstance(processor, types.MethodType):
-            cache_key: Any = processor.__func__
-            proc_name = getattr(cache_key, "__qualname__", cache_key.__name__)
-        elif isinstance(processor, (types.FunctionType, types.BuiltinFunctionType)):
-            cache_key = processor
-            proc_name = getattr(processor, "__qualname__", processor.__name__)
-        else:
-            cache_key = type(processor)
-            proc_name = cache_key.__name__
-        attn_parameters = sig_cache.get(cache_key)
-        if attn_parameters is None:
-            attn_parameters = frozenset(inspect.signature(processor).parameters.keys())
-            sig_cache[cache_key] = attn_parameters
-        unused_kwargs = [k for k in kwargs if k not in attn_parameters]
-        if unused_kwargs:
-            logger.warning(
-                "attention_kwargs %s are not expected by %s and will be ignored.",
-                unused_kwargs,
-                proc_name,
-            )
-        return processor(
+        return orig_forward(
             self,
             hidden_states,
             encoder_hidden_states,
             attention_mask,
             query_rotary_emb,
             key_rotary_emb,
-            **{k: v for k, v in kwargs.items() if k in attn_parameters},
+            **kwargs,
         )
 
     setattr(_fast_ltx2_attention_forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, True)

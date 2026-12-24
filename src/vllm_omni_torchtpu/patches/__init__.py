@@ -18,59 +18,485 @@ vLLM-Omni's DiffusionEngine rather than through TPUWorker's worker_init /
 model_load lifecycle stages, so OmniTpuPlatform applies the diffusion patches
 itself: apply_omni_tpu_patches() when the platform is constructed, and
 apply_omni_model_specific_patches() at attention backend selection
-(get_diffusion_attn_backend_cls).
+(get_diffusion_attn_backend_cls). Patches that must run in the engine process
+before startup warmup also run from the vllm_omni.general_plugins entry point
+(apply_omni_general_plugin_patches).
 
-Patches for autoregressive stages served by TPUARWorker live in one submodule
-per model of this package and are applied from TPUARModelRunner.load_model()
-until Omni patches are unified with patch_registry.py (tracked in #1862); see
-qwen3omni_thinker.py.
+Larger patches live in their own submodule of this package:
+- Process-wide library patches named by what they patch, applied from
+  apply_omni_tpu_patches(); see safetensors_load.py.
 """
 
-import importlib
+import contextvars
+import dataclasses
+import functools
+import os
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from functools import cache as run_once
-from typing import Any
+from typing import Any, cast
 
 import torch
-from vllm_torchtpu.envs import env_bool
+from vllm_torchtpu.envs import env_bool, env_with_choices
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
 from vllm_omni_torchtpu.patches.ipc import (
-    _patch_diffusion_ipc_cpu_pack,
-    _patch_diffusion_ipc_pooled_unpack,
+    apply_wan_ipc_engine_patches,
+    apply_wan_ipc_worker_patches,
 )
-from vllm_omni_torchtpu.patches.ltx2 import (
-    _SPLIT_ROPE_PATCHED as _SPLIT_ROPE_PATCHED,
+from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
+from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
+    _patch_qwen2_5_vl_vision_window_attention,
 )
-from vllm_omni_torchtpu.patches.ltx2 import (
-    _patch_ltx2_split_rope as _patch_ltx2_split_rope,
+from vllm_omni_torchtpu.patches.qwen_image import (
+    _patch_qwen_image_cpu_timesteps,
+    _patch_qwen_image_mask_once,
 )
-from vllm_omni_torchtpu.patches.ltx2 import (
-    apply_ltx2_patches,
+from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+from vllm_omni_torchtpu.patches.safetensors_load import (
+    patch_safetensors_load_file_tpu_device,
 )
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_host_schedule import (
+    ENV as _HOST_SCHEDULE_ENV,
+)
+from vllm_omni_torchtpu.patches.wan_host_schedule import (
+    apply_wan_host_schedule_patch,
+)
+from vllm_omni_torchtpu.patches.wan_output_path import (
+    apply_wan_output_path_engine_patch,
+    apply_wan_output_path_patch,
+)
 from vllm_omni_torchtpu.patches.wan_unipc import (
-    _patch_wan_async_step_flush,
-    _patch_wan_unipc_host_scalar_math,
+    apply_wan_unipc_patches,
+    wan_unipc_host_math_enabled,
+)
+from vllm_omni_torchtpu.patches.wan_vae_conv_pad import (
+    apply_wan_vae_conv_pad_patch,
+)
+from vllm_omni_torchtpu.patches.wan_vae_megakernel import (
+    patch_wan_vae_jax_whole,
+    wan_vae_device_gather_enabled,
+)
+from vllm_omni_torchtpu.patches.wan_vae_multichip import (
+    apply_wan_vae_multichip_patches,
+)
+from vllm_omni_torchtpu.patches.wan_vae_tile_merge import (
+    apply_wan_vae_tile_merge_patches,
+)
+from vllm_omni_torchtpu.patches.wan_vae_whole import (
+    apply_wan_vae_whole_patches,
 )
 
 logger = init_logger(__name__)
 
+# Opt-in DiT torch.compile with the torch_tpu "tpu" dynamo backend:
+# "0" (default, eager), "regional" (each repeated block) or "full" (whole DiT).
+OMNI_COMPILE_ENV = "VLLM_OMNI_COMPILE"
+SPMD_SAFE_CACHE_TAG = "spmd-safe-regions-v1"
+# DiTs whose repeated blocks issue the same TPU ops and collectives, in the
+# same order and with the same shapes, on every TP or sequence-parallel rank.
+# Matched by class name; tests/test_dit_compile.py pins these names (and
+# the _EXTRA_REPEATED_BLOCKS below) against the real vLLM-Omni classes.
+_SPMD_SAFE_DIT_CLASSES = frozenset(
+    {
+        "Flux2Transformer2DModel",
+        "FluxTransformer2DModel",
+        "QwenImageTransformer2DModel",
+        "WanTransformer3DModel",
+    }
+)
+# Repeated block classes omitted from upstream _repeated_blocks lists.
+# TODO(vllm-omni#11702): remove once the vllm-omni
+# pin lists FluxSingleTransformerBlock in FluxTransformer2DModel._repeated_blocks.
+_EXTRA_REPEATED_BLOCKS: dict[str, tuple[str, ...]] = {
+    "FluxTransformer2DModel": ("FluxSingleTransformerBlock",),
+}
+# Dynamo recompile budget per compiled DiT block while VLLM_OMNI_COMPILE is
+# set. Each new prompt length (text sequence length) is one more static-shape
+# compile of the blocks: ~19.5 s once, versus ~0.64 s more per denoising step
+# if that length runs eager, so a compile pays for itself after ~30 steps at
+# that length (about one request). Dynamo's default of 8 lengths is too few for
+# a server that sees varied prompts; 64 caps the worst-case compile time at
+# ~21 min (64 x 19.5 s). Canonical split shards (_patch_sp_split_clone_shard)
+# keep every sequence-parallel rank's compile/eager decisions identical at any
+# limit, so this is a cost choice only.
+_DIT_RECOMPILE_LIMIT = 64
 
-@run_once
-def _optimization_barrier_op() -> Any:
-    from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
-        optimization_barrier_op,
+
+def omni_compile_mode() -> str:
+    """The VLLM_OMNI_COMPILE mode: "0", "regional" or "full"."""
+    mode = env_with_choices(
+        OMNI_COMPILE_ENV,
+        "0",
+        ["0", "regional", "full"],
+        case_sensitive=False,
+    )()
+    return (mode or "0").lower()
+
+
+def _raise_dynamo_recompile_limit() -> None:
+    # Raise Dynamo's recompile budget to _DIT_RECOMPILE_LIMIT; never lowers a
+    # larger limit the user set.
+    import torch._dynamo.config as dynamo_config
+
+    limit = max(dynamo_config.recompile_limit, _DIT_RECOMPILE_LIMIT)
+    dynamo_config.recompile_limit = limit
+    if dynamo_config.accumulated_recompile_limit < limit:
+        dynamo_config.accumulated_recompile_limit = limit
+
+
+def set_compile_cache_tag(tag: str, prefix: str | None = None) -> None:
+    """Add ``tag`` to torch.compiler.config.cache_key_tag ('|'-joined).
+
+    Idempotent. With ``prefix``, entries starting with it are replaced, so a
+    second call with updated inputs keeps one entry per kind.
+    """
+    import torch.compiler.config as compiler_config
+
+    existing = [t for t in str(compiler_config.cache_key_tag or "").split("|") if t]
+    if prefix is not None:
+        existing = [t for t in existing if t == tag or not t.startswith(prefix)]
+    if tag not in existing:
+        existing.append(tag)
+    compiler_config.cache_key_tag = "|".join(existing)
+
+
+# The DiffusionModelRunner whose load_model is running in this context.
+_dit_compile_runner: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "vllm_omni_torchtpu_dit_compile_runner", default=None
+)
+
+
+def dit_compile_gate_open() -> bool:
+    """Whether OmniTpuPlatform.supports_torch_inductor() reports True.
+
+    vLLM-Omni uses supports_torch_inductor() as its DiT compile gate
+    (DiffusionModelRunner.load_model), but VoxCPM2 and the Qwen3-TTS code
+    predictor also read it and then torch.compile with Inductor, which TPU
+    cannot run. The gate is therefore open only while a DiffusionModelRunner
+    loads a pipeline that takes the generic _compile_transformer path (which
+    _patch_dit_compile routes to the "tpu" backend), and only with
+    VLLM_OMNI_COMPILE set.
+    """
+    runner = _dit_compile_runner.get()
+    pipeline = getattr(runner, "pipeline", None) if runner is not None else None
+    if pipeline is None:
+        return False
+    if omni_compile_mode() == "0":
+        return False
+    if hasattr(pipeline, "setup_compile"):
+        # Pipeline-specific setup_compile() compiles with Inductor options.
+        logger.warning_once(
+            "%s is set, but %s compiles through its own setup_compile(); "
+            "keeping it eager on TPU.",
+            OMNI_COMPILE_ENV,
+            type(pipeline).__name__,
+        )
+        return False
+    return True
+
+
+def _patch_dit_compile() -> None:
+    # -------------------------------------------------------------------------
+    # Opt-in (VLLM_OMNI_COMPILE=regional|full, Omni enforce_eager=False).
+    #
+    # DiffusionModelRunner._compile_transformer builds its torch.compile kwargs
+    # locally with no backend (Inductor) and dynamic=od_config.
+    # diffusion_compile_dynamic (default True). The torch_tpu dynamo backend
+    # "tpu" compiles static shapes only, so on TPU the DiT is compiled with
+    # backend="tpu", dynamic=False instead. load_model is wrapped to scope
+    # dit_compile_gate_open() (OmniTpuPlatform.supports_torch_inductor) to the
+    # DiT compile decision.
+    # Upstream work on platform-selected compile backends: open vllm-omni#7580.
+    # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.worker.diffusion_model_runner import (
+        DiffusionModelRunner,
     )
 
-    return optimization_barrier_op()
+    if hasattr(DiffusionModelRunner, "_tpu_orig_compile_transformer"):
+        return
+    DiffusionModelRunner._tpu_orig_compile_transformer = (
+        DiffusionModelRunner._compile_transformer
+    )
+    orig_load_model = DiffusionModelRunner.load_model
+
+    @functools.wraps(orig_load_model)
+    def _load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        token = _dit_compile_runner.set(self)
+        try:
+            return orig_load_model(self, *args, **kwargs)
+        finally:
+            _dit_compile_runner.reset(token)
+
+    def _compile_transformer(self: Any, attr_name: str) -> None:
+        tpu_compile_transformer(self, attr_name)
+
+    DiffusionModelRunner.load_model = _load_model
+    DiffusionModelRunner._compile_transformer = _compile_transformer
+    logger.info(
+        "Applied TPU patch: DiT torch.compile with backend='tpu' (%s=%s).",
+        OMNI_COMPILE_ENV,
+        omni_compile_mode(),
+    )
+
+
+def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
+    """DiffusionModelRunner._compile_transformer for the torch_tpu backend."""
+    from vllm_omni.diffusion.worker.diffusion_model_runner import regionally_compile
+
+    model = getattr(runner.pipeline, attr_name, None)
+    if model is None:
+        return
+    mode = omni_compile_mode()
+    if mode == "0":
+        return
+    upstream_granularity = getattr(
+        runner.od_config, "diffusion_compile_granularity", mode
+    )
+    if upstream_granularity != mode:
+        logger.info(
+            "%s=%s overrides diffusion_compile_granularity=%s on TPU.",
+            OMNI_COMPILE_ENV,
+            mode,
+            upstream_granularity,
+        )
+    _register_tpu_dynamo_backend()
+    _build_dit_ops_eagerly()
+    _raise_dynamo_recompile_limit()
+    import torch.compiler.config as compiler_config
+
+    # The torch_tpu backend compiles static shapes only (dynamic=False).
+    compile_kwargs: dict[str, Any] = {"backend": "tpu", "dynamic": False}
+    spmd_regions: list[tuple[torch.nn.Module, str, bool, Any]] = []
+    orig_cache_key_tag = compiler_config.cache_key_tag
+    had_repeated_blocks = "_repeated_blocks" in model.__dict__
+    orig_repeated_blocks = model.__dict__.get("_repeated_blocks")
+    try:
+        if mode == "full":
+            model.compile(**compile_kwargs)
+            compiled_model = model
+        else:
+            _ensure_extra_repeated_blocks(model)
+            _wrap_spmd_safe_regions(model, spmd_regions)
+            compiled_model = regionally_compile(model, **compile_kwargs)
+            _feed_offset0_inputs(spmd_regions)
+            _patch_sp_split_clone_shard()
+        setattr(runner.pipeline, attr_name, compiled_model)
+    except Exception as e:
+        _unwrap_regions(spmd_regions)
+        if had_repeated_blocks:
+            cast(Any, model)._repeated_blocks = orig_repeated_blocks
+        else:
+            model.__dict__.pop("_repeated_blocks", None)
+        compiler_config.cache_key_tag = orig_cache_key_tag
+        logger.warning(
+            "TPU %s torch.compile setup for %s failed: %s. Continuing with the "
+            "uncompiled model.",
+            mode,
+            attr_name,
+            e,
+        )
+        return
+    logger.info(
+        "Model runner: %s configured for lazy %s torch.compile (backend='tpu', "
+        "dynamic=False, spmd_safe regions=%d).",
+        attr_name,
+        mode,
+        len(spmd_regions),
+    )
+
+
+def _register_tpu_dynamo_backend() -> None:
+    try:
+        # Registers the "tpu" dynamo backend (torch_tpu/_internal/compile).
+        import torch_tpu._internal.compile  # noqa: F401
+    except ImportError as e:
+        logger.warning("Could not import torch_tpu._internal.compile: %s", e)
+
+
+def _build_dit_ops_eagerly() -> None:
+    # Build the Pallas custom ops the DiT patches call before the first
+    # compiled forward: building one while Dynamo traces is a graph break.
+    from vllm_omni_torchtpu.attention import _flash_attention_op
+    from vllm_omni_torchtpu.rope import _qk_norm_rope_op
+
+    for build in (_optimization_barrier_op, _qk_norm_rope_op, _flash_attention_op):
+        try:
+            build()
+        except Exception as e:
+            logger.warning("Could not prebuild %s: %s", build.__name__, e)
+
+
+def _ensure_extra_repeated_blocks(model: torch.nn.Module) -> None:
+    extras = _EXTRA_REPEATED_BLOCKS.get(type(model).__name__)
+    if not extras:
+        return
+    current = list(getattr(model, "_repeated_blocks", None) or ())
+    if not current:
+        return
+    missing = [name for name in extras if name not in current]
+    if missing:
+        cast(Any, model)._repeated_blocks = [*current, *missing]
+
+
+def _region_forward_attr(block: torch.nn.Module) -> str:
+    # regionally_compile compiles _omni_original_forward when a HookRegistry
+    # wraps forward, else forward.
+    if getattr(block, "_omni_original_forward", None) is not None:
+        return "_omni_original_forward"
+    return "forward"
+
+
+def _wrap_spmd_safe_regions(
+    model: torch.nn.Module,
+    out: list[tuple[torch.nn.Module, str, bool, Any]] | None = None,
+) -> list[tuple[torch.nn.Module, str, bool, Any]]:
+    """Wrap each repeated block's forward in torch_tpu's spmd_safe.
+
+    Returns (block, attribute, had instance attribute, original) entries.
+    """
+    wrapped = out if out is not None else []
+    model_cls = type(model).__name__
+    if model_cls not in _SPMD_SAFE_DIT_CLASSES:
+        return wrapped
+    repeated_blocks = set(getattr(model, "_repeated_blocks", None) or ())
+    if not repeated_blocks:
+        return wrapped
+    from torch_tpu._internal.distributed.spmd_util import spmd_safe
+
+    # The region annotation is not part of the compile cache key; keep
+    # persisted executables of the two region policies apart.
+    set_compile_cache_tag(SPMD_SAFE_CACHE_TAG)
+    for _, block in model.named_modules():
+        if type(block).__name__ not in repeated_blocks:
+            continue
+        attr = _region_forward_attr(block)
+        had_instance_attr = attr in block.__dict__
+        orig = getattr(block, attr)
+        wrapped_fn = spmd_safe(orig)
+        wrapped.append((block, attr, had_instance_attr, orig))
+        _set_region_forward(block, attr, wrapped_fn)
+    return wrapped
+
+
+def _set_region_forward(block: torch.nn.Module, attr: str, fn: Any) -> None:
+    old = getattr(block, attr)
+    setattr(block, attr, fn)
+    if attr != "_omni_original_forward":
+        return
+    # Hooks such as MagCache keep their own reference to the original
+    # callable; regionally_compile retargets those that match it.
+    registry = getattr(block, "_hook_registry", None)
+    for hook in getattr(registry, "_hooks", {}).values():
+        fn_ref = getattr(hook, "fn_ref", None)
+        if fn_ref is not None and fn_ref.original_forward is old:
+            fn_ref.original_forward = fn
+
+
+def _unwrap_regions(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> None:
+    for block, attr, had_instance_attr, orig in reversed(regions):
+        if had_instance_attr:
+            _set_region_forward(block, attr, orig)
+        else:
+            block.__dict__.pop(attr, None)
+
+
+def _offset0(x: Any) -> Any:
+    if isinstance(x, torch.Tensor) and x.storage_offset() != 0:
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
+def _offset0_inputs(fn: Any) -> Any:
+    """Call ``fn`` with tensors that start at storage offset 0.
+
+    vLLM-Omni's sequence-parallel split hook hands Wan rank-dependent
+    ``Tensor.chunk`` views (storage offset ``rank * shard numel`` on ranks
+    1..sp-1), and torch_tpu keys compiled executables on input storage
+    offsets. Fresh copies let every rank run the same block program.
+    """
+    from torch.utils import _pytree
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        args, kwargs = _pytree.tree_map(_offset0, (args, kwargs))
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _feed_offset0_inputs(regions: list[tuple[torch.nn.Module, str, bool, Any]]) -> None:
+    # Outside the compiled callable: Dynamo guards on the caller's tensors.
+    for block, attr, _, _ in regions:
+        _set_region_forward(block, attr, _offset0_inputs(getattr(block, attr)))
+
+
+_SP_SPLIT_CLONE_PATCHED = "_tpu_sp_split_clone_shard_patched"
+
+
+# TODO(vllm-omni#11701): Remove once the vllm-omni pin lets the platform ask the
+# split hook for contiguous shards (OmniPlatform.supports_strided_sp_shards).
+def _patch_sp_split_clone_shard() -> None:
+    """Clone each sequence-parallel shard once, at the split hook.
+
+    vLLM-Omni's split hook hands each rank a ``Tensor.chunk`` view: storage
+    offset ``rank * shard numel`` on ranks 1..sp-1, and on rank 0 offset 0
+    but the full tensor's batch stride. torch_tpu keys compiled executables on
+    storage offsets and Dynamo guards on strides, so with views rank 0 takes
+    an extra specialization per prompt length and the ranks stop making the
+    same compile or eager-fallback decisions. Installed for regional DiT
+    compile only: every ``SequenceParallelInput`` is split with
+    ``clone_shard=True``, so the hook copies each shard (hidden states, RoPE
+    tables split on output, ``modulate_index``) once per forward and every
+    compiled block sees canonical tensors.
+    """
+    from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput
+    from vllm_omni.diffusion.hooks.sequence_parallel import SequenceParallelSplitHook
+
+    orig = SequenceParallelSplitHook._prepare_sp_input
+    if getattr(orig, _SP_SPLIT_CLONE_PATCHED, False):
+        return
+
+    @functools.wraps(orig)
+    def _prepare_sp_input(
+        self: Any, x: torch.Tensor, sp_input: Any, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        if isinstance(sp_input, SequenceParallelInput) and not sp_input.clone_shard:
+            sp_input = dataclasses.replace(sp_input, clone_shard=True)
+        return orig(self, x, sp_input, *args, **kwargs)
+
+    setattr(_prepare_sp_input, _SP_SPLIT_CLONE_PATCHED, True)
+    cast(Any, SequenceParallelSplitHook)._prepare_sp_input = _prepare_sp_input
+    logger.info(
+        "Applied TPU patch: clone sequence-parallel shards at the split hook "
+        "for regional DiT compile."
+    )
+
+
+_optimization_barrier: Any = None
+
+
+def _optimization_barrier_op() -> Any:
+    # Not functools.cache: Dynamo ignores that wrapper and re-traces the op
+    # builder inside compiled DiT forwards (a graph break). After the first
+    # eager call, Dynamo reads the built op from this global.
+    global _optimization_barrier
+    if _optimization_barrier is None:
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_op,
+        )
+
+        _optimization_barrier = optimization_barrier_op()
+    return _optimization_barrier
 
 
 @run_once
 def apply_omni_tpu_patches() -> None:
-    """Extend the async output timeout for TPU compilation and execution."""
+    """Apply TPU patches needed before any model is built or loaded."""
 
     # -------------------------------------------------------------------------
     # Upstream torch_tpu Root Cause Tracking:
@@ -91,85 +517,184 @@ def apply_omni_tpu_patches() -> None:
     #    completes before COMPUTE_DONE.
     # 2. AOT compilation caching stabilizes startup compile times.
     # -------------------------------------------------------------------------
-    import os
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
-    _patch_diffusion_ipc_pooled_unpack()
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
+    apply_wan_output_path_engine_patch()
+    apply_wan_ipc_engine_patches()
+
+    # Before any weight load; see safetensors_load.py.
+    patch_safetensors_load_file_tpu_device()
+    _patch_diffusion_master_port_range()
 
 
 @run_once
 def apply_omni_model_specific_patches() -> None:
     """Apply model-specific runtime patches."""
+    # Imported here: it imports JAX, which the engine process does not need.
+    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad_attention
+
     _patch_diffusion_ipc_cpu_pack()
     _patch_qwen_image_rope_txt_freqs_clone()
     _patch_wan_pair_swap_rope()
     _patch_wan_ffn_gelu_fence()
     _patch_diffusion_worker_d2h_stream()
     _patch_diffusion_startup_warmup_sync()
+    _patch_diffusion_output_wait_device_ready()
+    _patch_diffusion_master_port_range()
     _patch_wan_fused_qk_norm_rope()
     _patch_wan_fresh_timestep()
-    _patch_wan_host_resident_schedule()
-    _patch_wan_unipc_host_scalar_math()
-    _patch_wan_async_step_flush()
     _patch_sdpa_fallback_dispatch()
+    _patch_qwen_image_mask_once()
+    _patch_qwen_image_cpu_timesteps()
+    _patch_qwen2_5_vl_vision_window_attention()
     _patch_ltx2_vocoder_cpu_init()
     apply_ltx2_patches()
     _patch_ulysses_inference_all_to_all_4d()
-    _patch_wan_vae_conv_out_lane_padding()
-    _patch_wan_vae_halo_allgather()
-    _patch_distributed_vae_host_metadata_collectives()
-    _patch_wan_vae_replicated_encode()
+    apply_wan_vae_multichip_patches()
+    patch_wan_lane_pad_attention()
     _patch_ring_attention()
-    from vllm_omni_torchtpu.patches.wan_vae_megakernel import patch_wan_vae_jax_whole
+    apply_wan_output_path_patch()
+    apply_wan_vae_conv_pad_patch()
+    apply_wan_host_schedule_patch()
+    apply_wan_vae_tile_merge_patches()
+    if wan_vae_device_gather_enabled():
+        patch_wan_vae_jax_whole()
+    else:
+        apply_wan_vae_whole_patches()
+    _apply_wan_megakernel_patches()
 
-    patch_wan_vae_jax_whole()
-    # Opt-in (VLLM_OMNI_TPU_RING_ULYSSES_BHSD / ULYSSES_BHSD / WAN_LANE_PAD);
-    # all no-ops when unset. After _patch_wan_fused_qk_norm_rope.
-    from vllm_omni_torchtpu.ring_ulysses_bhsd import patch_wan_ring_ulysses_bhsd
-    from vllm_omni_torchtpu.ulysses_bhsd import patch_wan_ulysses_bhsd
-    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad
 
-    patch_wan_ring_ulysses_bhsd()
-    patch_wan_ulysses_bhsd()
-    patch_wan_lane_pad()
-    # Opt-in (VLLM_OMNI_TPU_WAN_BLOCK_BOUNDARY); a no-op when unset.
-    from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
+def _apply_wan_megakernel_patches() -> None:
+    """Install the opt-in Wan2.2 v7x path; each patch is a no-op when unset.
 
-    patch_wan_block_boundary()
-    # Opt-in output-projection and self-attention megakernels: after
-    # wan_block_boundary (which replaces WanTransformerBlock.forward).
-    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
-        patch_wan_mk_oproj_xattn,
-    )
-
-    patch_wan_mk_oproj_xattn()
-    # Opt-in (VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV); a no-op when unset.
-    # Registered before _patch_wan_cross_attn_norm_opt so optional to_q
-    # barriers wrap outside cached cross-attention forward.
-    from vllm_omni_torchtpu.wan_cross_kv_cache import patch_wan_cross_attn_kv_cache
-
-    patch_wan_cross_attn_kv_cache()
-    _patch_wan_cross_attn_norm_opt()
-    # Opt-in cross-attention subblock and non-DiT/HLO glue hooks (default OFF):
+    The order matters where two patches wrap the same method: a later one runs
+    outside an earlier one.
+    """
     from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
         patch_wan_cross_attn_subblock,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+        patch_wan_mk_oproj_xattn,
     )
     from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
     from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
         patch_wan_nondit_dispatch,
     )
+    from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
+    from vllm_omni_torchtpu.wan_cross_kv_cache import patch_wan_cross_attn_kv_cache
+    from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
+    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad
+    from vllm_omni_torchtpu.wan_self_attention import patch_wan_self_attention_bhsd
 
+    # Worker-side transport, on top of _patch_diffusion_ipc_cpu_pack.
+    apply_wan_ipc_worker_patches()
+    apply_wan_unipc_patches()
+    # Wraps the forward that _patch_wan_fused_qk_norm_rope installs.
+    patch_wan_self_attention_bhsd()
+    patch_wan_lane_pad()
+    # Both replace WanTransformerBlock.forward; the second one wins.
+    patch_wan_block_boundary()
+    patch_wan_mk_oproj_xattn()
+    # Before _patch_wan_cross_attn_norm_opt, so that its to_q barriers wrap
+    # the cached cross-attention forward.
+    patch_wan_cross_attn_kv_cache()
+    _patch_wan_cross_attn_norm_opt()
     patch_wan_nondit_dispatch()
     patch_wan_hlo_glue()
     patch_wan_cross_attn_subblock()
-    # Opt-in FFN megakernel (VLLM_OMNI_TPU_WAN_MK_FFN); a no-op when unset.
-    # Registered outermost on WanTransformerBlock.forward so its norm3
-    # stand-in runs outside inner block hooks.
-    from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
-
+    # Outermost on WanTransformerBlock.forward: its norm3 stand-in runs
+    # outside the other block hooks.
     patch_wan_ffn_megakernel()
     _patch_wan_dit_compiler_options()
+
+
+def apply_omni_general_plugin_patches() -> None:
+    """Apply the patches that must be in place before a diffusion engine starts.
+
+    Run from the vllm_omni.general_plugins entry point in every vLLM-Omni
+    process (see register_omni_general_plugins). Each patch is idempotent, and
+    apply_omni_model_specific_patches() applies them again.
+    """
+    _patch_diffusion_startup_warmup_sync()
+    _patch_diffusion_output_wait_device_ready()
+    _patch_diffusion_master_port_range()
+
+
+def apply_omni_ar_model_patches(
+    architectures: Sequence[str] | None = None, *, enforce_eager: bool = False
+) -> bool:
+    """Apply model-specific TPU patches for autoregressive Omni stages.
+
+    Args:
+        architectures: Architecture names, or ``None`` to skip patching.
+        enforce_eager: Whether to skip ``torch.compile`` inside patched modules.
+
+    Returns:
+        ``True`` if a patch was newly installed, ``False`` otherwise.
+    """
+    from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+        maybe_patch_qwen3_omni_thinker,
+    )
+
+    return maybe_patch_qwen3_omni_thinker(architectures, enforce_eager=enforce_eager)
+
+
+def precompile_omni_ar_encoders(
+    model: Any,
+    max_encoder_tokens: int,
+    *,
+    multimodal_config: Any = None,
+    timed: Callable[[str], AbstractContextManager[Any]] | None = None,
+) -> None:
+    """Precompile reachable static multimodal encoder buckets for AR stages.
+
+    Args:
+        model: Loaded stage model (wrapped stage-0 or standalone thinker).
+        max_encoder_tokens: Per-step encoder token budget for bucket sizing.
+        multimodal_config: Optional ``MultiModalConfig`` (``None`` assumes enabled).
+        timed: Optional timer context factory (``None`` disables timing).
+    """
+    from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+        maybe_precompile_qwen3_omni_audio_encoder,
+    )
+
+    if (
+        multimodal_config is None
+        or multimodal_config.get_limit_per_prompt("audio") != 0
+    ):
+        maybe_precompile_qwen3_omni_audio_encoder(
+            model, max_encoder_tokens, timed=timed
+        )
+
+
+def _patch_diffusion_ipc_cpu_pack() -> None:
+    # -------------------------------------------------------------------------
+    # Upstream torch_tpu Root Cause Tracking:
+    # 1. Pickling a device tensor aborts process: In torch_tpu, calling
+    #    pickle.dumps on a device tensor hits
+    #    ABSL_CHECK(tensor.storage().allocator() == nullptr) in
+    #    csrc/eager/tensor_to_buffer.cc:260-261, terminating the worker process
+    #    with SIGABRT (exit code 134) with no Python traceback.
+    # 2. libtpu per-process lockfile prevents cross-process init:
+    #    Holding TPU tensors across process boundaries causes the CPU-only
+    #    orchestrator process to trigger PJRT backend initialization during
+    #    unpickling, colliding with the worker on /tmp/libtpu_lockfile.
+    #
+    # REMOVAL / FIX CONDITION:
+    # This patch can be removed once torch_tpu supports safe inter-process tensor
+    # serialization / proxy unpickling without triggering PJRT initialization
+    # in host processes that do not own TPU hardware.
+    # -------------------------------------------------------------------------
+    from vllm_omni.diffusion import ipc
+
+    orig_pack_tensor = ipc._pack_tensor_if_large
+
+    def _safe_pack_tensor_if_large(val: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        return orig_pack_tensor(val.cpu(), *args, **kwargs)
+
+    ipc._pack_tensor_if_large = _safe_pack_tensor_if_large
+    logger.info("Applied TPU patch: safe CPU serialization for diffusion IPC tensors.")
 
 
 def _patch_qwen_image_rope_txt_freqs_clone() -> None:
@@ -206,8 +731,10 @@ def _clone_txt_freqs(forward: Any) -> Any:
 def _patch_wan_pair_swap_rope() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove this patch once torch_tpu lowers size-2 minor unflatten/stack
-    # without relayouts, or vLLM-Omni's CustomOp gains an out-of-tree dispatch
-    # hook (then make this the TPU forward of RotaryEmbeddingWan).
+    # without relayouts. vLLM-Omni's CustomOp.register_oot (>= 0.33) is not used
+    # because its registry is keyed by exact class: RotaryEmbeddingWanS2V would
+    # need its own registration, while this class patch covers it through
+    # super().forward.
     #
     # RotaryEmbeddingWan.forward_native (the CustomOp path non-CUDA platforms
     # take) rotates interleaved pairs via unflatten(-1, (-1, 2)) / stack(-1).
@@ -316,11 +843,16 @@ class _CurrentDeviceWorkerProxy:
         setattr(self._worker, name, value)
 
 
-# TODO: Remove once vLLM-Omni synchronizes the device at the end of its
-# startup warmup (e.g. self.executor.collective_rpc("synchronize_device") in
-# _dummy_run).
+_WARMUP_SYNC_PATCHED = "_tpu_warmup_sync_patched"
+
+
+# TODO(vllm-omni#11771): Remove once vLLM-Omni synchronizes every worker at
+# the end of its startup warmup (e.g. self.collective_rpc("synchronize_device")
+# after _dummy_run in DiffusionEngine.run_startup_warmup; still missing in
+# 0.34.0): https://github.com/vllm-project/vllm-omni/issues/11771
+# The earlier upstream fix, vllm-omni#9462, closed unmerged.
 def _patch_diffusion_startup_warmup_sync() -> None:
-    """Synchronize the device after vLLM-Omni's diffusion startup warmup.
+    """Synchronize every worker's device after vLLM-Omni's diffusion startup warmup.
 
     Root cause: ``DiffusionEngine._dummy_run`` (startup warmup) drops its output
     without a host sync. Under torch_tpu DEFER_AND_FUSE the warmup's tail ops
@@ -331,31 +863,175 @@ def _patch_diffusion_startup_warmup_sync() -> None:
     The first request after startup therefore differs numerically from later
     same-seed requests.
 
-    Scope: this only takes effect when the engine runs its worker in-process
-    (the uniproc executor, the single-device default). With the mp executor,
-    only the worker processes install this patch, and they never call
-    run_startup_warmup.
+    The sync goes through ``DiffusionEngine.collective_rpc``, so it reaches the
+    workers of both the uniproc and the mp executor. The patch is installed
+    from the vllm_omni.general_plugins entry point, which runs in the process
+    that builds the engine.
     """
     from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
     orig_run_startup_warmup = DiffusionEngine.run_startup_warmup
+    if getattr(orig_run_startup_warmup, _WARMUP_SYNC_PATCHED, False):
+        return
 
-    def _synced_run_startup_warmup(self: Any) -> None:
-        orig_run_startup_warmup(self)
-        # TODO: Once the vllm-omni pin is >= 0.30, sync every worker with
-        # self.executor.collective_rpc("synchronize_device") and install this
-        # patch at platform init, so that mp engines are covered too.
-        torch.accelerator.synchronize()
+    def _synced_run_startup_warmup(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = orig_run_startup_warmup(self, *args, **kwargs)
+        self.collective_rpc("synchronize_device")
+        return result
 
+    setattr(_synced_run_startup_warmup, _WARMUP_SYNC_PATCHED, True)
     DiffusionEngine.run_startup_warmup = _synced_run_startup_warmup
     logger.info("Applied TPU patch: device sync after diffusion startup warmup.")
+
+
+_WAIT_DEVICE_READY_PATCHED = "_tpu_wait_device_ready_patched"
+
+
+def _patch_diffusion_output_wait_device_ready() -> None:
+    # -------------------------------------------------------------------------
+    # TODO(vllm-omni#11718): Remove once vLLM-Omni skips record_stream when
+    # record_device_event() returns None (the output was synchronized), or
+    # torch_tpu implements aten::record_stream.
+    # Upstream fix: https://github.com/vllm-project/vllm-omni/pull/11718
+    #
+    # Problem: Since vLLM-Omni 0.34.0, the in-process (UNI) executor calls
+    #   DiffusionOutput._record_device_ready() after each execute
+    #   (diffusion/executor/uniproc_executor.py), and DiffusionEngine calls
+    #   _wait_device_ready() before yielding the output
+    #   (diffusion/diffusion_engine.py). _wait_device_ready() calls
+    #   tensor.record_stream(...) on every device tensor of the output
+    #   (diffusion/data.py), which raises "operator 'aten::record_stream' is
+    #   not implemented for TPU" and fails every single-device diffusion
+    #   request.
+    # Fix: drop TPU tensors from _ready_tensors before the original runs.
+    #   OmniTpuPlatform.record_device_event() returns None, so
+    #   _record_device_ready() has already synchronized the device: the output
+    #   is complete and no other stream can still be using its storage.
+    # Effect: UNI-executor diffusion requests (the single-chip default) return
+    #   their output on TPU. Non-TPU tensors keep upstream behavior.
+    # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.data import DiffusionOutput
+
+    orig_wait_device_ready = DiffusionOutput._wait_device_ready
+    if getattr(orig_wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False):
+        return
+
+    def _tpu_wait_device_ready(self: Any) -> None:
+        ready = self._ready_tensors
+        if any(t.device.type == "tpu" for t in ready):
+            self._ready_tensors = tuple(t for t in ready if t.device.type != "tpu")
+        orig_wait_device_ready(self)
+
+    setattr(_tpu_wait_device_ready, _WAIT_DEVICE_READY_PATCHED, True)
+    DiffusionOutput._wait_device_ready = _tpu_wait_device_ready
+    logger.info(
+        "Applied TPU patch: no record_stream on TPU tensors in "
+        "DiffusionOutput._wait_device_ready."
+    )
+
+
+_MASTER_PORT_RANGE_PATCHED = "_tpu_master_port_range_patched"
+
+
+def _diffusion_world_size(od_config: Any) -> int:
+    """Resolve the diffusion worker count before __post_init__ normalizes it."""
+    from collections.abc import Mapping
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    if od_config.num_gpus is not None:
+        return int(od_config.num_gpus)
+    parallel_config = od_config.parallel_config
+    if isinstance(parallel_config, DiffusionParallelConfig):
+        return int(parallel_config.world_size)
+    if isinstance(parallel_config, Mapping):
+        return int(DiffusionParallelConfig.from_dict(dict(parallel_config)).world_size)
+    return 1
+
+
+def _patch_diffusion_master_port_range() -> None:
+    # -------------------------------------------------------------------------
+    # TODO: Remove once vLLM-Omni calls a platform hook in the parent before
+    # spawning diffusion workers (so OmniTpuPlatform._set_shared_slicebuilder_addresses
+    # no longer derives TORCH_TPU_SLICEBUILDER_ADDRESSES from MASTER_PORT+1..N),
+    # or torch_tpu allows more than one addressable device per process.
+    #
+    # Problem: OmniTpuPlatform._set_shared_slicebuilder_addresses(world_size)
+    #   derives TORCH_TPU_SLICEBUILDER_ADDRESSES as MASTER_PORT+1..MASTER_PORT+N
+    #   in each worker. OmniDiffusionConfig.settle_port only probes MASTER_PORT
+    #   itself, so any occupied port in MASTER_PORT+1..MASTER_PORT+N causes
+    #   PjRt slicebuilder startup to abort with "Failed to start the gRPC
+    #   server."
+    # Fix: For multi-rank diffusion configs (world_size > 1), require all
+    #   world_size + 1 consecutive ports [port, port + world_size] to be free
+    #   and within 1..65535 before settling master_port.
+    # Effect: Both serving and multi-rank tests pick a master_port whose
+    #   derived slicebuilder port range is free.
+    # -------------------------------------------------------------------------
+    import random
+
+    from vllm_omni.diffusion import data as diffusion_data
+
+    orig_settle_port = diffusion_data.OmniDiffusionConfig.settle_port
+    if getattr(orig_settle_port, _MASTER_PORT_RANGE_PATCHED, False):
+        return
+
+    def _tpu_settle_port(
+        self: Any,
+        port: int,
+        port_inc: int = 42,
+        max_attempts: int = 100,
+    ) -> int:
+        world_size = _diffusion_world_size(self)
+        if world_size <= 1:
+            return orig_settle_port(
+                self, port, port_inc=port_inc, max_attempts=max_attempts
+            )
+
+        span = world_size + 1
+        step = max(port_inc, span)
+        original_port = port
+        for attempt in range(max_attempts):
+            if (
+                port > 0
+                and port + world_size <= 65535
+                and all(
+                    diffusion_data.is_port_available(port + offset)
+                    for offset in range(span)
+                )
+            ):
+                if attempt > 0:
+                    logger.info(
+                        "Port range %d..%d was unavailable, using %d..%d instead.",
+                        original_port,
+                        original_port + world_size,
+                        port,
+                        port + world_size,
+                    )
+                return port
+            if port < 60000:
+                port += step
+            else:
+                port = 5000 + random.randint(0, 1000)
+
+        raise RuntimeError(
+            f"Failed to find {span} consecutive available ports after "
+            f"{max_attempts} attempts (started from port {original_port})"
+        )
+
+    setattr(_tpu_settle_port, _MASTER_PORT_RANGE_PATCHED, True)
+    diffusion_data.OmniDiffusionConfig.settle_port = _tpu_settle_port
+    logger.info(
+        "Applied TPU patch: settle contiguous master + slicebuilder port range "
+        "in OmniDiffusionConfig.settle_port."
+    )
 
 
 def _patch_wan_fused_qk_norm_rope() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove this patch once XLA fuses the q/k RMSNorm and RoPE into one
-    # pass at HBM bandwidth, or vLLM-Omni's CustomOp gains an out-of-tree dispatch
-    # hook for a fused q/k norm + RoPE op.
+    # pass at HBM bandwidth. (vLLM-Omni's CustomOp out-of-tree hook does not
+    # apply: WanSelfAttention is a plain nn.Module, not a CustomOp.)
     #
     # WanSelfAttention normalizes q and k (RMSNorm over all heads) and then
     # rotates them. XLA splits this into a row-reduction fusion for the norm
@@ -364,16 +1040,60 @@ def _patch_wan_fused_qk_norm_rope() -> None:
     # below HBM bandwidth. Together ~0.78 ms per block at 8190 tokens per
     # core on v7x. A Pallas kernel that reads q and k once and writes them
     # once takes 0.23 ms and is closer to an f64 reference (single rounding).
+    #
+    # Softmax-scale pre-fold:
+    # Problem: the Splash kernel multiplies every f32 score tile by
+    #   softmax_scale * log2(e), while qk_norm_rope already computes rotated q
+    #   in f32 right before casting it to bf16.
+    # Fix: when WanSelfAttention runs unmasked, non-causal bf16
+    #   TpuFlashAttentionImpl with no attention schedule and no ring attention,
+    #   wan_self_attention_fused passes softmax_scale * log2(e) as q_scale to
+    #   qk_norm_rope (applied in f32 after RoPE, before the bf16 output cast)
+    #   and sets Q_PRESCALED_LOG2_KEY in attn_metadata.extra for the attention
+    #   call so TpuFlashAttentionImpl passes scale = 1 / LOG2_E and the kernel
+    #   skips the score multiply.
+    # Scope: every Wan pipeline that reaches the fused forward (T2V, I2V,
+    #   TI2V, VACE) on every TPU generation. Output changes within bfloat16
+    #   rounding and is not bit-identical to unscaled attention.
+    # Upstream bypasses of effective_impl.forward (attention/layer.py) excluded
+    #   for WanSelfAttention (role="self"): custom or subclassed attention
+    #   (exact type check on TpuFlashAttentionImpl), attention schedules
+    #   (_schedule_configured), ring attention (use_ring), paged KV
+    #   (is_paged_kv_active()), MixFusion (MIXFUSION_PLAN_KEY in extra),
+    #   explicit cross contract (self role), CUDA fp32 fallback
+    #   (query.is_cuda), and SDPA fallbacks (mask, causal, non-bf16 via
+    #   _sdpa_fallback_reason). Drift checks below verify
+    #   Attention._schedule_configured, Attention.is_paged_kv_active, and
+    #   MIXFUSION_PLAN_KEY, logging a warning and disabling only q pre-scaling
+    #   on mismatch so startup for other models is unaffected.
     # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.attention import layer as attn_layer
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanSelfAttention,
     )
 
+    from vllm_omni_torchtpu import rope as omni_rope
     from vllm_omni_torchtpu.rope import (
+        _MIXFUSION_PLAN_KEY,
         can_fuse_qk_norm_rope,
         wan_self_attention_fused,
     )
 
+    attention_cls = attn_layer.Attention
+    if (
+        not hasattr(attention_cls, "_schedule_configured")
+        or not hasattr(attention_cls, "is_paged_kv_active")
+        or getattr(attn_layer, "MIXFUSION_PLAN_KEY", None) != _MIXFUSION_PLAN_KEY
+    ):
+        omni_rope._Q_PRESCALE_ENABLED = False
+        logger.warning(
+            "Disabling Wan q pre-scale: vLLM-Omni Attention contract drifted "
+            "from 0.34.0 (_schedule_configured, is_paged_kv_active, "
+            "MIXFUSION_PLAN_KEY); update "
+            "vllm_omni_torchtpu.rope._q_prescale_factor."
+        )
+    else:
+        omni_rope._Q_PRESCALE_ENABLED = True
     if hasattr(WanSelfAttention, "_tpu_orig_forward"):
         return
     WanSelfAttention._tpu_orig_forward = WanSelfAttention.forward
@@ -441,92 +1161,30 @@ def _wrap_fresh_timestep(cls: type) -> None:
     if getattr(cls.forward, _FRESH_TIMESTEP_PATCHED, False):
         return
     forward = cls.forward
+    host_schedule_flag = env_bool(_HOST_SCHEDULE_ENV, False)
+
+    def host_schedule_enabled() -> bool:
+        return bool(host_schedule_flag()) or wan_unipc_host_math_enabled()
 
     def _fresh_timestep_forward(
         self: Any, hidden_states: Any, timestep: Any, *args: Any, **kwargs: Any
     ) -> Any:
         if isinstance(timestep, torch.Tensor):
             if (
-                isinstance(hidden_states, torch.Tensor)
-                and timestep.device.type != hidden_states.device.type
+                host_schedule_enabled()
+                and isinstance(hidden_states, torch.Tensor)
+                and timestep.device != hidden_states.device
             ):
-                # Host schedule (_patch_wan_host_resident_schedule): the
-                # transfer itself is the fresh buffer.
                 timestep = timestep.to(hidden_states.device)
-            else:
-                from vllm_torchtpu.utils import synchronize_tensors
+                return forward(self, hidden_states, timestep, *args, **kwargs)
+            from vllm_torchtpu.utils import synchronize_tensors
 
-                timestep = timestep.clone()
-                synchronize_tensors(timestep, wait=False)
+            timestep = timestep.clone()
+            synchronize_tensors(timestep, wait=False)
         return forward(self, hidden_states, timestep, *args, **kwargs)
 
     setattr(_fresh_timestep_forward, _FRESH_TIMESTEP_PATCHED, True)
     cls.forward = _fresh_timestep_forward
-
-
-_HOST_SCHEDULE_PATCHED = "_tpu_host_schedule_patched"
-_WAN_HOST_SCHEDULE_PIPELINE_MODULES = (
-    "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2",
-    "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v",
-)
-
-
-def _patch_wan_host_resident_schedule() -> None:
-    # -------------------------------------------------------------------------
-    # TODO: Remove this patch once torch_tpu passes view offsets to graphs as
-    # runtime inputs, or vLLM-Omni keeps the denoising schedule on the host.
-    #
-    # With the fresh timestep copy at transformer entry, the first request at a
-    # new step count still recompiles per-step scalar device programs that read
-    # the schedule view `t` and bake its offset: the expert-boundary compare in
-    # the pipeline loop and the UniPC `index_for_timestep` lookup before every
-    # update. Keeping `FlowUniPCMultistepScheduler.timesteps` on the host turns
-    # both into host work and leaves no device program that depends on the step
-    # index; the transformer then receives a host timestep, which the
-    # fresh-timestep hook moves to the device as a plain data transfer. The
-    # sigma arithmetic is unchanged (the scheduler already keeps `sigmas` on
-    # the host and moves each value to the device per step), so the output is
-    # bit-identical.
-    # -------------------------------------------------------------------------
-    from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
-        FlowUniPCMultistepScheduler,
-    )
-
-    modules: list[Any] = [
-        importlib.import_module(module_name)
-        for module_name in _WAN_HOST_SCHEDULE_PIPELINE_MODULES
-    ]
-    if all(
-        getattr(module.FlowUniPCMultistepScheduler, _HOST_SCHEDULE_PATCHED, False)
-        for module in modules
-    ):
-        return
-
-    class _WanHostFlowUniPCMultistepScheduler(FlowUniPCMultistepScheduler):
-        def set_timesteps(
-            self,
-            num_inference_steps: Any = None,
-            device: Any = None,
-            *args: Any,
-            **kwargs: Any,
-        ) -> None:
-            super().set_timesteps(num_inference_steps, "cpu", *args, **kwargs)
-
-    setattr(
-        _WanHostFlowUniPCMultistepScheduler,
-        _HOST_SCHEDULE_PATCHED,
-        True,
-    )
-    setattr(
-        _WanHostFlowUniPCMultistepScheduler.set_timesteps,
-        _HOST_SCHEDULE_PATCHED,
-        True,
-    )
-    for module in modules:
-        module.FlowUniPCMultistepScheduler = _WanHostFlowUniPCMultistepScheduler
-    logger.info(
-        "Applied TPU patch: host-resident FlowUniPC denoising schedule for Wan."
-    )
 
 
 _SDPA_FALLBACK_PATCHED = "_tpu_sdpa_fallback_patched"
@@ -534,32 +1192,35 @@ _SDPA_FALLBACK_PATCHED = "_tpu_sdpa_fallback_patched"
 
 def _patch_sdpa_fallback_dispatch() -> None:
     # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni's AttentionImpl.forward dispatches
-    # out-of-tree platforms instead of raising NotImplementedError.
+    # TODO: Remove once the pinned torch_tpu has the fix for
+    # google-pytorch/torch_tpu#5677 (see TpuSDPAImpl.forward in attention.py).
     #
     # Problem: Attention builds `sdpa_fallback` from vLLM-Omni's SDPAImpl,
-    #   whatever the selected backend. AttentionImpl.forward picks
-    #   forward_cuda/_npu/... from the platform and raises NotImplementedError
-    #   on TPU, so every sdpa_fallback call fails there.
-    # Fix: SDPAImpl.forward is replaced by TpuSDPAImpl.forward, which runs
-    #   SDPAImpl._forward_impl with broadcast key masks, as forward_cuda does.
-    # Effect: sdpa_fallback calls run on TPU instead of raising
-    #   NotImplementedError. LTX-2's _LTX2ParallelAttention sends masked calls
-    #   to sdpa_fallback: with sequence parallelism the audio latents are
-    #   padded to a multiple of the SP size, so audio self-attention and
-    #   audio-to-video cross-attention carry a key-padding mask. SANA-Video,
-    #   LingBot-Video and SenseNova-U1 also call sdpa_fallback.
+    #   whatever the selected backend. Since vLLM-Omni 0.34.0,
+    #   AttentionImpl.forward sends out-of-tree platforms to
+    #   SDPAImpl.forward_oot, which runs SDPAImpl._forward_impl without the
+    #   SDPBackend.MATH pin that torch_tpu 0.2.0 needs for query-broadcast
+    #   (key-padding) masks.
+    # Fix: SDPAImpl.forward_oot is replaced by TpuSDPAImpl.forward, which runs
+    #   the same SDPAImpl._forward_impl with broadcast key masks under the
+    #   MATH pin. Upstream's AttentionImpl.forward dispatcher stays intact.
+    # Effect: masked sdpa_fallback calls stay correct on TPU. LTX-2's
+    #   _LTX2ParallelAttention sends masked calls to sdpa_fallback: with
+    #   sequence parallelism the audio latents are padded to a multiple of the
+    #   SP size, so audio self-attention and audio-to-video cross-attention
+    #   carry a key-padding mask. SANA-Video, LingBot-Video and SenseNova-U1
+    #   also call sdpa_fallback.
     # -------------------------------------------------------------------------
     from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 
     from vllm_omni_torchtpu.attention import TpuSDPAImpl
 
-    if getattr(SDPAImpl.forward, _SDPA_FALLBACK_PATCHED, False):
+    if getattr(SDPAImpl.forward_oot, _SDPA_FALLBACK_PATCHED, False):
         return
     # The flag lands on TpuSDPAImpl.forward, the function shared by both classes.
     setattr(TpuSDPAImpl.forward, _SDPA_FALLBACK_PATCHED, True)
-    SDPAImpl.forward = TpuSDPAImpl.forward
-    logger.info("Applied TPU patch: SDPAImpl.forward routes to TpuSDPAImpl.")
+    SDPAImpl.forward_oot = TpuSDPAImpl.forward
+    logger.info("Applied TPU patch: SDPAImpl.forward_oot routes to TpuSDPAImpl.")
 
 
 _VOCODER_CPU_INIT_PATCHED = "_tpu_vocoder_cpu_init_patched"
@@ -655,543 +1316,6 @@ def _wrap_ltx2_bwe_filter_restore(ltx2_runtime: Any) -> None:
         _cpu_restore_ltx_bwe_resampler_filter
     )
     logger.info("Applied TPU patch: CPU rebuild of the LTX-2 BWE resampler filter.")
-
-
-_CONV_OUT_LANE_PADDING_PATCHED = "_tpu_conv_out_lane_padding_patched"
-
-# TPU vector lane width: the padded conv_out produces this many output channels.
-_TPU_LANE_WIDTH = 128
-
-
-def _patch_wan_vae_conv_out_lane_padding() -> None:
-    # TODO: Remove once TPU conv3d lowers 3-channel outputs at full lane bandwidth.
-    #
-    # The patch overrides only WanCausalConv3d._conv_forward, which upstream
-    # WanCausalConv3d.forward reaches through nn.Conv3d.forward after its
-    # causal padding and cache_x handling, so those stay upstream's code.
-    # 3-channel convs (the decoder conv_out) run with weight and bias
-    # zero-padded to _TPU_LANE_WIDTH output channels, and the extra channels
-    # are sliced off. Other convs call the original _conv_forward unchanged.
-    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
-
-    orig_conv_forward = WanCausalConv3d._conv_forward
-    if getattr(orig_conv_forward, _CONV_OUT_LANE_PADDING_PATCHED, False):
-        return
-
-    def _lane_dense_conv_forward(
-        self: Any,
-        input: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-    ) -> torch.Tensor:
-        if self.out_channels != 3:
-            return orig_conv_forward(self, input, weight, bias)
-        weight_src = (weight.data_ptr(), weight.dtype)
-        if self._tpu_padded_weight_src != weight_src:
-            pad_rows = _TPU_LANE_WIDTH - weight.shape[0]
-            self._tpu_padded_weight = torch.cat(
-                [weight, weight.new_zeros((pad_rows, *weight.shape[1:]))], dim=0
-            )
-            self._tpu_padded_bias = (
-                None
-                if bias is None
-                else torch.cat([bias, bias.new_zeros(pad_rows)], dim=0)
-            )
-            self._tpu_padded_weight_src = weight_src
-        out = orig_conv_forward(
-            self, input, self._tpu_padded_weight, self._tpu_padded_bias
-        )
-        return out[:, : self.out_channels]
-
-    setattr(_lane_dense_conv_forward, _CONV_OUT_LANE_PADDING_PATCHED, True)
-    # Known initial value for the per-module cache key; instances shadow it.
-    WanCausalConv3d._tpu_padded_weight_src = None
-    WanCausalConv3d._conv_forward = _lane_dense_conv_forward
-    logger.info(
-        "Applied TPU patch: lane-dense output padding for the Wan VAE conv_out."
-    )
-
-
-def _wan_vae_multichip_patches_enabled() -> bool:
-    return env_bool("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", True)()
-
-
-# Keyword-only parameters of vLLM-Omni wan_spatial_shard._halo_exchange_p2p.
-_HALO_EXCHANGE_P2P_PARAMS = (
-    "rank",
-    "world_size",
-    "group",
-    "top_row_ref",
-    "bottom_row_ref",
-    "recv_top_buf",
-    "recv_bottom_buf",
-)
-
-
-def _patch_wan_vae_halo_allgather() -> None:
-    # TODO: Remove once wan_spatial_shard uses collective halo exchange on TPU.
-    if not _wan_vae_multichip_patches_enabled():
-        return
-
-    try:
-        from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
-    except ImportError:
-        # Installs without the Wan VAE spatial-shard module: nothing to patch.
-        return
-
-    if hasattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p"):
-        return
-    orig_halo_exchange_p2p = getattr(wan_spatial_shard, "_halo_exchange_p2p", None)
-    if orig_halo_exchange_p2p is None:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni wan_spatial_shard has no "
-            "_halo_exchange_p2p; update "
-            "vllm_omni_torchtpu.patches._patch_wan_vae_halo_allgather."
-        )
-        return
-    import inspect
-
-    params = tuple(inspect.signature(orig_halo_exchange_p2p).parameters)
-    if params != _HALO_EXCHANGE_P2P_PARAMS:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni wan_spatial_shard._halo_exchange_p2p "
-            "has parameters %s, expected %s; update "
-            "vllm_omni_torchtpu.patches._patch_wan_vae_halo_allgather.",
-            params,
-            _HALO_EXCHANGE_P2P_PARAMS,
-        )
-        return
-    wan_spatial_shard._tpu_orig_halo_exchange_p2p = orig_halo_exchange_p2p
-
-    def _halo_exchange_allgather(
-        *,
-        rank: int,
-        world_size: int,
-        group: Any,
-        top_row_ref: torch.Tensor,
-        bottom_row_ref: torch.Tensor,
-        recv_top_buf: torch.Tensor,
-        recv_bottom_buf: torch.Tensor,
-    ) -> None:
-        if world_size <= 1:
-            recv_top_buf.zero_()
-            recv_bottom_buf.zero_()
-            return
-        # Upstream narrows both edges by the same halo size from one tensor.
-        if top_row_ref.shape != bottom_row_ref.shape:
-            raise ValueError(
-                "TPU all-gather halo exchange needs equal top and bottom "
-                f"edge shapes, got {tuple(top_row_ref.shape)} and "
-                f"{tuple(bottom_row_ref.shape)}."
-            )
-        local_edges = torch.stack([top_row_ref, bottom_row_ref])
-        edges = [torch.empty_like(local_edges) for _ in range(world_size)]
-        wan_spatial_shard.dist.all_gather(edges, local_edges, group=group)
-
-        if rank > 0:
-            # The previous rank's bottom edge is this rank's top halo.
-            recv_top_buf.copy_(edges[rank - 1][1])
-        else:
-            recv_top_buf.zero_()
-
-        if rank < world_size - 1:
-            # The next rank's top edge is this rank's bottom halo.
-            recv_bottom_buf.copy_(edges[rank + 1][0])
-        else:
-            recv_bottom_buf.zero_()
-
-    wan_spatial_shard._halo_exchange_p2p = _halo_exchange_allgather
-    orig_all_gather = getattr(wan_spatial_shard, "all_gather_along_dim", None)
-    if orig_all_gather is not None and not hasattr(
-        wan_spatial_shard, "_tpu_orig_all_gather_along_dim"
-    ):
-        wan_spatial_shard._tpu_orig_all_gather_along_dim = orig_all_gather
-
-        # Copied from wan_spatial_shard.all_gather_along_dim in vllm-omni
-        # 0.32.0rc1 because synchronize_tensors(gathered, wait=False) must run
-        # between dist.all_gather and the rank != dst early return before
-        # non-dst ranks drop gathered.
-        def _all_gather_along_dim(
-            x: torch.Tensor,
-            *,
-            group: Any,
-            dim: int,
-            dst: int | None = None,
-        ) -> torch.Tensor:
-            rank, world_size = wan_spatial_shard._rank_world(group)
-            if world_size <= 1:
-                return x
-            x = wan_spatial_shard._maybe_contiguous_for_shard_gather(x)
-            gathered = [torch.empty_like(x) for _ in range(world_size)]
-            wan_spatial_shard.dist.all_gather(gathered, x.contiguous(), group=group)
-            # Materialize each chunk before non-dst ranks drop gathered tensors.
-            if dst is not None and x.device.type == "tpu":
-                synchronize_tensors(gathered, wait=False)
-            if dst is not None and rank != dst:
-                return x.new_zeros(0)
-            return torch.cat(gathered, dim=dim)
-
-        wan_spatial_shard.all_gather_along_dim = _all_gather_along_dim
-    logger.info(
-        "Applied TPU patch: collective all-gather halo exchange for Wan VAE "
-        "spatial-shard decode."
-    )
-
-
-def _patch_distributed_vae_host_metadata_collectives() -> None:
-    # TODO: Remove once ProcessGroupTpu lowers ReduceOp.MAX and integer metadata.
-    # Uses DistributedVaeExecutor._sync_errors and the host _error_group of
-    # vLLM-Omni 0.32.0rc1; without them the upstream methods are kept.
-    if not _wan_vae_multichip_patches_enabled():
-        return
-
-    from vllm_omni.diffusion.distributed.autoencoders import (
-        distributed_vae_executor,
-    )
-
-    executor_cls = getattr(distributed_vae_executor, "DistributedVaeExecutor", None)
-    if executor_cls is None:
-        logger.warning(
-            "Skipping TPU patch: vLLM-Omni distributed_vae_executor has no "
-            "DistributedVaeExecutor; update vllm_omni_torchtpu.patches."
-            "_patch_distributed_vae_host_metadata_collectives."
-        )
-        return
-    if hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape"):
-        return
-    orig_compute = getattr(executor_cls, "_compute_global_padding_shape", None)
-    orig_gather = getattr(executor_cls, "gather_tensors", None)
-    orig_sync = getattr(executor_cls, "_sync_final_result", None)
-    if orig_compute is None or orig_gather is None:
-        logger.warning(
-            "Skipping TPU patch: DistributedVaeExecutor has no "
-            "_compute_global_padding_shape/gather_tensors."
-        )
-        return
-    if not callable(getattr(executor_cls, "_sync_errors", None)):
-        logger.warning(
-            "Skipping TPU patch: DistributedVaeExecutor has no _sync_errors."
-        )
-        return
-    executor_cls._tpu_orig_compute_global_padding_shape = orig_compute
-    executor_cls._tpu_orig_gather_tensors = orig_gather
-    dist = distributed_vae_executor.dist
-
-    def _no_host_group(self: Any) -> bool:
-        if getattr(self, "_error_group", None) is not None:
-            return False
-        logger.warning_once(
-            "DistributedVaeExecutor has no _error_group; keeping the "
-            "upstream device-group metadata collectives."
-        )
-        return True
-
-    def _compute_global_padding_shape(
-        self: Any, local_results: Any, output_ndim: int, device: Any
-    ) -> list[int]:
-        if _no_host_group(self):
-            return orig_compute(self, local_results, output_ndim, device)
-        with self._sync_errors("shape preparation"):
-            local_tile_max_dims = [0] * output_ndim
-            for _, tile_tensor in local_results:
-                for dim_idx, dim_size in enumerate(tile_tensor.shape):
-                    local_tile_max_dims[dim_idx] = max(
-                        local_tile_max_dims[dim_idx], int(dim_size)
-                    )
-            local_shape_stat = torch.tensor(
-                [len(local_results), *local_tile_max_dims],
-                dtype=torch.int64,
-                device="cpu",
-            )
-        dist.all_reduce(local_shape_stat, op=dist.ReduceOp.MAX, group=self._error_group)
-        return local_shape_stat.tolist()
-
-    def _gather_tensors(self: Any, tensor: torch.Tensor) -> Any:
-        if _no_host_group(self):
-            return orig_gather(self, tensor)
-        if tensor.is_floating_point():
-            with self._sync_errors("gather allocation"):
-                gather_list = [torch.empty_like(tensor) for _ in range(self.world_size)]
-            dist.all_gather(gather_list, tensor, group=self.group)
-            # Materialize gathered tiles on all ranks before non-zero ranks drop them.
-            if tensor.device.type == "tpu":
-                synchronize_tensors(gather_list, wait=False)
-            return gather_list if self.rank == 0 else None
-        host_tensor = tensor.cpu().contiguous()
-        with self._sync_errors("gather allocation"):
-            gather_list = [
-                torch.empty_like(host_tensor) for _ in range(self.world_size)
-            ]
-        dist.all_gather(gather_list, host_tensor, group=self._error_group)
-        return gather_list if self.rank == 0 else None
-
-    executor_cls._compute_global_padding_shape = _compute_global_padding_shape
-    executor_cls.gather_tensors = _gather_tensors
-    if orig_sync is not None:
-        orig_sync_fn = orig_sync
-
-        def _sync_final_result(
-            self: Any,
-            rank0_result: Any,
-            output_ndim: int,
-            output_device: Any,
-            output_dtype: torch.dtype,
-        ) -> torch.Tensor:
-            if _no_host_group(self):
-                return orig_sync_fn(
-                    self, rank0_result, output_ndim, output_device, output_dtype
-                )
-            with self._sync_errors("output shape preparation"):
-                shape_tensor = torch.zeros((output_ndim,), dtype=torch.int64)
-                if self.rank == 0:
-                    shape_tensor.copy_(
-                        torch.tensor(tuple(rank0_result.shape), dtype=torch.int64)
-                    )
-            dist.broadcast(shape_tensor, src=0, group=self._error_group)
-
-            with self._sync_errors("output allocation"):
-                if self.rank != 0:
-                    sync_result = torch.empty(
-                        tuple(shape_tensor.tolist()),
-                        device=output_device,
-                        dtype=output_dtype,
-                    )
-                else:
-                    sync_result = rank0_result
-            dist.broadcast(sync_result, src=0, group=self.group)
-            # Materialize the broadcast result before it is consumed on every rank.
-            if sync_result.device.type == "tpu":
-                synchronize_tensors([sync_result], wait=False)
-            return sync_result
-
-        executor_cls._tpu_orig_sync_final_result = orig_sync_fn
-        executor_cls._sync_final_result = _sync_final_result
-    logger.info(
-        "Applied TPU patch: host (gloo) MAX all_reduce and integer metadata "
-        "all_gather/broadcast for distributed tile-parallel VAE."
-    )
-
-
-_WAN_VAE_REPLICATED_ENCODE_PATCHED = "_tpu_wan_vae_replicated_encode_patched"
-
-
-def _patch_wan_vae_replicated_encode() -> None:
-    # TODO: Remove once the distributed Wan VAE encode hang on TPU is understood
-    # and fixed (cause not found yet), and auto-enabled decode tiling does not
-    # force tiled encode on TPU.
-    if not _wan_vae_multichip_patches_enabled():
-        return
-    try:
-        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
-            DistributedAutoencoderKLWan,
-        )
-    except ImportError:
-        return
-    from diffusers.models.autoencoders import AutoencoderKLWan
-
-    if getattr(
-        DistributedAutoencoderKLWan.tiled_encode,
-        _WAN_VAE_REPLICATED_ENCODE_PATCHED,
-        False,
-    ):
-        return
-    orig_encode = DistributedAutoencoderKLWan._encode
-    orig_tiled_encode = DistributedAutoencoderKLWan.tiled_encode
-    DistributedAutoencoderKLWan._tpu_orig_encode = orig_encode
-    DistributedAutoencoderKLWan._tpu_orig_tiled_encode = orig_tiled_encode
-
-    def _encode(self: Any, x: torch.Tensor) -> Any:
-        prev_use_tiling = getattr(self, "use_tiling", False)
-        if self.is_distributed_enabled() and prev_use_tiling:
-            self.use_tiling = False
-            try:
-                return orig_encode(self, x)
-            finally:
-                self.use_tiling = prev_use_tiling
-        return orig_encode(self, x)
-
-    def _tiled_encode(self: Any, x: torch.Tensor) -> torch.Tensor:
-        return AutoencoderKLWan.tiled_encode(self, x)
-
-    setattr(_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, True)
-    setattr(_tiled_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, True)
-    DistributedAutoencoderKLWan._encode = _encode
-    DistributedAutoencoderKLWan.tiled_encode = _tiled_encode
-    logger.info("Applied TPU patch: replicated untiled Wan VAE encode.")
-
-
-_DIFFUSION_INIT_DEVICE_WRAPPED = "_tpu_diffusion_init_device_wrapped"
-
-
-def _patch_diffusion_worker_init_device() -> None:
-    # -------------------------------------------------------------------------
-    # TODO: Remove once vLLM-Omni passes OmniDiffusionConfig (or parallel_config)
-    # to OmniPlatform.set_device() or calls init_diffusion_worker_vllm_config()
-    # before set_device() in DiffusionWorker.init_device().
-    # -------------------------------------------------------------------------
-    import functools
-
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
-
-    from vllm_omni_torchtpu.platform import OmniTpuPlatform
-
-    if getattr(DiffusionWorker.init_device, _DIFFUSION_INIT_DEVICE_WRAPPED, False):
-        return
-
-    orig_init_device = DiffusionWorker.init_device
-
-    @functools.wraps(orig_init_device)
-    def _tpu_init_device(self: Any) -> None:
-        parallel_config = getattr(
-            getattr(self, "od_config", None), "parallel_config", None
-        )
-        raw_ring_degree = getattr(parallel_config, "ring_degree", 1)
-        OmniTpuPlatform._diffusion_ring_degree = max(1, int(raw_ring_degree or 1))
-        orig_init_device(self)
-
-    setattr(_tpu_init_device, _DIFFUSION_INIT_DEVICE_WRAPPED, True)
-    DiffusionWorker.init_device = _tpu_init_device
-    logger.info(
-        "Applied TPU patch: record ring_degree before DiffusionWorker.init_device."
-    )
-
-
-_RING_ATTENTION_PATCHED = "_tpu_ring_attention_patched"
-
-
-def _patch_ring_attention() -> None:
-    """Route RingParallelAttention to the TPU Pallas ring attention kernel."""
-    import functools
-
-    from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
-
-    from vllm_omni_torchtpu.attention import (
-        can_run_tpu_ring_attention,
-        check_ring_rank_layout,
-        tpu_ring_flash_attention,
-        uses_tpu_flash_diffusion_backend,
-    )
-
-    if not getattr(RingParallelAttention.__init__, _RING_ATTENTION_PATCHED, False):
-        orig_init = RingParallelAttention.__init__
-
-        @functools.wraps(orig_init)
-        def _tpu_ring_init(
-            self: Any,
-            sp_group: Any,
-            attn_backend_pref: str | None = None,
-            attn_backend_explicit: bool = False,
-        ) -> None:
-            orig_init(
-                self,
-                sp_group,
-                attn_backend_pref=attn_backend_pref,
-                attn_backend_explicit=attn_backend_explicit,
-            )
-            ring_size = int(self._sp_group.ring_world_size)
-            if ring_size > 1:
-                if not uses_tpu_flash_diffusion_backend(self.attn_backend_pref):
-                    raise NotImplementedError(
-                        "Ring attention layer does not fit the TPU Pallas ring "
-                        f"kernel (attn_backend_pref={self.attn_backend_pref}), "
-                        "and vLLM-Omni's RingParallelAttention "
-                        "(torch.distributed P2P sends) is not supported on TPU."
-                    )
-                check_ring_rank_layout(
-                    self._sp_group,
-                    ring_size,
-                    int(self._sp_group.ulysses_world_size),
-                )
-
-        setattr(_tpu_ring_init, _RING_ATTENTION_PATCHED, True)
-        RingParallelAttention.__init__ = _tpu_ring_init
-
-    if not getattr(RingParallelAttention.run_attention, _RING_ATTENTION_PATCHED, False):
-        orig_run = RingParallelAttention.run_attention
-
-        def _tpu_run_attention(
-            self: Any,
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            attn_metadata: Any = None,
-            softmax_scale: float | None = None,
-            causal: bool = False,
-        ) -> torch.Tensor:
-            if not can_run_tpu_ring_attention(
-                self, query, key, value, attn_metadata, causal=causal
-            ):
-                details = (
-                    f"dtype={query.dtype}, causal={causal}, "
-                    f"attn_backend_pref={self.attn_backend_pref}, "
-                    f"metadata={type(attn_metadata).__name__}"
-                )
-                if int(self._sp_group.ring_world_size) > 1:
-                    raise NotImplementedError(
-                        "Ring attention call does not fit the TPU Pallas ring "
-                        f"kernel ({details}), and vLLM-Omni's RingParallelAttention "
-                        "(torch.distributed P2P sends) is not supported on TPU."
-                    )
-                logger.warning_once(
-                    "Ring attention call does not fit the TPU Pallas ring kernel "
-                    "(%s); falling back to vLLM-Omni RingParallelAttention "
-                    "(ring_world_size is 1, so no K/V exchange).",
-                    details,
-                )
-                return orig_run(
-                    self,
-                    query,
-                    key,
-                    value,
-                    attn_metadata,
-                    softmax_scale=softmax_scale,
-                    causal=causal,
-                )
-            sp_group = self._sp_group
-            ring_size = int(sp_group.ring_world_size)
-            uly_size = int(sp_group.ulysses_world_size)
-            check_ring_rank_layout(sp_group, ring_size, uly_size)
-            kv_seq_len: int | None = None
-            try:
-                from vllm_omni.diffusion.forward_context import (
-                    get_forward_context,
-                    is_forward_context_available,
-                )
-
-                if is_forward_context_available():
-                    ctx = get_forward_context()
-                    orig_seq = getattr(ctx, "sp_original_seq_len", None)
-                    pad_size = getattr(ctx, "sp_padding_size", 0) or 0
-                    ring_shard_padded = bool(
-                        getattr(ctx, "sp_ring_shard_padded", False)
-                    )
-                    if (
-                        ring_shard_padded
-                        and pad_size > 0
-                        and orig_seq is not None
-                        and orig_seq % ring_size == 0
-                        and query.shape[1] == key.shape[1]
-                    ):
-                        shard_real = int(orig_seq) // ring_size
-                        if 0 < shard_real < key.shape[1]:
-                            kv_seq_len = shard_real
-            except ImportError:
-                pass
-            return tpu_ring_flash_attention(
-                query,
-                key,
-                value,
-                softmax_scale,
-                ring_size=ring_size,
-                uly_size=uly_size,
-                qk_prescaled=bool(getattr(self, "_tpu_qk_prescaled", False)),
-                kv_seq_len=kv_seq_len,
-            )
-
-        setattr(_tpu_run_attention, _RING_ATTENTION_PATCHED, True)
-        RingParallelAttention.run_attention = _tpu_run_attention
-
-    logger.info("Applied TPU patch: Pallas ring diffusion attention.")
 
 
 _WAN_CROSS_ATTN_NORM_OPT_PATCHED = "_tpu_wan_cross_attn_norm_opt_patched"

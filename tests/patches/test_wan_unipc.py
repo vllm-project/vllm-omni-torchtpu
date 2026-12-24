@@ -16,18 +16,25 @@
 from __future__ import annotations
 
 import importlib
+import inspect
+import pkgutil
+import sys
 
 import pytest
 import torch
+from vllm_omni.diffusion.models import wan2_2
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
+from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
 
-from vllm_omni_torchtpu.patches import (
-    _WAN_HOST_SCHEDULE_PIPELINE_MODULES,
+from vllm_omni_torchtpu.patches import wan_host_schedule
+from vllm_omni_torchtpu.patches import wan_unipc as wan_unipc_patches
+from vllm_omni_torchtpu.patches.wan_unipc import (
+    _HOST_SCHEDULE_PATCHED,
+    _WAN_UNIPC_PIPELINE_MODULES,
     _patch_wan_host_resident_schedule,
 )
-from vllm_omni_torchtpu.patches import wan_unipc as wan_unipc_patches
 
 _UPSTREAM_SET_TIMESTEPS = FlowUniPCMultistepScheduler.set_timesteps
 
@@ -38,7 +45,7 @@ def _reset_wan_unipc_patches(monkeypatch: pytest.MonkeyPatch) -> None:
         "set_timesteps",
         _UPSTREAM_SET_TIMESTEPS,
     )
-    for mod_name in _WAN_HOST_SCHEDULE_PIPELINE_MODULES:
+    for mod_name in _WAN_UNIPC_PIPELINE_MODULES:
         monkeypatch.setattr(
             importlib.import_module(mod_name),
             "FlowUniPCMultistepScheduler",
@@ -327,3 +334,227 @@ def test_collect_cross_step_tensors_deduplicates_and_skips_non_tensors() -> None
     )()
     collected = wan_unipc_patches._collect_cross_step_tensors((t1, object()), sched)
     assert [id(t) for t in collected] == [id(t1), id(t2)]
+
+
+def _reset_wan_host_schedule(monkeypatch):
+    monkeypatch.setattr(
+        FlowUniPCMultistepScheduler,
+        "set_timesteps",
+        _UPSTREAM_SET_TIMESTEPS,
+    )
+    for module_name in _WAN_UNIPC_PIPELINE_MODULES:
+        monkeypatch.setattr(
+            importlib.import_module(module_name),
+            "FlowUniPCMultistepScheduler",
+            FlowUniPCMultistepScheduler,
+        )
+
+
+def _pipeline_mro_model_modules(pipeline_cls: type) -> list:
+    return [
+        sys.modules[base.__module__]
+        for base in pipeline_cls.__mro__
+        if base.__module__.startswith("vllm_omni.diffusion.models.")
+    ]
+
+
+def _build_pipeline_unipc_schedulers(pipeline_cls: type) -> list:
+    schedulers = []
+    for mod in _pipeline_mro_model_modules(pipeline_cls):
+        if hasattr(mod, "build_wan_scheduler"):
+            schedulers.append(mod.build_wan_scheduler("unipc", 5.0))
+        if hasattr(mod, "FlowUniPCMultistepScheduler"):
+            schedulers.append(
+                mod.FlowUniPCMultistepScheduler(
+                    num_train_timesteps=1000,
+                    shift=1.0,
+                    prediction_type="flow_prediction",
+                )
+            )
+    return schedulers
+
+
+def test_flow_unipc_schedule_stays_on_host(monkeypatch):
+    # The Wan UniPC schedule is created on the host whatever device the Wan
+    # pipeline asks for, while FlowUniPCMultistepScheduler instances created
+    # outside the Wan pipelines keep upstream device behaviour.
+    _reset_wan_host_schedule(monkeypatch)
+    _patch_wan_host_resident_schedule()
+    target_modules = [
+        importlib.import_module(name) for name in _WAN_UNIPC_PIPELINE_MODULES
+    ]
+    patched_cls = target_modules[0].FlowUniPCMultistepScheduler
+    assert getattr(patched_cls, _HOST_SCHEDULE_PATCHED, False)
+    assert getattr(patched_cls.set_timesteps, _HOST_SCHEDULE_PATCHED, False)
+    for mod in target_modules:
+        assert mod.FlowUniPCMultistepScheduler is patched_cls
+    assert FlowUniPCMultistepScheduler.set_timesteps is _UPSTREAM_SET_TIMESTEPS
+    infos = []
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.wan_unipc.logger.info", infos.append
+    )
+    _patch_wan_host_resident_schedule()
+    assert infos == []
+    assert target_modules[0].FlowUniPCMultistepScheduler is patched_cls
+
+    want_scheduler = FlowUniPCMultistepScheduler(
+        num_train_timesteps=1000,
+        shift=1.0,
+        prediction_type="flow_prediction",
+    )
+    _UPSTREAM_SET_TIMESTEPS(want_scheduler, 4, device="cpu", shift=5.0)
+
+    schedulers = []
+    for model_arch, (mod_folder, mod_relname, cls_name) in _DIFFUSION_MODELS.items():
+        if "wan" not in model_arch.lower() and "wan" not in mod_folder.lower():
+            continue
+        mod = importlib.import_module(
+            f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
+        )
+        schedulers.extend(_build_pipeline_unipc_schedulers(getattr(mod, cls_name)))
+    assert schedulers
+
+    for scheduler in schedulers:
+        assert isinstance(scheduler, FlowUniPCMultistepScheduler)
+        assert type(scheduler) is patched_cls
+        scheduler.set_timesteps(4, device="meta", shift=5.0)
+        assert scheduler.timesteps.device.type == "cpu"
+        assert scheduler.num_inference_steps == 4
+        assert torch.equal(scheduler.timesteps, want_scheduler.timesteps)
+        assert torch.equal(scheduler.sigmas, want_scheduler.sigmas)
+
+        scheduler.set_timesteps(num_inference_steps=3, device=torch.device("meta"))
+        assert scheduler.timesteps.device.type == "cpu"
+        assert len(scheduler.timesteps) == 3
+
+        scheduler.set_timesteps(3, "meta")
+        assert scheduler.timesteps.device.type == "cpu"
+        assert scheduler.index_for_timestep(scheduler.timesteps[1]) == 1
+
+    # A scheduler instance created outside the Wan pipeline keeps upstream
+    # device behaviour.
+    outside_scheduler = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=3.0)
+    outside_scheduler.set_timesteps(4, device="meta", shift=5.0)
+    assert outside_scheduler.timesteps.device.type == "meta"
+    assert outside_scheduler.num_inference_steps == 4
+
+
+def test_flow_unipc_schedule_stays_on_host_registry_scope(monkeypatch):
+    # Walk vllm-omni's diffusion pipeline registry in both directions so every
+    # Wan pipeline using FlowUniPCMultistepScheduler gets the host-schedule
+    # subclass and no non-Wan pipeline gets it.
+    _reset_wan_host_schedule(monkeypatch)
+
+    wan_folders = set()
+    importable = {}
+    for model_arch, (mod_folder, mod_relname, _) in _DIFFUSION_MODELS.items():
+        is_wan = "wan" in model_arch.lower() or "wan" in mod_folder.lower()
+        if is_wan:
+            wan_folders.add(mod_folder)
+        try:
+            importable[model_arch] = importlib.import_module(
+                f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
+            )
+        except ImportError:
+            # Some non-Wan pipelines need optional or newer dependencies
+            # (e.g. a transformers symbol) that the test image may lack.
+            # Every Wan pipeline must still import.
+            if is_wan:
+                raise
+    for _, submod_name, _ in pkgutil.walk_packages(
+        wan2_2.__path__, f"{wan2_2.__name__}."
+    ):
+        importlib.import_module(submod_name)
+
+    wan_unipc_modules = set()
+    non_wan_unipc_modules = set()
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith("vllm_omni.diffusion.models."):
+            continue
+        if mod_name.startswith("vllm_omni.diffusion.models.schedulers"):
+            continue
+        sched_cls = getattr(mod, "FlowUniPCMultistepScheduler", None)
+        if not (
+            isinstance(sched_cls, type)
+            and issubclass(sched_cls, FlowUniPCMultistepScheduler)
+        ):
+            continue
+        assert sched_cls is FlowUniPCMultistepScheduler, mod_name
+        if mod_name.split(".")[3] in wan_folders:
+            wan_unipc_modules.add(mod_name)
+        else:
+            non_wan_unipc_modules.add(mod_name)
+
+    assert len(_WAN_UNIPC_PIPELINE_MODULES) == len(set(_WAN_UNIPC_PIPELINE_MODULES))
+    assert wan_unipc_modules == set(_WAN_UNIPC_PIPELINE_MODULES)
+    assert non_wan_unipc_modules
+
+    _patch_wan_host_resident_schedule()
+    patched_cls = importlib.import_module(
+        _WAN_UNIPC_PIPELINE_MODULES[0]
+    ).FlowUniPCMultistepScheduler
+    assert issubclass(patched_cls, FlowUniPCMultistepScheduler)
+    assert patched_cls is not FlowUniPCMultistepScheduler
+
+    for mod_name in wan_unipc_modules:
+        assert sys.modules[mod_name].FlowUniPCMultistepScheduler is patched_cls
+    for mod_name in non_wan_unipc_modules:
+        assert (
+            sys.modules[mod_name].FlowUniPCMultistepScheduler
+            is FlowUniPCMultistepScheduler
+        )
+
+    wan_unipc_pipelines = set()
+    for model_arch, (mod_folder, _, cls_name) in _DIFFUSION_MODELS.items():
+        mod = importable.get(model_arch)
+        if mod is None:
+            continue
+        pipeline_cls = getattr(mod, cls_name)
+        mro_mods = _pipeline_mro_model_modules(pipeline_cls)
+        if mod_folder in wan_folders:
+            for mro_mod in mro_mods:
+                if "FlowUniPCMultistepScheduler" in inspect.getsource(mro_mod):
+                    assert (
+                        getattr(mro_mod, "FlowUniPCMultistepScheduler", None)
+                        is patched_cls
+                    ), (model_arch, mro_mod.__name__)
+            built = _build_pipeline_unipc_schedulers(pipeline_cls)
+            if built:
+                wan_unipc_pipelines.add(model_arch)
+                assert all(type(s) is patched_cls for s in built), model_arch
+        else:
+            for mro_mod in mro_mods:
+                assert (
+                    getattr(mro_mod, "FlowUniPCMultistepScheduler", None)
+                    is not patched_cls
+                ), model_arch
+                assert not hasattr(mro_mod, "build_wan_scheduler"), model_arch
+    assert wan_unipc_pipelines
+
+
+def test_wan_unipc_patches_are_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without flags neither the scheduler nor the denoise step is touched."""
+    _reset_wan_host_schedule(monkeypatch)
+    _reset_wan_async_step_flush(monkeypatch)
+    monkeypatch.delenv(wan_unipc_patches.WAN_UNIPC_HOST_MATH_ENV, raising=False)
+    monkeypatch.delenv(wan_unipc_patches.WAN_ASYNC_STEP_FLUSH_ENV, raising=False)
+    monkeypatch.delenv(wan_host_schedule.ENV, raising=False)
+    wan_unipc_patches.apply_wan_unipc_patches()
+    for module_name in _WAN_UNIPC_PIPELINE_MODULES:
+        module = importlib.import_module(module_name)
+        assert module.FlowUniPCMultistepScheduler is FlowUniPCMultistepScheduler
+    for mod_name, cls_name in wan_unipc_patches._WAN_ASYNC_STEP_PIPELINE_TARGETS:
+        cls = getattr(importlib.import_module(mod_name), cls_name)
+        assert "scheduler_step_maybe_with_cfg" not in cls.__dict__
+
+    # wan_host_schedule replaces the same class: with both flags it is kept.
+    monkeypatch.setenv(wan_unipc_patches.WAN_UNIPC_HOST_MATH_ENV, "1")
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    wan_unipc_patches.apply_wan_unipc_patches()
+    module = importlib.import_module(_WAN_UNIPC_PIPELINE_MODULES[0])
+    assert module.FlowUniPCMultistepScheduler is FlowUniPCMultistepScheduler
+
+    monkeypatch.setenv(wan_host_schedule.ENV, "0")
+    wan_unipc_patches.apply_wan_unipc_patches()
+    patched = module.FlowUniPCMultistepScheduler
+    assert getattr(patched, wan_unipc_patches._UNIPC_HOST_MATH_PATCHED, False)

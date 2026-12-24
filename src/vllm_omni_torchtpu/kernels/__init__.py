@@ -11,4 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU Pallas kernels carried in vllm_omni_torchtpu."""
+"""Pallas kernels for vLLM-Omni on TPU."""

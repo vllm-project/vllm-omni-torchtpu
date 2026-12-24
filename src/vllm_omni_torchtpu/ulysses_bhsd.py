@@ -30,7 +30,7 @@ mechanism the ring-attention op uses):
    are laid out ``(H, S_local, D)``;
 2. ``jax.lax.all_to_all(split_axis=heads, concat_axis=seq, tiled=True)``
    lands them directly in the kernel's ``(H / U, U * S_local, D)`` layout;
-3. core's unchanged splash kernel runs on that layout (the glue of
+3. ``wan_splash_kernel`` runs on that layout (the glue of
    ``flash_attention_bshd`` without its transposes);
 4. the kernel's ``(H / U, D, S)`` output goes back with
    ``all_to_all(split_axis=seq, concat_axis=heads)`` and becomes
@@ -53,12 +53,10 @@ import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
-from vllm_torchtpu.logger import init_logger
 
-logger = init_logger(__name__)
+from vllm_omni_torchtpu.kernels.diffusion_attention import wan_splash_kernel as splash
 
 ULYSSES_BHSD_ENV = "VLLM_OMNI_TPU_ULYSSES_BHSD"
-_PATCHED = "_tpu_ulysses_bhsd_patched"
 
 
 def ulysses_bhsd_enabled() -> bool:
@@ -68,12 +66,6 @@ def ulysses_bhsd_enabled() -> bool:
         "yes",
         "on",
     )
-
-
-def _kernel_module() -> Any:
-    from vllm_torchtpu.kernels.diffusion_attention import kernel as kernel_mod
-
-    return kernel_mod
 
 
 def flash_attention_bhsd_local(
@@ -88,32 +80,32 @@ def flash_attention_bhsd_local(
 ) -> jax.Array:
     """``flash_attention_bshd`` on ``(B, H, S, D)`` inputs, without transposes.
 
-    Returns the kernel's native ``(B, H, D, q_seq_len)`` output. Mirrors core's
-    ``flash_attention_bshd`` (block autotune, fixed-m operands when K/V spans
-    more than one block, score scale) for the ``column_heads=None`` path; only
+    Returns the kernel's native ``(B, H, D, q_seq_len)`` output. Mirrors
+    ``wan_splash_kernel.flash_attention_bshd`` (block autotune, fixed-m operands
+    when K/V spans more than one block, score scale) for the
+    ``column_heads=None`` path; only
     the ``swapaxes`` in and the output transpose are gone. ``q_seq_len`` /
     ``kv_seq_len`` (default: the array extents) exclude trailing padding: the
     kernel masks K/V beyond ``kv_seq_len`` and the fixed-m operands are built
     on the unpadded rows only.
     """
-    km = _kernel_module()
     _, heads, q_len_arr, head_dim = q.shape
     kv_len_arr = k.shape[2]
     q_len = q_len_arr if q_seq_len is None else q_seq_len
     kv_len = kv_len_arr if kv_seq_len is None else kv_seq_len
-    spec = km.detect_spec()
+    spec = splash.detect_spec()
     fixed_tiles = kv_len > spec.safe_kv_block
-    bsizes = km._local_blocks(
+    bsizes = splash._local_blocks(
         q_len,
         kv_len,
-        **km.autotune_block_sizes(
+        **splash.autotune_block_sizes(
             q_len, head_dim, 2, spec, kv_len, "fixedm" if fixed_tiles else "online"
         ),
     )
     use_fixed_m = kv_len > bsizes.block_kv
     # With qk_prescaled, q already carries scale * log2(e) (folded in fp32
     # upstream before its single bf16 rounding), so the kernel multiplies by 1.
-    score_scale = 1.0 if qk_prescaled else scale * km.LOG2_E
+    score_scale = 1.0 if qk_prescaled else scale * splash.LOG2_E
     q = q.astype(jnp.bfloat16)
     k = k.astype(jnp.bfloat16)
     v = v.astype(jnp.bfloat16)
@@ -122,17 +114,17 @@ def flash_attention_bhsd_local(
         # this is self-attention, so the real query rows are the first kv_len
         # ones.
         real_q = min(q_len, kv_len)
-        mk_arr = km.fixed_m_operands(
+        mk_arr = splash.fixed_m_operands(
             q[:, :, :real_q].astype(jnp.float32) * score_scale,
             k[:, :, :kv_len],
-            gate=km.FIXED_M_SAFE_BOUND,
+            gate=splash.FIXED_M_SAFE_BOUND,
             seq_axis=2,
         )
     else:
         mk_arr = jnp.zeros((2, 1), jnp.float32)
 
     def _kernel_3d(q_3d: jax.Array, k_3d: jax.Array, v_3d: jax.Array) -> jax.Array:
-        return km._splash_attention_forward(
+        return splash._splash_attention_forward(
             q_3d,
             k_3d,
             v_3d,
@@ -392,88 +384,3 @@ def ulysses_flash_attention(
         float(scale if scale is not None else 1.0 / math.sqrt(head_dim)),
     )
     return out.reshape(1, s_local, heads * head_dim)
-
-
-def _qkv_norm_rope(
-    attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """QKV projection + fused q/k RMSNorm + RoPE, as ``wan_self_attention_fused``.
-
-    Same calls as ``rope.wan_self_attention_fused`` up to the attention call
-    (kept here so that file's owner can change its layout independently).
-    """
-    from vllm_omni_torchtpu import rope as rope_mod
-
-    _table_3d = rope_mod._table_3d
-    # wan22/compile adds qk_norm_rope_op_for (pre-built op under torch.compile);
-    # on the base this path is eager, where the @run_once builder is right.
-    op_for = getattr(rope_mod, "qk_norm_rope_op_for", None)
-    qk_op = op_for(attn) if op_for is not None else rope_mod._qk_norm_rope_op()
-
-    qkv, _ = attn.to_qkv(hidden_states)
-    batch, seq, width = qkv.shape
-    cos, sin = rotary_emb
-
-    def table(t: torch.Tensor) -> torch.Tensor:
-        t = _table_3d(t, seq, attn.head_dim)
-        return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
-
-    query, key = qk_op(
-        qkv.reshape(batch * seq, width),
-        attn.norm_q.weight,
-        attn.norm_k.weight,
-        table(cos),
-        table(sin),
-        attn.norm_q.variance_epsilon,
-        attn.head_dim,
-    )
-    return qkv, query, key
-
-
-def patch_wan_ulysses_bhsd() -> None:
-    """Route Wan self-attention through the fused op when opted in.
-
-    Wraps whatever ``WanSelfAttention.forward`` is installed (the fused q/k
-    norm + RoPE forward from ``patches``); calls it unchanged whenever the
-    fused Ulysses path does not apply.
-    """
-    if not ulysses_bhsd_enabled():
-        return
-    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
-        WanSelfAttention,
-    )
-
-    from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
-
-    current = WanSelfAttention.forward
-    if getattr(current, _PATCHED, False):
-        return
-    from vllm_omni_torchtpu import rope as rope_mod
-
-    if getattr(rope_mod, "CALLS_ULYSSES_BHSD", False):
-        # The fused q/k norm + RoPE call site already routes through
-        # ulysses_flash_attention; do not wrap it a second time.
-        return
-
-    def _bhsd_forward(
-        self: Any,
-        hidden_states: torch.Tensor,
-        rotary_emb: Any = None,
-        attn_metadata: Any = None,
-    ) -> torch.Tensor:
-        layout = (
-            fused_layout(self, hidden_states, attn_metadata)
-            if can_fuse_qk_norm_rope(self, hidden_states, rotary_emb)
-            else None
-        )
-        if layout is None:
-            return current(self, hidden_states, rotary_emb, attn_metadata)
-        qkv, query, key = _qkv_norm_rope(self, hidden_states, rotary_emb)
-        out = ulysses_flash_attention(query, key, qkv, self, attn_metadata)
-        return self.dropout(self.to_out(out.type_as(qkv)))
-
-    setattr(_bhsd_forward, _PATCHED, True)
-    WanSelfAttention.forward = _bhsd_forward
-    logger.info(
-        "Applied TPU patch: %s (BHSD-native Ulysses attention).", ULYSSES_BHSD_ENV
-    )

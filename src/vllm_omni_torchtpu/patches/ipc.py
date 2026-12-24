@@ -804,7 +804,7 @@ def _patch_direct_planar_video_ipc() -> None:
 def _patch_diffusion_ipc_pooled_unpack() -> None:
     """Install parent + worker hooks for pooled zero-copy TPU SHM handles.
 
-    Called from ``apply_omni_tpu_patches()`` (which runs in both the parent
+    Reached from ``apply_omni_tpu_patches()`` (which runs in both the parent
     orchestrator and worker processes via ``OmniTpuPlatform.__init__``) so the
     parent can unpack pooled handles zero-copy and release slots on GC, while
     failure-atomic cleanup in ``pack_diffusion_output_shm`` releases pooled
@@ -863,35 +863,63 @@ def _patch_diffusion_ipc_pooled_unpack() -> None:
         ipc._unlink_shm_handle = _tpu_unlink_shm_handle
 
 
-def _patch_diffusion_ipc_cpu_pack() -> None:
-    """Patch ``vllm_omni.diffusion.ipc._pack_tensor_if_large`` for safe/fast TPU D2H.
+def _wan_ipc_opted_in() -> bool:
+    """Whether an IPC flag of this module is set and ``wan_output_path`` is not used."""
+    if not (_fast_u8_d2h_enabled() or _zero_copy_shm_ipc_enabled()):
+        return False
+    from vllm_omni_torchtpu.patches import wan_output_path
+
+    if env_bool(wan_output_path.ENV, False)():
+        logger.warning_once(
+            "%s and %s are ignored because %s is set.",
+            _FAST_U8_D2H_ENV,
+            _ZERO_COPY_SHM_IPC_ENV,
+            wan_output_path.ENV,
+        )
+        return False
+    return True
+
+
+def apply_wan_ipc_engine_patches() -> None:
+    """Install the pooled SHM unpack hooks in every process, when opted in.
+
+    The engine process never runs the model-specific patches, so this is
+    called from ``apply_omni_tpu_patches()``.
+    """
+    if _wan_ipc_opted_in() and _zero_copy_shm_ipc_enabled():
+        _patch_diffusion_ipc_pooled_unpack()
+
+
+def apply_wan_ipc_worker_patches() -> None:
+    """Install the fast D2H packer in a diffusion worker, when opted in."""
+    if _wan_ipc_opted_in():
+        _patch_tpu_ipc_fast_pack()
+
+
+def _patch_tpu_ipc_fast_pack() -> None:
+    """Patch ``vllm_omni.diffusion.ipc._pack_tensor_if_large`` for fast TPU D2H.
 
     Upstream provenance (vllm-omni): ``vllm_omni/diffusion/ipc.py``
     (``_pack_tensor_if_large``, ``_array_from_shm``, ``_unlink_shm_handle``).
 
-    Upstream torch_tpu Root Cause Tracking:
-    1. Pickling a device tensor aborts process: calling ``pickle.dumps`` on a
-       device tensor hits ``ABSL_CHECK(tensor.storage().allocator() == nullptr)``
-       in ``csrc/eager/tensor_to_buffer.cc:260-261``, terminating the worker
-       with SIGABRT (exit code 134).
-    2. libtpu per-process lockfile prevents cross-process init: holding TPU
-       tensors across process boundaries causes the CPU-only orchestrator to
-       trigger PJRT init during unpickling, colliding on ``/tmp/libtpu_lockfile``.
-    3. Optional fast ``uint8`` D2H (``VLLM_OMNI_TPU_FAST_U8_D2H=1``, default
+    Wraps the packer that ``patches._patch_diffusion_ipc_cpu_pack`` installs
+    (host copy before pickling), which still handles everything not taken here.
+
+    1. Optional fast ``uint8`` D2H (``VLLM_OMNI_TPU_FAST_U8_D2H=1``, default
        off): channel-last ``u8[B,T,H,W,3]`` tensors with ``W``-minor TPU layout
        hit single-threaded ``RepackToHostLayout<4,128>`` and non-memcpy
        ``ParallelTranspose`` in ``TpuLinearizer::DelinearizeInto``. Bit-exact
        4-byte packing into tile-aligned 2D ``int32`` on TPU bypasses both.
-    4. Optional zero-copy SHM IPC (``VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC=1``,
+    2. Optional zero-copy SHM IPC (``VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC=1``,
        default off): copies large TPU tensors directly into pre-faulted
        persistent POSIX shared memory slots (with safe occupancy-gated reuse
        and one-shot ``borrow_on_unpack=True`` fallback), removing the host
        double-copy and cold tmpfs page-fault overhead (~192 ms for 224 MB).
 
     REMOVAL / FIX CONDITION:
-    Remove once torch_tpu supports safe cross-process tensor serialization,
-    parallel/memcpy delinearization for packed ``u8`` tensors, and upstream
-    vLLM-Omni supports registered/pooled SHM for TPU devices.
+    Remove once torch_tpu supports parallel/memcpy delinearization for packed
+    ``u8`` tensors, and upstream vLLM-Omni supports registered/pooled SHM for
+    TPU devices.
     """
     from vllm_omni.diffusion import ipc
 
@@ -929,4 +957,4 @@ def _patch_diffusion_ipc_cpu_pack() -> None:
 
     setattr(_safe_pack_tensor_if_large, _IPC_CPU_PACK_PATCHED, True)
     ipc._pack_tensor_if_large = _safe_pack_tensor_if_large
-    logger.info("Applied TPU patch: safe CPU serialization for diffusion IPC tensors.")
+    logger.info("Applied TPU patch: fast D2H and pooled SHM for diffusion IPC tensors.")

@@ -28,6 +28,11 @@ Default OFF. Enable via:
     exclusively to the VAE ``jax_op`` (default ``60416``; DiT and scheduler
     scopes remain completely isolated).
 
+The video is gathered on the host and returned as a CPU tensor on rank 0. With
+``VLLM_OMNI_TPU_FAST_U8_D2H=1`` (``patches/ipc.py``) it is all-gathered inside
+the op and returned as a TPU tensor, because that flag converts and packs the
+frames on the TPU before the host copy.
+
 Any unsupported configuration (``on_chunk`` callback, ``patch_size != None``,
 ``pixel_policy != None``, non-BF16, non-8 world size, unsupported shape or
 decoder topology, a chip whose VMEM is smaller than the kernel budget, or a
@@ -46,7 +51,7 @@ from vllm_torchtpu.envs import env_bool, env_int, env_with_choices
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
-from vllm_omni_torchtpu.kernels.megakernels.wan_vae_whole import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_vae_whole import (
     _MESH_H,
     _MESH_W,
     _WORLD_SIZE,
@@ -59,6 +64,7 @@ logger = init_logger(__name__)
 WAN_VAE_JAX_WHOLE_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE"
 WAN_VAE_JAX_WHOLE_OPT_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT"
 WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB"
+_FAST_U8_D2H_ENV = "VLLM_OMNI_TPU_FAST_U8_D2H"
 
 _PATCHED_ATTR = "_tpu_wan_vae_jax_whole_patched"
 _ORIG_TILED_DECODE_ATTR = "_tpu_wan_vae_jax_whole_orig_tiled_decode"
@@ -261,7 +267,9 @@ def _try_whole_vae_decode(
         .contiguous()
         .unsqueeze(0)
     )
-    op = _build_whole_vae_jax_op(int(z.shape[2]), vmem_limit_bytes)
+    gather_on_device = bool(env_bool(_FAST_U8_D2H_ENV, False)())
+    op_kwargs = {"gather_on_device": True} if gather_on_device else {}
+    op = _build_whole_vae_jax_op(int(z.shape[2]), vmem_limit_bytes, **op_kwargs)
     rank_cache: dict[tuple[int, str], torch.Tensor] | None = getattr(
         vae, "_tpu_wan_vae_jax_whole_rank_cache", None
     )
@@ -282,7 +290,12 @@ def _try_whole_vae_decode(
         out_loc = op(z_loc, rank_sh, *weights)
         synchronize_tensors([out_loc], wait=False)
 
-    out = _gather_video_to_rank0(out_loc, rank)
+    out: torch.Tensor | None
+    if gather_on_device:
+        out = out_loc if rank == 0 else None
+        del out_loc
+    else:
+        out = _gather_video_to_rank0(out_loc, rank)
     if out is None:
         out = z.new_zeros(0)
 

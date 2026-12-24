@@ -1,0 +1,1199 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU v7x megakernel: Reverse-Ulysses A2A fused with the self-attention O_proj.
+
+``oproj_reva2a_bhsd`` (``MK-OPROJ-REVA2A``) is a 100%-math-exact (BF16/FP32)
+Pallas Mosaic TPU kernel wrapped via ``torch.tpu.pallas.jax_op``. It fuses
+intra-chip D2D ``pltpu.make_async_remote_copy`` reverse Ulysses A2A over
+``("batch", "ring", "uly")`` (where ``uly`` peers sit on the same v7x chip)
+with ``to_out_self`` and ``gated residual1``, overlapping peer D2D transfers
+behind local-half MXU projection compute.
+
+Opt-in runtime hook (off by default):
+- ``VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN=1``: runs ``attn1`` ring attention,
+  reverse-A2A, ``to_out_self`` and the gated residual1 as one ``jax_op``
+  ending in ``MK-OPROJ-REVA2A`` (the QKV projection joins the same op when
+  ``VLLM_OMNI_TPU_WAN_MK_QKV=1``). ``norm2 + attn2 + residual2`` stay on the
+  regular module path.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import math
+import os
+from typing import Any, cast
+
+try:
+    from vllm_torchtpu.logger import init_logger as _init_logger
+
+    logger = _init_logger(__name__)
+except ImportError:
+    logger = logging.getLogger(__name__)
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import PartitionSpec
+
+NUM_SUBLANES = 8
+NUM_LANES = 128
+LOG2_E = 1.4426950408889634
+DEFAULT_VMEM_LIMIT_BYTES = 58 * 1024 * 1024
+DEFAULT_BM = 512
+LN_SUB_ROWS = 64
+
+_TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
+_KN_T_DIM_NUMBERS = (((0,), (1,)), ((), ()))  # (K, M) x (N, K) -> (M, N)
+
+WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
+_BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def wan_mk_oproj_xattn_enabled() -> bool:
+    return _env_flag(WAN_MK_OPROJ_XATTN_ENV)
+
+
+def _resolve_vmem_limit_bytes(
+    vmem_limit_bytes: int | None, interpret: bool
+) -> int | None:
+    if interpret:
+        return None
+    return DEFAULT_VMEM_LIMIT_BYTES if vmem_limit_bytes is None else vmem_limit_bytes
+
+
+def _choose_bm(seq_len: int, preferred_bm: int) -> int:
+    for cand in (preferred_bm, 512, 256, NUM_LANES):
+        if cand >= 256 and cand % NUM_LANES == 0 and seq_len % cand == 0:
+            return cand
+    if seq_len >= NUM_LANES and seq_len % NUM_LANES == 0:
+        return NUM_LANES
+    raise ValueError(f"seq_len ({seq_len}) must be a multiple of {NUM_LANES}")
+
+
+def _dma_start(src: Any, dst: Any, sem: Any) -> None:
+    pltpu.make_async_copy(src, dst, sem).start()
+
+
+def _dma_wait(src: Any, dst: Any, sem: Any) -> None:
+    pltpu.make_async_copy(src, dst, sem).wait()
+
+
+def _core_barrier(bsem_ref: Any, peer_id: dict[str, Any]) -> None:
+    """Two-phase intra-chip barrier across the ``uly`` TensorCore pair."""
+    barrier = pltpu.get_barrier_semaphore()
+    pl.semaphore_signal(barrier, device_id=peer_id)
+    pl.semaphore_wait(barrier)
+    pl.semaphore_signal(bsem_ref.at[0], device_id=peer_id)
+    pl.semaphore_wait(bsem_ref.at[0])
+
+
+# ==============================================================================
+# MK-OPROJ-REVA2A (Peer-first D2D Reverse Ulysses A2A + to_out1 + res1)
+# ==============================================================================
+
+
+def _oproj_reva2a_kernel(
+    out_ring_hbm: jax.Ref,  # (2, K_u, S_local) BF16
+    w_o_hbm: jax.Ref,  # (D, D) BF16 (K, N)
+    b_o_hbm: jax.Ref,  # (8, D) FP32
+    x_res_hbm: jax.Ref,  # (S_local, D) BF16
+    gate_hbm: jax.Ref,  # (8, D) FP32
+    out_hbm: jax.Ref,  # (S_local, D) BF16
+    peer_recv_hbm: jax.Ref,  # (K_u, S_local) BF16 HBM scratch
+    send_sems: jax.Ref,  # DMA(n_m)
+    recv_sems: jax.Ref,  # DMA(n_m)
+    local_sems: jax.Ref,  # DMA(4)
+    bsem: jax.Ref,  # REGULAR(1)
+    *,
+    seq_len: int,
+    dim: int,
+    k_u: int,
+    bm: int,
+    uly_axis: str,
+    weights_kn: bool = True,
+) -> None:
+    """Overlaps intra-chip D2D reverse-Ulysses A2A with ``to_out1 + gate1 * o + x``.
+
+    Streams ``N`` in two ``D // 2 = 2560`` halves so ``W_o`` (``52.4 MB``) is
+    read from HBM **once** total, keeping ``(5120, 2560)`` BF16 (``25 MiB``)
+    resident in VMEM while ``emit_pipeline`` streams ``(2560, bm)`` activations
+    and accumulates ``(256, 256)`` FP32 tiles strictly in VREGs (zero VMEM
+    accumulator spills).
+    """
+    u = lax.axis_index(uly_axis)
+    peer_u = 1 - u
+    peer_id = {uly_axis: peer_u}
+
+    n_half_dim = dim // 2
+    n_m = seq_len // bm
+    sub_m = 256 if bm >= 256 and bm % 256 == 0 else bm
+    sub_n = 256
+    sub_rows = min(LN_SUB_ROWS, sub_m)
+    bk_step = 1280 if k_u % 1280 == 0 else (1024 if k_u % 1024 == 0 else 512)
+    n_k_half = k_u // bk_step
+    assert k_u * 2 == dim and k_u % bk_step == 0 and n_half_dim % sub_n == 0
+
+    _core_barrier(bsem, peer_id)
+
+    def _start_remote_tile(mi: Any) -> None:
+        s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+        pltpu.make_async_remote_copy(
+            src_ref=out_ring_hbm.at[peer_u, :, s_sl],
+            dst_ref=peer_recv_hbm.at[:, s_sl],
+            send_sem=send_sems.at[mi],
+            recv_sem=recv_sems.at[mi],
+            device_id=peer_id,
+        ).start()
+
+    def _wait_remote_tile(mi: Any) -> None:
+        s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+        pltpu.make_async_remote_copy(
+            src_ref=out_ring_hbm.at[peer_u, :, s_sl],
+            dst_ref=peer_recv_hbm.at[:, s_sl],
+            send_sem=send_sems.at[mi],
+            recv_sem=recv_sems.at[mi],
+            device_id=peer_id,
+        ).wait()
+
+    def body(
+        b_o_vmem: Any,
+        gate_vmem: Any,
+        w_half_vmem: Any,
+        peer_vmem: Any,
+    ) -> None:
+        _dma_start(b_o_hbm, b_o_vmem, local_sems.at[0])
+        _dma_start(gate_hbm, gate_vmem, local_sems.at[0])
+
+        # Kick off first 4 D2D peer tiles immediately so they fly during W0 load.
+        prefetch_ahead = min(4, n_m)
+        for p in range(prefetch_ahead):
+            _start_remote_tile(p)
+
+        _dma_wait(b_o_hbm, b_o_vmem, local_sems.at[0])
+        _dma_wait(gate_hbm, gate_vmem, local_sems.at[0])
+
+        own_k_off = u * k_u
+        peer_k_off = peer_u * k_u
+
+        # Half 0: overlap D2D peer receive + manual peer VMEM double-buffering.
+        w0_hbm = (
+            w_o_hbm.at[:, pl.ds(0, n_half_dim)]
+            if weights_kn
+            else w_o_hbm.at[pl.ds(0, n_half_dim), :]
+        )
+        _dma_start(w0_hbm, w_half_vmem, local_sems.at[0])
+        _dma_wait(w0_hbm, w_half_vmem, local_sems.at[0])
+        _wait_remote_tile(0)
+        _dma_start(
+            peer_recv_hbm.at[:, pl.ds(0, bm)],
+            peer_vmem.at[0],
+            local_sems.at[1],
+        )
+
+        def _half0_body(step: Any, own_ref: Any, x_ref: Any, out_ref: Any) -> None:
+            mi = step.index[0]
+            slot = mi & 1
+
+            if prefetch_ahead < n_m:
+                lax.cond(
+                    mi + prefetch_ahead < n_m,
+                    lambda: _start_remote_tile(mi + prefetch_ahead),
+                    lambda: None,
+                )
+
+            s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+            _dma_wait(
+                peer_recv_hbm.at[:, s_sl], peer_vmem.at[slot], local_sems.at[1 + slot]
+            )
+
+            def _prefetch_peer_next() -> None:
+                n_sl = pl.ds(pl.multiple_of((mi + 1) * bm, NUM_LANES), bm)
+                _wait_remote_tile(mi + 1)
+                _dma_start(
+                    peer_recv_hbm.at[:, n_sl],
+                    peer_vmem.at[1 - slot],
+                    local_sems.at[1 + (1 - slot)],
+                )
+
+            lax.cond(mi + 1 < n_m, _prefetch_peer_next, lambda: None)
+
+            for sn in range(0, n_half_dim, sub_n):
+                b_row_bf16 = b_o_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
+                g_row_bf16 = gate_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
+                for sm in range(0, bm, sub_m):
+                    acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                    for ki in range(n_k_half):
+                        k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                        k_own = pl.ds(
+                            pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step
+                        )
+                        k_peer = pl.ds(
+                            pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES),
+                            bk_step,
+                        )
+                        if weights_kn:
+                            acc = acc + lax.dot_general(
+                                own_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[k_own, sn : sn + sub_n],
+                                _TN_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot_general(
+                                peer_vmem[slot, k_sl, sm : sm + sub_m],
+                                w_half_vmem[k_peer, sn : sn + sub_n],
+                                _TN_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                        else:
+                            acc = acc + lax.dot_general(
+                                own_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[sn : sn + sub_n, k_own],
+                                _KN_T_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot_general(
+                                peer_vmem[slot, k_sl, sm : sm + sub_m],
+                                w_half_vmem[sn : sn + sub_n, k_peer],
+                                _KN_T_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                    for r_off in range(0, sub_m, sub_rows):
+                        r_acc = slice(r_off, r_off + sub_rows)
+                        r_sl = slice(sm + r_off, sm + r_off + sub_rows)
+                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
+                        gated_bf16 = o_bf16 * g_row_bf16
+                        out_ref[r_sl, sn : sn + sub_n] = (
+                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
+                        )
+
+        pltpu.emit_pipeline(
+            _half0_body,
+            grid=(n_m,),
+            in_specs=[
+                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0)),
+            ],
+            out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
+            _explicit_indices=True,
+        )(
+            out_ring_hbm.at[u],
+            x_res_hbm,
+            out_hbm.at[:, pl.ds(0, n_half_dim)],
+        )
+
+        # Half 1: peer_recv_hbm is already 100% resident in local HBM!
+        w1_hbm = (
+            w_o_hbm.at[:, pl.ds(n_half_dim, n_half_dim)]
+            if weights_kn
+            else w_o_hbm.at[pl.ds(n_half_dim, n_half_dim), :]
+        )
+        _dma_start(w1_hbm, w_half_vmem, local_sems.at[0])
+        _dma_wait(w1_hbm, w_half_vmem, local_sems.at[0])
+
+        def _half1_body(
+            step: Any, own_ref: Any, peer_ref: Any, x_ref: Any, out_ref: Any
+        ) -> None:
+            del step
+            for sn in range(0, n_half_dim, sub_n):
+                b_row_bf16 = b_o_vmem[
+                    0:1, n_half_dim + sn : n_half_dim + sn + sub_n
+                ].astype(jnp.bfloat16)
+                g_row_bf16 = gate_vmem[
+                    0:1, n_half_dim + sn : n_half_dim + sn + sub_n
+                ].astype(jnp.bfloat16)
+                for sm in range(0, bm, sub_m):
+                    acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                    for ki in range(n_k_half):
+                        k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                        k_own = pl.ds(
+                            pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step
+                        )
+                        k_peer = pl.ds(
+                            pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES),
+                            bk_step,
+                        )
+                        if weights_kn:
+                            acc = acc + lax.dot_general(
+                                own_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[k_own, sn : sn + sub_n],
+                                _TN_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot_general(
+                                peer_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[k_peer, sn : sn + sub_n],
+                                _TN_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                        else:
+                            acc = acc + lax.dot_general(
+                                own_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[sn : sn + sub_n, k_own],
+                                _KN_T_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot_general(
+                                peer_ref[k_sl, sm : sm + sub_m],
+                                w_half_vmem[sn : sn + sub_n, k_peer],
+                                _KN_T_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                    for r_off in range(0, sub_m, sub_rows):
+                        r_acc = slice(r_off, r_off + sub_rows)
+                        r_sl = slice(sm + r_off, sm + r_off + sub_rows)
+                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
+                        gated_bf16 = o_bf16 * g_row_bf16
+                        out_ref[r_sl, sn : sn + sub_n] = (
+                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
+                        )
+
+        pltpu.emit_pipeline(
+            _half1_body,
+            grid=(n_m,),
+            in_specs=[
+                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 1)),
+            ],
+            out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
+            _explicit_indices=True,
+        )(
+            out_ring_hbm.at[u],
+            peer_recv_hbm,
+            x_res_hbm,
+            out_hbm.at[:, pl.ds(n_half_dim, n_half_dim)],
+        )
+
+    w_vmem_shape = (dim, n_half_dim) if weights_kn else (n_half_dim, dim)
+    pl.run_scoped(
+        body,
+        pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
+        pltpu.VMEM(w_vmem_shape, jnp.bfloat16),
+        pltpu.VMEM((2, k_u, bm), jnp.bfloat16),
+    )
+    _core_barrier(bsem, peer_id)
+
+
+def oproj_reva2a_bhsd(
+    out_ring: jax.Array,
+    w_o: jax.Array,
+    b_o: jax.Array,
+    x_res: jax.Array,
+    gate: jax.Array,
+    *,
+    weights_kn: bool = True,
+    uly_axis: str = "uly",
+    bm: int = DEFAULT_BM,
+    collective_id: int = 7,
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """Device-local (inside ``shard_map``) ``MK-OPROJ-REVA2A`` over ``uly=2``.
+
+    Args:
+        out_ring: ``(U=2, K_u, S_local)`` BF16 (``K_u = D // 2 = 2560``).
+        w_o: ``(D, D)`` BF16 ``(K, N)`` projection weight.
+        b_o: ``(D,)`` bias.
+        x_res: ``(S_local, D)`` BF16 residual input.
+        gate: ``(D,)`` or ``(1, D)`` BF16/FP32 self-attention gate.
+    """
+    u_size, k_u, seq_len = out_ring.shape
+    dim = x_res.shape[-1]
+    if u_size != 2 or k_u * 2 != dim:
+        raise ValueError(
+            f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), "
+            f"got {out_ring.shape}"
+        )
+    eff_bm = _choose_bm(seq_len, bm)
+    n_m = seq_len // eff_bm
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+
+    b_o_8 = jnp.broadcast_to(
+        b_o.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
+    )
+    gate_8 = jnp.broadcast_to(
+        gate.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
+    )
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    compiler_kwargs: dict[str, Any] = {
+        "vmem_limit_bytes": vmem_limit,
+        "collective_id": collective_id,
+    }
+    if not interpret:
+        compiler_kwargs["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+        compiler_kwargs["disable_bounds_checks"] = True
+        compiler_kwargs["skip_device_barrier"] = True
+
+    out, _ = pl.pallas_call(
+        functools.partial(
+            _oproj_reva2a_kernel,
+            seq_len=seq_len,
+            dim=dim,
+            k_u=k_u,
+            bm=eff_bm,
+            uly_axis=uly_axis,
+            weights_kn=weights_kn,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((seq_len, dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((k_u, seq_len), jnp.bfloat16),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[hbm] * 5,
+            out_specs=[hbm, hbm],
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA((n_m,)),
+                pltpu.SemaphoreType.DMA((n_m,)),
+                pltpu.SemaphoreType.DMA((4,)),
+                pltpu.SemaphoreType.REGULAR((1,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(**compiler_kwargs),
+        interpret=interpret,
+    )(out_ring, w_o, b_o_8, x_res, gate_8)
+    return out
+
+
+# ==============================================================================
+# TorchTPU jax_op Wrappers & Opt-in Runtime Patch Hooks
+# ==============================================================================
+
+
+@functools.cache
+def _oproj_xattn_ring_attn_reva2a_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    heads: int,
+    head_dim: int,
+    qk_prescaled: bool,
+    kv_seq_len: int | None,
+    fuse_final_norm: bool,
+    weights_kn: bool = True,
+) -> Any:
+    """One ``jax_op``: ring attention + ``MK-OPROJ-REVA2A`` (no ``out_ring`` output)."""
+    from torch_tpu._internal import pallas as torch_pallas
+
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
+        ring_flash_attention_uly_split_bhsd,
+    )
+
+    mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
+        axis_names=("batch", "ring", "uly"),
+        mesh_shape=(outer_size, ring_size, uly_size),
+    )
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+    spec_rep = PartitionSpec()
+
+    def _run(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        stats: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        x_res: jax.Array,
+        gate1: jax.Array,
+        scale: float,
+    ) -> jax.Array:
+        q_u = lax.all_to_all(q, "uly", split_axis=0, concat_axis=0, tiled=True)
+        k_u = lax.all_to_all(k, "uly", split_axis=0, concat_axis=0, tiled=True)
+        v_u = lax.all_to_all(v, "uly", split_axis=0, concat_axis=0, tiled=True)
+        out_ring = ring_flash_attention_uly_split_bhsd(
+            q_u[None],
+            k_u[None],
+            v_u[None],
+            uly_size=uly_size,
+            ring_axis="ring",
+            uly_axis="uly",
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+            qk_prescaled=qk_prescaled,
+            precomputed_stats=stats[None],
+            fuse_final_norm=fuse_final_norm,
+        )[0]
+        s_local = q.shape[1]
+        out_ring_2d = out_ring.reshape(
+            uly_size, (heads // uly_size) * head_dim, s_local
+        )
+        return oproj_reva2a_bhsd(
+            out_ring_2d,
+            w_o1,
+            b_o1,
+            x_res,
+            gate1,
+            weights_kn=weights_kn,
+            uly_axis="uly",
+        )
+
+    op_name = (
+        f"pallas::wan_mk_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
+        f"_{heads}_{head_dim}_{kv_seq_len or 0}_st_{int(weights_kn)}"
+    )
+
+    def _body_st(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        stats: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        x_res: jax.Array,
+        gate1: jax.Array,
+        scale: float,
+    ) -> jax.Array:
+        return _run(
+            q[0, 0, 0],
+            k[0, 0, 0],
+            v[0, 0, 0],
+            stats[0, 0, 0],
+            w_o1,
+            b_o1,
+            x_res[0, 0, 0],
+            gate1,
+            scale,
+        )[None, None, None]
+
+    def _fn_st(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        stats: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        x_res: jax.Array,
+        gate1: jax.Array,
+        scale: float,
+    ) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(_body_st, scale=scale),
+            mesh=mesh,
+            in_specs=(
+                spec_qk,
+                spec_qk,
+                spec_qk,
+                spec_2d,
+                spec_rep,
+                spec_rep,
+                spec_2d,
+                spec_rep,
+            ),
+            out_specs=spec_2d,
+            check_vma=False,
+        )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
+
+    op = torch_pallas.jax_op(
+        op_name,
+        _fn_st,
+        mesh=mesh,
+        input_partition_specs=(
+            spec_qk,
+            spec_qk,
+            spec_qk,
+            spec_2d,
+            spec_rep,
+            spec_rep,
+            spec_2d,
+            spec_rep,
+            None,
+        ),
+        output_partition_specs=(spec_2d,),
+    )
+    op.register_fake(
+        lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
+            x_res.shape
+        )
+    )
+    return op
+
+
+@functools.cache
+def _mk_qkv_attn_reva2a_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    heads: int,
+    head_dim: int,
+    prescale: bool,
+    kv_seq_len: int | None,
+    fuse_final_norm: bool,
+    block_rows: int,
+    m_sub: int,
+    qkv_weights_kn: bool,
+    o1_weights_kn: bool,
+) -> Any:
+    """One ``jax_op``: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
+    from torch_tpu._internal import pallas as torch_pallas
+
+    from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import qkv_rope_d2d_jax
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
+        ring_flash_attention_uly_split_bhsd,
+    )
+
+    mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
+        axis_names=("batch", "ring", "uly"),
+        mesh_shape=(outer_size, ring_size, uly_size),
+    )
+    spec_3d = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_1d = PartitionSpec("batch", "ring", "uly", None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+    spec_rep = PartitionSpec()
+
+    def _fn(
+        x: jax.Array,
+        scale_msa: jax.Array,
+        shift_msa: jax.Array,
+        w_qkv: jax.Array,
+        b_qkv: jax.Array,
+        wq_norm: jax.Array,
+        wk_norm: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        valid_local_len: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        gate1: jax.Array,
+        eps_norm1: float,
+        eps_qk: float,
+        q_scale: float,
+        softmax_scale: float,
+    ) -> jax.Array:
+        def _body(
+            x_s: jax.Array,
+            sc_s: jax.Array,
+            sh_s: jax.Array,
+            w_qkv_s: jax.Array,
+            b_qkv_s: jax.Array,
+            wq_s: jax.Array,
+            wk_s: jax.Array,
+            cos_s: jax.Array,
+            sin_s: jax.Array,
+            vl_s: jax.Array,
+            w_o1_s: jax.Array,
+            b_o1_s: jax.Array,
+            gate_s: jax.Array,
+        ) -> jax.Array:
+            q_u, k_u, v_u, st_u = qkv_rope_d2d_jax(
+                x_s[0, 0, 0],
+                sc_s[0, 0, 0],
+                sh_s[0, 0, 0],
+                w_qkv_s,
+                b_qkv_s,
+                wq_s,
+                wk_s,
+                cos_s[0, 0, 0],
+                sin_s[0, 0, 0],
+                vl_s[0, 0, 0],
+                eps_norm1=eps_norm1,
+                eps_qk=eps_qk,
+                head_dim=head_dim,
+                uly_size=uly_size,
+                uly_axis_name="uly",
+                q_scale=q_scale,
+                prescale=prescale,
+                block_rows=block_rows,
+                m_sub=m_sub,
+                weights_kn=qkv_weights_kn,
+            )
+            s_local = x_s.shape[4]
+            q_bhsd = q_u[0].reshape(heads, s_local, head_dim)
+            k_bhsd = k_u[0].reshape(heads, s_local, head_dim)
+            v_bhsd = v_u[0].reshape(heads, s_local, head_dim)
+            st_bhsd = st_u[0].reshape(heads, 2 * head_dim)
+            out_ring = ring_flash_attention_uly_split_bhsd(
+                q_bhsd[None],
+                k_bhsd[None],
+                v_bhsd[None],
+                uly_size=uly_size,
+                ring_axis="ring",
+                uly_axis="uly",
+                scale=softmax_scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=prescale,
+                precomputed_stats=st_bhsd[None],
+                precomputed_stats_already_uly_exchanged=True,
+                fuse_final_norm=fuse_final_norm,
+            )[0].reshape(uly_size, (heads // uly_size) * head_dim, s_local)
+            out = oproj_reva2a_bhsd(
+                out_ring,
+                w_o1_s,
+                b_o1_s,
+                x_s[0, 0, 0, 0],
+                gate_s,
+                weights_kn=o1_weights_kn,
+                uly_axis="uly",
+            )
+            return out[None, None, None]
+
+        return jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(
+                spec_3d,
+                spec_3d,
+                spec_3d,
+                spec_rep,
+                spec_rep,
+                spec_rep,
+                spec_rep,
+                spec_3d,
+                spec_3d,
+                spec_1d,
+                spec_rep,
+                spec_rep,
+                spec_rep,
+            ),
+            out_specs=spec_2d,
+            check_vma=False,
+        )(
+            x,
+            scale_msa,
+            shift_msa,
+            w_qkv,
+            b_qkv,
+            wq_norm,
+            wk_norm,
+            cos,
+            sin,
+            valid_local_len,
+            w_o1,
+            b_o1,
+            gate1,
+        )
+
+    op_name = (
+        f"pallas::wan_mk_qkv_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
+        f"_{heads}_{head_dim}_{kv_seq_len or 0}_{block_rows}_{m_sub}"
+        f"_{int(qkv_weights_kn)}_{int(o1_weights_kn)}_{int(prescale)}"
+    )
+    op = torch_pallas.jax_op(
+        op_name,
+        _fn,
+        mesh=mesh,
+        input_partition_specs=(
+            spec_3d,
+            spec_3d,
+            spec_3d,
+            spec_rep,
+            spec_rep,
+            spec_rep,
+            spec_rep,
+            spec_3d,
+            spec_3d,
+            spec_1d,
+            spec_rep,
+            spec_rep,
+            spec_rep,
+            None,
+            None,
+            None,
+            None,
+        ),
+        output_partition_specs=(spec_2d,),
+    )
+    op.register_fake(
+        lambda x,
+        scale_msa,
+        shift_msa,
+        w_qkv,
+        b_qkv,
+        wq_norm,
+        wk_norm,
+        cos,
+        sin,
+        valid_local_len,
+        w_o1,
+        b_o1,
+        gate1,
+        eps_norm1,
+        eps_qk,
+        q_scale,
+        softmax_scale: x.new_empty((*x.shape[:3], x.shape[4], x.shape[5]))
+    )
+    return op
+
+
+def _get_linear_weight_and_bias(
+    linear: Any,
+) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+    """Returns ``(weight, bias, weights_kn)`` for a TPU BF16 2D linear."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    w = getattr(linear, "weight", None)
+    b = getattr(linear, "bias", None)
+    if (
+        not isinstance(w, torch.Tensor)
+        or not isinstance(b, torch.Tensor)
+        or w.device.type != "tpu"
+        or w.dtype != torch.bfloat16
+        or w.ndim != 2
+    ):
+        return None
+    weights_kn = bool(
+        getattr(linear, WEIGHT_FLIPPED_ATTR, False)
+        and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+    )
+    return w, b, weights_kn
+
+
+def patch_wan_mk_oproj_xattn() -> None:
+    """Install the opt-in output-projection hook on ``WanTransformerBlock``."""
+    if not wan_mk_oproj_xattn_enabled():
+        return
+
+    from vllm_omni.diffusion.attention.backends.abstract import (
+        AttentionMetadata,
+        VideoTokenLayout,
+    )
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanTransformerBlock,
+    )
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    current = WanTransformerBlock.forward
+    if getattr(current, _BLOCK_PATCHED, False):
+        return
+
+    def _mk_oproj_xattn_block_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        hidden_states_mask: torch.Tensor | None = None,
+        vsa_dit_seq_shape: tuple[int, int, int] | None = None,
+        preserve_vsa_all_blocks: bool = False,
+    ) -> torch.Tensor:
+        if temb.ndim == 4:
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table.unsqueeze(0) + temb
+            ).chunk(6, dim=2)
+            shift_msa = shift_msa.squeeze(2)
+            scale_msa = scale_msa.squeeze(2)
+            gate_msa = gate_msa.squeeze(2)
+            c_shift_msa = c_shift_msa.squeeze(2)
+            c_scale_msa = c_scale_msa.squeeze(2)
+            c_gate_msa = c_gate_msa.squeeze(2)
+        else:
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table + temb
+            ).chunk(6, dim=1)
+
+        self_attn_extra: dict[str, Any] = {}
+        if vsa_dit_seq_shape is not None:
+            self_attn_extra["vsa_dit_seq_shape"] = vsa_dit_seq_shape
+        if preserve_vsa_all_blocks:
+            self_attn_extra["preserve_vsa_all_blocks"] = True
+        video_layout = None
+        if vsa_dit_seq_shape is not None:
+            grid = tuple(int(dim) for dim in vsa_dit_seq_shape)
+            video_layout = VideoTokenLayout(
+                prefix_len=0, latent_grid=grid, used_len=math.prod(grid)
+            )
+        self_attn_metadata = AttentionMetadata(
+            attn_mask=hidden_states_mask,
+            extra=self_attn_extra,
+            video_layout=video_layout,
+        )
+
+        use_mk_qkv = False
+        try:
+            from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import (
+                DEFAULT_BLOCK_ROWS,
+                DEFAULT_M_SUB,
+                _resolve_to_qkv_kn,
+                can_use_mk_qkv,
+                wan_mk_qkv_enabled,
+                wan_self_attention_mk_qkv,
+            )
+
+            use_mk_qkv = (
+                temb.ndim != 4
+                and wan_mk_qkv_enabled()
+                and can_use_mk_qkv(
+                    self,
+                    hidden_states,
+                    scale_msa,
+                    shift_msa,
+                    rotary_emb=rotary_emb,
+                    attn_metadata=self_attn_metadata,
+                )
+            )
+        except ImportError:
+            pass
+
+        norm_hidden_states = (
+            None
+            if use_mk_qkv
+            else self.norm1(hidden_states, scale_msa, shift_msa).type_as(hidden_states)
+        )
+
+        used_reva2a = False
+        if (
+            hidden_states.device.type == "tpu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 3
+            and hidden_states.shape[0] == 1
+            and hidden_states.shape[1] >= 1024
+            and hidden_states.shape[1] % 512 == 0
+            and hidden_states.shape[2] == 5120
+            and gate_msa.numel() == 5120
+        ):
+            o1_wb = _get_linear_weight_and_bias(self.attn1.to_out)
+            if o1_wb is not None and getattr(self.attn1.dropout, "p", 0.0) == 0.0:
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
+                    ring_ulysses_bhsd as ru_mod,
+                )
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
+                    wan_self_attention as self_attn_mod,
+                )
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
+                    wan_splash_kernel as attn_kernel_mod,
+                )
+                from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
+
+                layout = ru_mod.ring_ulysses_layout(
+                    self.attn1, hidden_states, self_attn_metadata
+                )
+                s_local = hidden_states.shape[1]
+                kv_seq_len = (
+                    ru_mod._ring_padded_kv_seq_len(
+                        s_local, ring_size=layout[1], uly_size=layout[2]
+                    )
+                    if layout is not None
+                    else None
+                )
+                if (
+                    layout is not None
+                    and layout[1] > 1
+                    and layout[2] == 2
+                    and ru_mod.can_use_ring_ulysses_bhsd(
+                        self.attn1, hidden_states, self_attn_metadata
+                    )
+                    and can_fuse_qk_norm_rope(self.attn1, hidden_states, rotary_emb)
+                    and attn_kernel_mod._uly_split_plan(
+                        s_local,
+                        kv_seq_len,
+                        layout[2],
+                        self.attn1.head_dim,
+                    )
+                    is not None
+                ):
+                    w_o1, b_o1, o1_kn = o1_wb
+                    outer, ring_size, uly_size = layout
+                    cos, sin = rotary_emb
+                    cos_3d = self_attn_mod._table_3d(cos, s_local, self.attn1.head_dim)
+                    sin_3d = self_attn_mod._table_3d(sin, s_local, self.attn1.head_dim)
+                    prescale = (
+                        self_attn_mod._wan_prescale_qk_enabled()
+                        and not getattr(
+                            getattr(self.attn1, "attn", None), "causal", False
+                        )
+                        and getattr(self_attn_metadata, "attn_mask", None) is None
+                    )
+                    q_scale = (
+                        self_attn_mod._resolve_softmax_scale(self.attn1) * LOG2_E
+                        if prescale
+                        else 1.0
+                    )
+                    valid_t = self_attn_mod._get_valid_local_len_tensor(
+                        self.attn1, s_local, hidden_states.device
+                    )
+                    softmax_scale = self_attn_mod._resolve_softmax_scale(self.attn1)
+                    kv_seq_len = ru_mod._ring_padded_kv_seq_len(
+                        s_local, ring_size=ring_size, uly_size=uly_size
+                    )
+                    if use_mk_qkv:
+                        qkv_weights_kn = bool(
+                            _resolve_to_qkv_kn(
+                                self.attn1.to_qkv, hidden_states.shape[2]
+                            )
+                        )
+                        fused_cd_op = _mk_qkv_attn_reva2a_op(
+                            outer,
+                            ring_size,
+                            uly_size,
+                            self.attn1.num_heads,
+                            self.attn1.head_dim,
+                            prescale,
+                            kv_seq_len,
+                            True,
+                            DEFAULT_BLOCK_ROWS,
+                            DEFAULT_M_SUB,
+                            qkv_weights_kn,
+                            bool(o1_kn),
+                        )
+                        hidden_states = fused_cd_op(
+                            hidden_states.reshape(1, 1, 1, 1, s_local, 5120),
+                            scale_msa.reshape(1, 1, 1, 1, 1, 5120),
+                            shift_msa.reshape(1, 1, 1, 1, 1, 5120),
+                            self.attn1.to_qkv.weight,
+                            self.attn1.to_qkv.bias,
+                            self.attn1.norm_q.weight,
+                            self.attn1.norm_k.weight,
+                            cos_3d.expand(1, s_local, self.attn1.head_dim).reshape(
+                                1, 1, 1, 1, s_local, self.attn1.head_dim
+                            ),
+                            sin_3d.expand(1, s_local, self.attn1.head_dim).reshape(
+                                1, 1, 1, 1, s_local, self.attn1.head_dim
+                            ),
+                            valid_t.reshape(1, 1, 1, 1),
+                            w_o1,
+                            b_o1,
+                            gate_msa,
+                            float(getattr(self.norm1, "eps", 1e-6)),
+                            float(self.attn1.norm_q.variance_epsilon),
+                            float(q_scale),
+                            float(softmax_scale),
+                        ).reshape(1, s_local, 5120)
+                    else:
+                        qkv, _ = self.attn1.to_qkv(norm_hidden_states)
+                        stats_op = self_attn_mod._qkv_norm_rope_bhsd_stats_op(
+                            prescaled=prescale,
+                        )
+                        if prescale:
+                            q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
+                                qkv,
+                                self.attn1.norm_q.weight,
+                                self.attn1.norm_k.weight,
+                                cos_3d,
+                                sin_3d,
+                                valid_t,
+                                self.attn1.norm_q.variance_epsilon,
+                                self.attn1.head_dim,
+                                q_scale,
+                            )
+                        else:
+                            q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
+                                qkv,
+                                self.attn1.norm_q.weight,
+                                self.attn1.norm_k.weight,
+                                cos_3d,
+                                sin_3d,
+                                valid_t,
+                                self.attn1.norm_q.variance_epsilon,
+                                self.attn1.head_dim,
+                            )
+                        fused_d_op = _oproj_xattn_ring_attn_reva2a_op(
+                            outer,
+                            ring_size,
+                            uly_size,
+                            self.attn1.num_heads,
+                            self.attn1.head_dim,
+                            prescale,
+                            kv_seq_len,
+                            True,
+                            weights_kn=bool(o1_kn),
+                        )
+                        hidden_states = fused_d_op(
+                            q_bhsd.reshape(
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
+                            ),
+                            k_bhsd.reshape(
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
+                            ),
+                            v_bhsd.reshape(
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
+                            ),
+                            qkv_stats.reshape(
+                                1, 1, 1, self.attn1.num_heads, qkv_stats.shape[2]
+                            ),
+                            w_o1,
+                            b_o1,
+                            hidden_states.reshape(1, 1, 1, s_local, 5120),
+                            gate_msa,
+                            float(softmax_scale),
+                        ).reshape(1, s_local, 5120)
+                    used_reva2a = True
+
+        if not used_reva2a:
+            if use_mk_qkv:
+                hidden_states = (
+                    hidden_states
+                    + wan_self_attention_mk_qkv(
+                        self,
+                        hidden_states,
+                        scale_msa,
+                        shift_msa,
+                        rotary_emb,
+                        self_attn_metadata,
+                    )
+                    * gate_msa
+                ).type_as(hidden_states)
+            else:
+                hidden_states = (
+                    hidden_states
+                    + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata)
+                    * gate_msa
+                ).type_as(hidden_states)
+
+        norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
+        hidden_states = (
+            hidden_states + self.attn2(norm_hidden_states, encoder_hidden_states, None)
+        ).type_as(hidden_states)
+
+        norm_hidden_states = self.norm3(
+            hidden_states, c_scale_msa, c_shift_msa
+        ).type_as(hidden_states)
+        hidden_states = (
+            hidden_states + self.ffn(norm_hidden_states) * c_gate_msa
+        ).type_as(hidden_states)
+
+        if not torch.compiler.is_compiling() and hidden_states.device.type == "tpu":
+            del (
+                norm_hidden_states,
+                shift_msa,
+                scale_msa,
+                gate_msa,
+                c_shift_msa,
+                c_scale_msa,
+                c_gate_msa,
+            )
+            synchronize_tensors([hidden_states], wait=False)
+        return hidden_states
+
+    setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
+    WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
+    logger.info("Applied TPU patch: MK-OPROJ-XATTN.")

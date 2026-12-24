@@ -37,9 +37,14 @@ from functools import cache as run_once
 from typing import Any, cast
 
 import torch
-from vllm_torchtpu.envs import env_with_choices
+from vllm_torchtpu.envs import env_bool, env_with_choices
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.patches.ipc import (
+    apply_wan_ipc_engine_patches,
+    apply_wan_ipc_worker_patches,
+)
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
 from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
     _patch_qwen2_5_vl_vision_window_attention,
@@ -64,6 +69,10 @@ from vllm_omni_torchtpu.patches.wan_host_schedule import (
 from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
+)
+from vllm_omni_torchtpu.patches.wan_unipc import (
+    apply_wan_unipc_patches,
+    wan_unipc_host_math_enabled,
 )
 from vllm_omni_torchtpu.patches.wan_vae_conv_pad import (
     apply_wan_vae_conv_pad_patch,
@@ -508,6 +517,7 @@ def apply_omni_tpu_patches() -> None:
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
     apply_wan_output_path_engine_patch()
+    apply_wan_ipc_engine_patches()
 
     # Before any weight load; see safetensors_load.py.
     patch_safetensors_load_file_tpu_device()
@@ -517,6 +527,11 @@ def apply_omni_tpu_patches() -> None:
 @run_once
 def apply_omni_model_specific_patches() -> None:
     """Apply model-specific runtime patches."""
+    # Imported here: it imports JAX, which the engine process does not need.
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_lane_pad import (
+        patch_wan_lane_pad_attention,
+    )
+
     _patch_diffusion_ipc_cpu_pack()
     _patch_qwen_image_rope_txt_freqs_clone()
     _patch_wan_pair_swap_rope()
@@ -535,12 +550,68 @@ def apply_omni_model_specific_patches() -> None:
     apply_ltx2_patches()
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
+    patch_wan_lane_pad_attention()
     _patch_ring_attention()
     apply_wan_output_path_patch()
     apply_wan_vae_conv_pad_patch()
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     apply_wan_vae_whole_patches()
+    _apply_wan_megakernel_patches()
+
+
+def _apply_wan_megakernel_patches() -> None:
+    """Install the opt-in Wan2.2 v7x path; each patch is a no-op when unset.
+
+    The order matters where two patches wrap the same method: a later one runs
+    outside an earlier one.
+    """
+    from vllm_omni_torchtpu.kernels.megakernels.wan.cross_attn_subblock import (
+        patch_wan_cross_attn_subblock,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.oproj_xattn import (
+        patch_wan_mk_oproj_xattn,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_block_boundary import (
+        patch_wan_block_boundary,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_cross_kv_cache import (
+        patch_wan_cross_attn_kv_cache,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_ffn_megakernel import (
+        patch_wan_ffn_megakernel,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_lane_pad import (
+        patch_wan_lane_pad,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_self_attention import (
+        patch_wan_self_attention_bhsd,
+    )
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
+    from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
+        patch_wan_nondit_dispatch,
+    )
+
+    # Worker-side transport, on top of _patch_diffusion_ipc_cpu_pack.
+    apply_wan_ipc_worker_patches()
+    apply_wan_unipc_patches()
+    # Wraps the forward that _patch_wan_fused_qk_norm_rope installs.
+    patch_wan_self_attention_bhsd()
+    patch_wan_lane_pad()
+    # Both replace WanTransformerBlock.forward; the second one wins.
+    patch_wan_block_boundary()
+    patch_wan_mk_oproj_xattn()
+    # Before _patch_wan_cross_attn_norm_opt, so that its to_q barriers wrap
+    # the cached cross-attention forward.
+    patch_wan_cross_attn_kv_cache()
+    _patch_wan_cross_attn_norm_opt()
+    patch_wan_nondit_dispatch()
+    patch_wan_hlo_glue()
+    patch_wan_cross_attn_subblock()
+    # Outermost on WanTransformerBlock.forward: its norm3 stand-in runs
+    # outside the other block hooks.
+    patch_wan_ffn_megakernel()
+    _patch_wan_dit_compiler_options()
 
 
 def apply_omni_general_plugin_patches() -> None:
@@ -1095,9 +1166,10 @@ def _wrap_fresh_timestep(cls: type) -> None:
     if getattr(cls.forward, _FRESH_TIMESTEP_PATCHED, False):
         return
     forward = cls.forward
-    from vllm_torchtpu.envs import env_bool
+    host_schedule_flag = env_bool(_HOST_SCHEDULE_ENV, False)
 
-    host_schedule_enabled = env_bool(_HOST_SCHEDULE_ENV, False)
+    def host_schedule_enabled() -> bool:
+        return bool(host_schedule_flag()) or wan_unipc_host_math_enabled()
 
     def _fresh_timestep_forward(
         self: Any, hidden_states: Any, timestep: Any, *args: Any, **kwargs: Any
@@ -1249,3 +1321,230 @@ def _wrap_ltx2_bwe_filter_restore(ltx2_runtime: Any) -> None:
         _cpu_restore_ltx_bwe_resampler_filter
     )
     logger.info("Applied TPU patch: CPU rebuild of the LTX-2 BWE resampler filter.")
+
+
+_WAN_CROSS_ATTN_NORM_OPT_PATCHED = "_tpu_wan_cross_attn_norm_opt_patched"
+_WAN_CROSS_ATTN_TO_Q_FENCED = "_tpu_wan_cross_attn_to_q_fenced"
+
+
+def _patch_wan_cross_attn_norm_opt() -> None:
+    """Fix RMSNorm runtime-scalar pow(2) and isolate WanCrossAttention.to_q.
+
+    Opt-in via VLLM_OMNI_TPU_WAN_CROSS_ATTN_NORM_OPT=1 (off by default).
+
+    Root causes (module_1258.tt_jit_mul HLO + Stage 3b DEFER_AND_FUSE bench):
+    1. ``vllm_omni.diffusion.layers.norm.RMSNorm.forward_native`` uses
+       ``x.pow(2)``, which torch_tpu lowers as ``power(x, runtime_f32_param)``
+       instead of ``multiply(x, x)``, emitting transcendental ``exp(p*log(|x|))``
+       inside the ``attn2.to_q`` (96.8M f32 elems) and ``attn2.to_k`` (2.6M f32
+       elems) matmul epilogues. Replacing ``x.pow(2)`` with exact FP32 ``x * x``
+       eliminates ``power()`` everywhere (installed on ``RMSNorm.forward`` too so
+       instances constructed before ``apply_omni_model_specific_patches()`` also
+       use it).
+    2. XLA fuses both upstream ``norm2`` LayerNorm apply (LHS operand, recomputed
+       per N-tile) and downstream ``norm_q`` sum-of-squares reduction into
+       ``WanCrossAttention.to_q``. Inserting XLA optimization barriers strictly
+       before and after ``WanCrossAttention.to_q`` (leaving small S=512 ``to_k``
+       and ``to_v`` untouched) separates ``norm2``, ``to_q``, and ``norm_q`` into
+       clean fusions (1.284x on S=18900, ~-1.035 s E2E at P-state 7).
+    """
+    if not env_bool("VLLM_OMNI_TPU_WAN_CROSS_ATTN_NORM_OPT", False)():
+        return
+
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanCrossAttention,
+    )
+
+    if not getattr(RMSNorm.forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, False):
+        orig_rms_forward = RMSNorm.forward
+        orig_rms_native = RMSNorm.forward_native
+        RMSNorm._tpu_orig_forward = orig_rms_forward
+        RMSNorm._tpu_orig_forward_native = orig_rms_native
+
+        def _tpu_rmsnorm_forward_native(
+            self: Any,
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            if residual is not None:
+                residual = residual + x
+                x = residual
+            input_dtype = x.dtype
+            x = x.to(torch.float32)
+            variance = (x * x).mean(-1, keepdim=True)
+            out = x * torch.rsqrt(variance + self.variance_epsilon)
+            out = self.weight.to(torch.float32) * out
+            out = out.to(input_dtype)
+            return (out, residual) if residual is not None else out
+
+        def _tpu_rmsnorm_forward(
+            self: Any,
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            return _tpu_rmsnorm_forward_native(self, x, residual)
+
+        setattr(_tpu_rmsnorm_forward_native, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        setattr(_tpu_rmsnorm_forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        RMSNorm.forward_native = _tpu_rmsnorm_forward_native
+        RMSNorm.forward = _tpu_rmsnorm_forward
+
+    use_to_q_barrier = env_bool("VLLM_OMNI_TPU_WAN_CROSS_ATTN_TO_Q_BARRIER", True)()
+    if use_to_q_barrier and not getattr(
+        WanCrossAttention.forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, False
+    ):
+        orig_cross_forward = WanCrossAttention.forward
+        WanCrossAttention._tpu_orig_forward = orig_cross_forward
+
+        def _fenced_cross_attn_forward(
+            self: Any, *args: Any, **kwargs: Any
+        ) -> torch.Tensor:
+            to_q = getattr(self, "to_q", None)
+            if to_q is not None and not getattr(
+                to_q.forward, _WAN_CROSS_ATTN_TO_Q_FENCED, False
+            ):
+                orig_to_q_forward = to_q.forward
+
+                def _fenced_to_q_forward(
+                    x: torch.Tensor, *q_args: Any, **q_kwargs: Any
+                ) -> Any:
+                    if x.device.type == "tpu":
+                        barrier = _optimization_barrier_op()
+                        x = barrier(x)
+                        out = orig_to_q_forward(x, *q_args, **q_kwargs)
+                        if isinstance(out, tuple):
+                            return (barrier(out[0]), *out[1:])
+                        return barrier(out)
+                    return orig_to_q_forward(x, *q_args, **q_kwargs)
+
+                setattr(_fenced_to_q_forward, _WAN_CROSS_ATTN_TO_Q_FENCED, True)
+                to_q._tpu_orig_forward = orig_to_q_forward
+                to_q.forward = _fenced_to_q_forward
+            return orig_cross_forward(self, *args, **kwargs)
+
+        setattr(_fenced_cross_attn_forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        WanCrossAttention.forward = _fenced_cross_attn_forward
+
+    logger.info(
+        "Applied TPU patch: exact FP32 x*x RMSNorm%s.",
+        " and WanCrossAttention.to_q fusion barriers" if use_to_q_barrier else "",
+    )
+
+
+_WAN_DIT_COMPILER_OPTIONS_PATCHED = "_tpu_wan_dit_compiler_options_patched"
+_VALID_XLA_OPT_LEVELS = frozenset({"O2"})
+
+
+def _get_tpu_custom_compiler_options() -> Any:
+    tpu_mod = getattr(torch, "tpu", None)
+    compiler_mod = getattr(tpu_mod, "compiler", None)
+    return getattr(compiler_mod, "custom_compiler_options", None)
+
+
+def _collect_tpu_tensors(obj: Any) -> list[torch.Tensor]:
+    found: list[torch.Tensor] = []
+    if isinstance(obj, torch.Tensor):
+        if obj.device.type == "tpu":
+            found.append(obj)
+        return found
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            found.extend(_collect_tpu_tensors(item))
+        return found
+    if isinstance(obj, dict):
+        for item in obj.values():
+            found.extend(_collect_tpu_tensors(item))
+        return found
+    sample = getattr(obj, "sample", None)
+    if isinstance(sample, torch.Tensor) and sample.device.type == "tpu":
+        found.append(sample)
+    return found
+
+
+def _read_wan_dit_compiler_options() -> dict[str, str]:
+    import os
+
+    options: dict[str, str] = {}
+    vmem_raw = os.environ.get("VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB", "").strip()
+    if vmem_raw and vmem_raw != "0":
+        try:
+            vmem_kib = int(vmem_raw)
+        except ValueError as exc:
+            raise ValueError(
+                "VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB must be a positive integer, "
+                f"got {vmem_raw!r}"
+            ) from exc
+        if vmem_kib <= 0:
+            raise ValueError(
+                f"VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB must be > 0, got {vmem_kib}"
+            )
+        options["xla_tpu_scoped_vmem_limit_kib"] = str(vmem_kib)
+
+    opt_raw = os.environ.get("VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL", "").strip().upper()
+    if opt_raw:
+        if opt_raw not in _VALID_XLA_OPT_LEVELS:
+            raise ValueError(
+                "VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL must be one of "
+                f"{sorted(_VALID_XLA_OPT_LEVELS)}, got {opt_raw!r}"
+            )
+        options["xla_optimization_level"] = opt_raw
+    return options
+
+
+def _patch_wan_dit_compiler_options() -> None:
+    """Scope XLA TPU compiler options exclusively to WanTransformer3DModel.
+
+    Opt-in via ``VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB`` (e.g. ``60416``) and/or
+    ``VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL`` (``O2``); off by default. Applying larger
+    scoped VMEM and O2 optimization strictly inside
+    ``WanTransformer3DModel.forward`` (flushing inputs before entry and outputs
+    before exit) unlocks higher MXU utilization on wide DiT GEMMs while leaving
+    8-way spatially-sharded VAE decode untouched at default 32 MiB / O1.
+    """
+    options = _read_wan_dit_compiler_options()
+    if not options:
+        return
+
+    custom_compiler_options = _get_tpu_custom_compiler_options()
+    if custom_compiler_options is None:
+        logger.warning(
+            "Skipping TPU patch: torch.tpu.compiler.custom_compiler_options "
+            "unavailable for Wan DiT compiler options %s.",
+            options,
+        )
+        return
+
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanTransformer3DModel,
+    )
+
+    if getattr(WanTransformer3DModel.forward, _WAN_DIT_COMPILER_OPTIONS_PATCHED, False):
+        return
+
+    orig_forward = WanTransformer3DModel.forward
+    WanTransformer3DModel._tpu_orig_dit_compiler_opts_forward = orig_forward
+    frozen_options = dict(options)
+
+    def _dit_compiler_opts_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        in_tpu = _collect_tpu_tensors(args)
+        in_tpu.extend(_collect_tpu_tensors(kwargs))
+        if not in_tpu:
+            return orig_forward(self, *args, **kwargs)
+        # Materialize deferred pre-DiT ops before entering the DiT scope, and
+        # materialize all DiT outputs before exiting so downstream scheduler /
+        # 8-way VAE ops never inherit DiT scoped_vmem / O2 settings.
+        synchronize_tensors(in_tpu, wait=False)
+        with custom_compiler_options(frozen_options):
+            out = orig_forward(self, *args, **kwargs)
+            out_tpu = _collect_tpu_tensors(out)
+            if out_tpu:
+                synchronize_tensors(out_tpu, wait=False)
+        return out
+
+    setattr(_dit_compiler_opts_forward, _WAN_DIT_COMPILER_OPTIONS_PATCHED, True)
+    WanTransformer3DModel.forward = _dit_compiler_opts_forward
+    logger.info(
+        "Applied TPU patch: DiT-scoped compiler options %s for WanTransformer3DModel.",
+        frozen_options,
+    )

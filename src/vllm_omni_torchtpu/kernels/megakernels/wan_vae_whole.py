@@ -1715,7 +1715,22 @@ def _make_packed_up2x_op(t_frames: int, *, bt: int, vmem_limit_bytes: int) -> An
     return apply
 
 
-def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
+def _all_gather_video_jax(tile: Any) -> Any:
+    """All-gather ``(t_out, h, w, 3)`` tiles into ``(1, 3, t_out, 2 * h, 4 * w)``."""
+    from jax import lax
+
+    t_out, h, w, _ = tile.shape
+    return (
+        lax.all_gather(tile, "sp", axis=0, tiled=False)
+        .reshape(_MESH_H, _MESH_W, t_out, h, w, 3)
+        .transpose(5, 2, 0, 3, 1, 4)
+        .reshape(1, 3, t_out, _MESH_H * h, _MESH_W * w)
+    )
+
+
+def _make_whole_decode_shard_fn(
+    t_lat: int, vmem_limit_bytes: int, gather_on_device: bool = False
+) -> Any:
     """Build pure-JAX per-rank body for 8-TC 2x4 Wan2.2 720p decode."""
     import jax.numpy as jnp
     from jax import lax
@@ -2318,6 +2333,8 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
             bf16(1.0),
         )
         uloc = jnp.concatenate([u0, u1], axis=0)  # (t_out, 360, 320, 3)
+        if gather_on_device:
+            return _all_gather_video_jax(uloc)
         # Return only this TC's 360x320 tile; patches/wan_vae_whole.py gathers
         # the 8 tiles onto rank 0 over the host group instead of replicating
         # the full ~448 MiB video on every rank.
@@ -2327,12 +2344,15 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
 
 
 @functools.cache
-def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
+def _build_whole_vae_jax_op(
+    t_lat: int, vmem_limit_bytes: int, gather_on_device: bool = False
+) -> Any:
     """Register and cache the 8-rank ``pallas.jax_op`` for whole-VAE decode.
 
     Each rank's output is its local ``(1, t_out, 360, 320, 3)`` pixel tile
     (mesh position ``(rank // 4, rank % 4)``); the caller assembles the full
-    ``(1, 3, t_out, 720, 1280)`` video on rank 0.
+    ``(1, 3, t_out, 720, 1280)`` video on rank 0. With ``gather_on_device``
+    the op all-gathers the tiles and every rank's output is the full video.
     """
     import jax
     from jax.sharding import PartitionSpec
@@ -2369,7 +2389,7 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
     spec_out = PartitionSpec("sp", None, None, None, None)
     n_weights = len(_WEIGHT_GROUPS)
     in_specs = (spec_z, spec_rank) + (spec_rep,) * n_weights
-    body = _make_whole_decode_shard_fn(t_lat, vmem_limit_bytes)
+    body = _make_whole_decode_shard_fn(t_lat, vmem_limit_bytes, gather_on_device)
 
     def _fn(z_loc: jax.Array, rank_sh: jax.Array, *weights: jax.Array) -> jax.Array:
         return jax.shard_map(
@@ -2396,7 +2416,8 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
     _fn.__signature__ = inspect.Signature(params, return_annotation=jax.Array)  # type: ignore[attr-defined]
 
     op = pallas.jax_op(
-        f"pallas::wan_vae_whole_pallas_t{t_lat}_v{vmem_limit_bytes // 1024}",
+        f"pallas::wan_vae_whole_pallas_t{t_lat}_v{vmem_limit_bytes // 1024}"
+        f"{'_ag' if gather_on_device else ''}",
         _fn,
         mesh=mesh,
         input_partition_specs=in_specs,
@@ -2404,12 +2425,15 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
     )
 
     t_out = 1 + (t_lat - 1) * 4
+    out_shape = (
+        (1, 3, t_out, 720, 1280) if gather_on_device else (1, t_out, 360, 320, 3)
+    )
 
     def _fake(
         z_loc: torch.Tensor, rank_sh: torch.Tensor, *weights: torch.Tensor
     ) -> torch.Tensor:
         del rank_sh, weights
-        return z_loc.new_empty((1, t_out, 360, 320, 3))
+        return z_loc.new_empty(out_shape)
 
     fake_params = [
         inspect.Parameter(

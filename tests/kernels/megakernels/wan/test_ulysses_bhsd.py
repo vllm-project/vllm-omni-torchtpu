@@ -18,7 +18,11 @@ import torch
 from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
 
-from vllm_omni_torchtpu import ulysses_bhsd, wan_lane_pad, wan_self_attention
+from vllm_omni_torchtpu.kernels.megakernels.wan import (
+    ulysses_bhsd,
+    wan_lane_pad,
+    wan_self_attention,
+)
 
 _UPSTREAM_SHARD = sp_hooks.SequenceParallelSplitHook._shard_with_auto_pad
 _UPSTREAM_GATHER = sp_hooks.SequenceParallelGatherHook.post_forward

@@ -48,7 +48,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     LOG2_E,
     max_row_norm_per_head,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     LSE_EPS,
     _slice_seq,
     can_use_uly_split_residual,
@@ -57,7 +57,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
     residual_flash_attention_bhsd,
     residual_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     ring_flash_attention_bhsd as _online_ring_flash_attention_bhsd,
 )
 
@@ -824,7 +824,7 @@ def ring_flash_attention_uly_split_bhsd(
             block_q_override=block_q_override,
         )
     ):
-        from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
+        from vllm_omni_torchtpu.kernels.megakernels.wan import attn_v4 as _attn_v4
 
         if _attn_v4.attn_v4_enabled():
             return _attn_v4.ring_flash_attention_uly_split_v4(

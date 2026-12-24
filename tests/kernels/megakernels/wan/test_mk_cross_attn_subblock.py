@@ -30,7 +30,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
-from vllm_omni_torchtpu.kernels.megakernels import cross_attn_subblock
+from vllm_omni_torchtpu.kernels.megakernels.wan import cross_attn_subblock
 
 
 def _ref_cross_attn_subblock(
@@ -393,7 +393,7 @@ def test_composition_kv_cache_and_oproj_block_forward(
     dim = nh * hd
     scale = 1.0 / math.sqrt(hd)
 
-    from vllm_omni_torchtpu import wan_cross_kv_cache
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_cross_kv_cache
 
     class _Norm2(nn.Module):
         def __init__(self) -> None:

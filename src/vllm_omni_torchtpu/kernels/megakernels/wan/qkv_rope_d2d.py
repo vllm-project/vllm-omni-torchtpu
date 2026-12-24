@@ -438,8 +438,11 @@ def can_use_mk_qkv(
     if attn is None:
         return False
 
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, rope
-    from vllm_omni_torchtpu.kernels.diffusion_attention import ring_attention
+    from vllm_omni_torchtpu import rope
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_attention,
+        ring_ulysses_bhsd,
+    )
 
     if not rope.can_fuse_qk_norm_rope(attn, hidden_states, rotary_emb):
         return False
@@ -494,8 +497,10 @@ def wan_self_attention_mk_qkv(
     attn_metadata: Any = None,
 ) -> Any:
     """Fused norm1 + to_qkv + qk_norm + RoPE + stats + intra-chip D2D + ring attn."""
-    from vllm_omni_torchtpu import ring_ulysses_bhsd
-    from vllm_omni_torchtpu import wan_self_attention as self_attn
+    from vllm_omni_torchtpu.kernels.megakernels.wan import ring_ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        wan_self_attention as self_attn,
+    )
 
     attn = block.attn1
     batch, seq_local, dim = hidden_states.shape

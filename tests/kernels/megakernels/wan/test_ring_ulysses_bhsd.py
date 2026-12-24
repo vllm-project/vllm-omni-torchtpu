@@ -28,7 +28,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     FIXED_M_RECENTER,
     LOG2_E,
 )
-from vllm_omni_torchtpu.ring_ulysses_bhsd import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_ulysses_bhsd import (
     RING_ULYSSES_NATIVE_SPLIT_ENV,
     _ring_ulysses_attention_body,
     ring_ulysses_native_split_enabled,

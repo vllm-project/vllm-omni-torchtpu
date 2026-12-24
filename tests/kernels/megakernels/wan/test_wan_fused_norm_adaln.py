@@ -22,7 +22,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_norm_adaln import (
+    wan_layer_norm_adaln,
+)
 
 
 def _cpu_arr(t: torch.Tensor) -> jax.Array:

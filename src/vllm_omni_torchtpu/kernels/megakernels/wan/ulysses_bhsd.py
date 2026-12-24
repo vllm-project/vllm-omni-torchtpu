@@ -54,7 +54,7 @@ import torch
 from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 
-from vllm_omni_torchtpu.kernels.diffusion_attention import wan_splash_kernel as splash
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_splash_kernel as splash
 
 ULYSSES_BHSD_ENV = "VLLM_OMNI_TPU_ULYSSES_BHSD"
 

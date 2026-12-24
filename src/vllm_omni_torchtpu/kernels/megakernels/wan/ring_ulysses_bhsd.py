@@ -54,13 +54,13 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
     RING_V_MAX_BOUND,
     ring_fixed_m_enabled,
     ring_flash_attention_bhsd,
     ring_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     can_use_uly_split_residual,
     residual_flash_attention_bhsd,
     residual_flash_attention_uly_split_bhsd,

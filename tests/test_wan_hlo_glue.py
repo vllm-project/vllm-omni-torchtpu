@@ -31,9 +31,9 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanTransformer3DModel,
 )
 
-from vllm_omni_torchtpu import wan_lane_pad
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_lane_pad
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
     ring_fixed_m_operands_from_stats,
 )
 from vllm_omni_torchtpu.patches import wan_hlo_glue
@@ -78,7 +78,7 @@ def test_wan_hlo_glue_master_flag_and_overrides(
 def test_wan_lane_pad_contiguous_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 
-    from vllm_omni_torchtpu import wan_lane_pad
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_lane_pad
 
     class _DummyCtx:
         sp_original_seq_len = None

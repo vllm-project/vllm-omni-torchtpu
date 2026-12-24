@@ -123,7 +123,7 @@ def _precompute_cross_kv(
     dict[int, tuple[torch.Tensor, torch.Tensor]],
     dict[int, tuple[torch.Tensor, torch.Tensor]],
 ]:
-    from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.cross_attn_subblock import (
         wan_mk_cross_attn_enabled,
     )
 

@@ -63,9 +63,11 @@ def _ensure_vllm_torchtpu_stubs() -> None:
 
 _ensure_vllm_torchtpu_stubs()
 
-from vllm_omni_torchtpu import wan_ffn_megakernel  # noqa: E402
-from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack  # noqa: E402
-from vllm_omni_torchtpu.kernels.megakernels.wan import ffn_nouter_v2  # noqa: E402
+from vllm_omni_torchtpu.kernels.megakernels.wan import (  # noqa: E402
+    ffn_nouter_v2,
+    wan_ffn_megakernel,
+    wan_kn_tile_pack,
+)
 
 
 def _import_wan_ffn_megakernel() -> Any:

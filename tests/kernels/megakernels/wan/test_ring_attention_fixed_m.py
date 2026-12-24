@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
     RING_FIXED_M_ENV,
     ring_fixed_m_operands,
     ring_fixed_m_operands_from_stats,
@@ -34,7 +34,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_flash_attention_bshd,
     ring_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     FIXED_M_RECENTER,
     LOG2_E,
     LSE_EPS,
@@ -502,7 +502,7 @@ def test_ring_fixed_m_1pass_strictly_tighter_and_exact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """1-pass bound is strictly tighter than 2-pass, ignores NaN pad, matches ref."""
-    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
         RING_FIXED_M_1PASS_ENV,
     )
 

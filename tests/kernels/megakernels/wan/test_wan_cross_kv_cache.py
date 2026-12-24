@@ -23,7 +23,7 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanTransformer3DModel,
 )
 
-from vllm_omni_torchtpu import wan_cross_kv_cache
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_cross_kv_cache
 
 _UPSTREAM_MODEL_FORWARD = WanTransformer3DModel.forward
 _UPSTREAM_LOAD_WEIGHTS = WanTransformer3DModel.load_weights

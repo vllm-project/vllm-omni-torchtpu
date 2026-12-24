@@ -113,7 +113,7 @@ def patch_wan_block_boundary() -> None:
             extra=self_attn_extra,
             video_layout=video_layout,
         )
-        from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+        from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import (
             can_use_mk_qkv,
             wan_mk_qkv_enabled,
             wan_self_attention_mk_qkv,

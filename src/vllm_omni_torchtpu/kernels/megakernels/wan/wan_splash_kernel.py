@@ -62,7 +62,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     _splash_vmem_limit_bytes,
     max_row_norm_per_head,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_block_sizes import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_block_sizes import (
     autotune_block_sizes,
 )
 

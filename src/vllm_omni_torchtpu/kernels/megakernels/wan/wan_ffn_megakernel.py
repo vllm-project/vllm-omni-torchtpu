@@ -78,7 +78,7 @@ def _ffn_config() -> Any:
 
 def _install_ffn(block: Any, *, cfg: Any) -> None:
     """Replaces ``block.norm3`` / ``block.ffn`` forwards with deferring ones."""
-    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_kn_tile_pack
 
     norm3, ffn = block.norm3, block.ffn
     up, dn = ffn.net_0.proj, ffn.net_2

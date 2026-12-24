@@ -145,7 +145,7 @@ def _compute_sp_patch_slice_params(
         is_forward_context_available,
     )
 
-    from vllm_omni_torchtpu.wan_lane_pad import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_lane_pad import (
         ring_lane_pad_spec,
         wan_lane_pad_enabled,
     )

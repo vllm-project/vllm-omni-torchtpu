@@ -28,17 +28,17 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    ring_fixed_m_operands_from_stats,
-    ring_flash_attention_uly_split_bhsd,
-)
-from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.attn_v4 import (
     _maybe_override_block_kv,
     _plan_inline_tail,
     attn_v4_enabled,
     ring_flash_attention_uly_split_v4,
 )
-from vllm_omni_torchtpu.ring_ulysses_bhsd import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
+    ring_fixed_m_operands_from_stats,
+    ring_flash_attention_uly_split_bhsd,
+)
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_ulysses_bhsd import (
     _ring_ulysses_attention_body,
     _ring_ulysses_attention_op,
 )

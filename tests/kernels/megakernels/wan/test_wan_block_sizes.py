@@ -18,7 +18,7 @@ import dataclasses
 import pytest
 
 from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes as bs
-from vllm_omni_torchtpu.kernels.diffusion_attention import wan_block_sizes as wan_bs
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_block_sizes as wan_bs
 
 _GEN6_SPEC = dataclasses.replace(
     bs.V7_SPEC, name="v6", generation=6, vmem_bytes=128 * 2**20

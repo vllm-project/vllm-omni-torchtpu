@@ -117,7 +117,9 @@ def padded_ring_kv_seq_len(q_len: int, kv_len: int, ring_size: int) -> int | Non
 @functools.cache
 def _masked_flash_attention_op(kv_seq_len: int) -> Any:
     """Flash attention op over ``(B, S, H, D)`` that ignores K/V rows past the end."""
-    from vllm_omni_torchtpu.ulysses_bhsd import flash_attention_bhsd_local
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ulysses_bhsd import (
+        flash_attention_bhsd_local,
+    )
 
     def masked_flash_attention(
         q: jax.Array, k: jax.Array, v: jax.Array, scale: float
@@ -144,7 +146,7 @@ def _masked_ring_attention_op(
 ) -> Any:
     """1D ring attention op that ignores each ring shard's K/V rows past the end."""
     from vllm_omni_torchtpu.attention import validate_ring_mesh_groups
-    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
         ring_flash_attention_bshd,
     )
 

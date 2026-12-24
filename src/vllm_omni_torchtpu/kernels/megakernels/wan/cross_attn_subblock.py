@@ -44,11 +44,11 @@ from jax import lax
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.cross_attention import (
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
+from vllm_omni_torchtpu.kernels.megakernels.wan.cross_attention import (
     fused_cross_attn_q_norm,
     supports_fused_cross_attn_shapes,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 
 logger = init_logger(__name__)
 
@@ -100,7 +100,9 @@ def cross_attn_subblock_bshd(
         raise ValueError(f"Invalid ln2_mode={ln2_mode!r}")
 
     if ln2_mode == "pallas":
-        from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+        from vllm_omni_torchtpu.kernels.megakernels.wan.wan_norm_adaln import (
+            wan_layer_norm_adaln,
+        )
 
         h_norm = wan_layer_norm_adaln(
             x,
@@ -402,7 +404,7 @@ def _resolve_linear_kn_and_bias(
     # VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN=1 is explicitly enabled.
     if _pack_kn_requested():
         try:
-            from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+            from vllm_omni_torchtpu.kernels.megakernels.wan import wan_kn_tile_pack
 
             w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=False)
             if (
@@ -496,7 +498,9 @@ def _resolve_cross_kv(
 ) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
     """Resolve ``(k, v, kv_head_major)`` from cross-KV cache or compute inline."""
     try:
-        from vllm_omni_torchtpu import wan_cross_kv_cache as kv_cache_mod
+        from vllm_omni_torchtpu.kernels.megakernels.wan import (
+            wan_cross_kv_cache as kv_cache_mod,
+        )
 
         ctx = getattr(kv_cache_mod._ACTIVE_STATE, "current", None)
         if ctx is not None and encoder_hidden_states is ctx.embedded_text:

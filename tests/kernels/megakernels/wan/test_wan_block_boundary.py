@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformerBlock
 
-from vllm_omni_torchtpu import wan_block_boundary
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_block_boundary
 
 _UPSTREAM_FORWARD = WanTransformerBlock.forward
 

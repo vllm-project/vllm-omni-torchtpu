@@ -36,7 +36,7 @@ import torch
 from torch_tpu._internal import pallas
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_qkv_norm_rope import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_qkv_norm_rope import (
     DEFAULT_QKV_STATS_BLOCK_ROWS,
     qkv_norm_rope_bhsd_with_stats,
 )
@@ -268,7 +268,10 @@ def can_use_wan_self_attention_bhsd(
     attn: Any, hidden_states: torch.Tensor, rotary_emb: Any, attn_metadata: Any = None
 ) -> bool:
     """Whether a fused head-major attention op takes this call."""
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_ulysses_bhsd,
+        ulysses_bhsd,
+    )
 
     return can_fuse_qk_norm_rope(attn, hidden_states, rotary_emb) and (
         ulysses_bhsd.can_use_ulysses_bhsd(attn, hidden_states, attn_metadata)
@@ -290,7 +293,10 @@ def wan_self_attention_bhsd(
     all heads, interleaved half-dim RoPE, attention, output projection). The
     caller checks ``can_use_wan_self_attention_bhsd`` first.
     """
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_ulysses_bhsd,
+        ulysses_bhsd,
+    )
 
     qkv, _ = attn.to_qkv(hidden_states)
     batch, seq, width = qkv.shape
@@ -380,7 +386,10 @@ def patch_wan_self_attention_bhsd() -> None:
     Runs after ``_patch_wan_fused_qk_norm_rope`` and wraps the forward that it
     installs.
     """
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_ulysses_bhsd,
+        ulysses_bhsd,
+    )
 
     flags = [
         env

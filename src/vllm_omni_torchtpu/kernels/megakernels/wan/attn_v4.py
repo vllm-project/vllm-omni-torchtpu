@@ -44,13 +44,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
     LOG2_E,
     RING_V_MAX_BOUND,
     ring_fixed_m_operands_from_stats,
     ring_fixed_m_operands_uly_split,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     DEFAULT_MASK_VALUE,
     FIXED_M_RECENTER,
     FIXED_M_SAFE_BOUND,
@@ -1130,7 +1130,7 @@ def ring_flash_attention_uly_split_v4(
             )
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
-            from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (  # noqa: E501
+            from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (  # noqa: E501
                 merge_partials,
                 partial_to_lse,
                 residual_flash_attention_uly_split_bhsd,
@@ -1181,7 +1181,7 @@ def ring_flash_attention_uly_split_v4(
         return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
 
     # Non-persistent fallback (e.g. ring_size != 2).
-    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
         ring_flash_attention_uly_split_bhsd,
     )
 

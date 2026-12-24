@@ -21,11 +21,9 @@ import numpy as np
 import pytest
 
 from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes as bs
-from vllm_omni_torchtpu.kernels.diffusion_attention import wan_block_sizes as wan_bs
-from vllm_omni_torchtpu.kernels.diffusion_attention import (
-    wan_splash_kernel as kernel_mod,
-)
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_block_sizes as wan_bs
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_splash_kernel as kernel_mod
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_splash_kernel import (
     FIXED_M_SAFE_BOUND,
     LOG2_E,
     fixed_m_operands,

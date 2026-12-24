@@ -23,9 +23,11 @@ import pytest
 import torch
 from jax.experimental import pallas as pl
 
-from vllm_omni_torchtpu import wan_self_attention as self_attn_mod
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_qkv_norm_rope import (
+from vllm_omni_torchtpu.kernels.megakernels.wan import (
+    wan_self_attention as self_attn_mod,
+)
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_qkv_norm_rope import (
     qkv_norm_rope_bhsd_with_stats,
 )
 
@@ -75,7 +77,10 @@ def test_patch_wan_self_attention_bhsd_switch_and_fallback(
 ) -> None:
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
 
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_ulysses_bhsd,
+        ulysses_bhsd,
+    )
 
     def installed(self, hidden_states, rotary_emb=None, attn_metadata=None):
         return "installed"
@@ -109,7 +114,10 @@ def test_patch_wan_self_attention_bhsd_switch_and_fallback(
 def test_wan_self_attention_bhsd_prescale_handoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_omni_torchtpu import ring_ulysses_bhsd, ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels.wan import (
+        ring_ulysses_bhsd,
+        ulysses_bhsd,
+    )
 
     seen: dict[str, object] = {}
 
@@ -335,8 +343,8 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
 
     import vllm_omni.diffusion.forward_context as fc_mod
 
-    import vllm_omni_torchtpu
-    from vllm_omni_torchtpu import ulysses_bhsd
+    from vllm_omni_torchtpu.kernels.megakernels import wan as wan_pkg
+    from vllm_omni_torchtpu.kernels.megakernels.wan import ulysses_bhsd
 
     monkeypatch.delenv(self_attn_mod.WAN_QKV_PRECOMPUTE_STATS_ENV, raising=False)
     assert not self_attn_mod._wan_qkv_precompute_stats_enabled()
@@ -463,11 +471,11 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
     monkeypatch.setattr(self_attn_mod, "_qkv_norm_rope_bhsd_stats_op", _fake_stats_op)
     monkeypatch.setattr(self_attn_mod, "_qk_norm_rope_op", _fake_bshd_op)
     monkeypatch.setitem(
-        sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", fake_ring_uly_mod
+        sys.modules,
+        "vllm_omni_torchtpu.kernels.megakernels.wan.ring_ulysses_bhsd",
+        fake_ring_uly_mod,
     )
-    monkeypatch.setattr(
-        vllm_omni_torchtpu, "ring_ulysses_bhsd", fake_ring_uly_mod, raising=False
-    )
+    monkeypatch.setattr(wan_pkg, "ring_ulysses_bhsd", fake_ring_uly_mod, raising=False)
 
     monkeypatch.setenv(self_attn_mod.WAN_QKNORM_BHSD_ENV, "1")
     monkeypatch.setenv(self_attn_mod.WAN_QKV_BHSD_ENV, "1")

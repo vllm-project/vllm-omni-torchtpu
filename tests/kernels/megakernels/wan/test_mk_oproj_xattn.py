@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import pytest
 import torch
 
-from vllm_omni_torchtpu.kernels.megakernels import oproj_xattn as ox
+from vllm_omni_torchtpu.kernels.megakernels.wan import oproj_xattn as ox
 
 
 def _on_tpu() -> bool:

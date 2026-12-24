@@ -528,7 +528,9 @@ def apply_omni_tpu_patches() -> None:
 def apply_omni_model_specific_patches() -> None:
     """Apply model-specific runtime patches."""
     # Imported here: it imports JAX, which the engine process does not need.
-    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad_attention
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_lane_pad import (
+        patch_wan_lane_pad_attention,
+    )
 
     _patch_diffusion_ipc_cpu_pack()
     _patch_qwen_image_rope_txt_freqs_clone()
@@ -564,21 +566,31 @@ def _apply_wan_megakernel_patches() -> None:
     The order matters where two patches wrap the same method: a later one runs
     outside an earlier one.
     """
-    from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.cross_attn_subblock import (
         patch_wan_cross_attn_subblock,
     )
-    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.oproj_xattn import (
         patch_wan_mk_oproj_xattn,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_block_boundary import (
+        patch_wan_block_boundary,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_cross_kv_cache import (
+        patch_wan_cross_attn_kv_cache,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_ffn_megakernel import (
+        patch_wan_ffn_megakernel,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_lane_pad import (
+        patch_wan_lane_pad,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.wan.wan_self_attention import (
+        patch_wan_self_attention_bhsd,
     )
     from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
     from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
         patch_wan_nondit_dispatch,
     )
-    from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
-    from vllm_omni_torchtpu.wan_cross_kv_cache import patch_wan_cross_attn_kv_cache
-    from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
-    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad
-    from vllm_omni_torchtpu.wan_self_attention import patch_wan_self_attention_bhsd
 
     # Worker-side transport, on top of _patch_diffusion_ipc_cpu_pack.
     apply_wan_ipc_worker_patches()

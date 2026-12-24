@@ -497,7 +497,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
     """One ``jax_op``: ring attention + ``MK-OPROJ-REVA2A`` (no ``out_ring`` output)."""
     from torch_tpu._internal import pallas as torch_pallas
 
-    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
         ring_flash_attention_uly_split_bhsd,
     )
 
@@ -649,10 +649,10 @@ def _mk_qkv_attn_reva2a_op(
     """One ``jax_op``: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
     from torch_tpu._internal import pallas as torch_pallas
 
-    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import qkv_rope_d2d_jax
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
         ring_flash_attention_uly_split_bhsd,
     )
-    from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import qkv_rope_d2d_jax
 
     mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
@@ -925,7 +925,7 @@ def patch_wan_mk_oproj_xattn() -> None:
 
         use_mk_qkv = False
         try:
-            from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+            from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import (
                 DEFAULT_BLOCK_ROWS,
                 DEFAULT_M_SUB,
                 _resolve_to_qkv_kn,
@@ -968,9 +968,13 @@ def patch_wan_mk_oproj_xattn() -> None:
         ):
             o1_wb = _get_linear_weight_and_bias(self.attn1.to_out)
             if o1_wb is not None and getattr(self.attn1.dropout, "p", 0.0) == 0.0:
-                from vllm_omni_torchtpu import ring_ulysses_bhsd as ru_mod
-                from vllm_omni_torchtpu import wan_self_attention as self_attn_mod
-                from vllm_omni_torchtpu.kernels.diffusion_attention import (
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
+                    ring_ulysses_bhsd as ru_mod,
+                )
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
+                    wan_self_attention as self_attn_mod,
+                )
+                from vllm_omni_torchtpu.kernels.megakernels.wan import (
                     wan_splash_kernel as attn_kernel_mod,
                 )
                 from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope

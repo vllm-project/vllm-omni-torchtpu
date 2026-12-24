@@ -24,12 +24,12 @@ import numpy as np
 import pytest
 from jax import lax
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.cross_attention import (
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
+from vllm_omni_torchtpu.kernels.megakernels.wan.cross_attention import (
     fused_cross_attn_q_norm,
     select_cross_attn_bq,
     supports_fused_cross_attn_shapes,
 )
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 
 
 def _on_tpu() -> bool:

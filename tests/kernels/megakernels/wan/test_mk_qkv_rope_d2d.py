@@ -27,13 +27,13 @@ import torch.nn.functional as F
 from jax.sharding import Mesh, PartitionSpec
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    RING_FIXED_M_ENV,
-)
-from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.qkv_rope_d2d import (
     qkv_rope_d2d_jax,
 )
-from vllm_omni_torchtpu.ring_ulysses_bhsd import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_attention import (
+    RING_FIXED_M_ENV,
+)
+from vllm_omni_torchtpu.kernels.megakernels.wan.ring_ulysses_bhsd import (
     RING_ULYSSES_NATIVE_SPLIT_ENV,
     _ring_ulysses_attention_body,
 )
@@ -204,7 +204,7 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     monkeypatch.setenv(RING_FIXED_M_ENV, "1")
     mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("batch", "ring", "uly"))
 
-    from tests.test_ring_ulysses_bhsd import _cpu_residual_fn
+    from tests.kernels.megakernels.wan.test_ring_ulysses_bhsd import _cpu_residual_fn
 
     rng = np.random.default_rng(123)
     outer, ring, uly = 2, 2, 2

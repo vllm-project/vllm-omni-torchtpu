@@ -28,6 +28,8 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE` | `"0"` | Enable the opt-in 8-rank whole-VAE Pallas Mosaic decoder for Wan2.2 720p decode on TPU. |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `"O1"` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `"60416"` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
+| `VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL` | unset | XLA optimization level (`O1`, `O2` or `O3`) for `WanTransformer3DModel` only, in eager mode. Unset keeps the default. Changes rounding, so the output is not bit-identical. Only `O2` has been validated on TPU. |
+| `VLLM_OMNI_TPU_WAN_DIT_VMEM_KIB` | unset | Scoped VMEM limit in KiB for `WanTransformer3DModel` only, in eager mode. Unset keeps the default. `60416` has been validated on TPU v7x. |
 
 `VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
 hold; otherwise the stock decode runs and the reason is logged once per VAE:

@@ -65,9 +65,9 @@ _ensure_vllm_torchtpu_stubs()
 
 from vllm_omni_torchtpu import wan_ffn_megakernel  # noqa: E402
 from vllm_omni_torchtpu.kernels.megakernels import (  # noqa: E402
-    ffn_nouter_v2_onepass as ffn_nouter_v2,
+    ffn_nouter_v2,
+    wan_kn_tile_pack,
 )
-from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack  # noqa: E402
 
 
 def _import_wan_ffn_megakernel() -> Any:
@@ -615,3 +615,29 @@ def test_default_off_patches_are_noop(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN", raising=False)
     # Should not attempt to import vllm_omni when disabled.
     mod.patch_wan_ffn_megakernel()
+
+
+def test_ffn_config_pins_verified_kernel_variant():
+    assert wan_ffn_megakernel._ffn_config() == ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=512,
+        bn_up=1536,
+        bk_up=1024,
+        w_buf_up=2,
+        bm_dn=512,
+        bn_dn=1024,
+        bk_dn=1536,
+        w_buf_dn=1,
+        ep_rows_up=64,
+        ep_rows_dn=64,
+        sub_m_dn=512,
+        sub_n_dn=512,
+        prefetch_w_dn=True,
+        vmem_limit_bytes=59 * 1024 * 1024,
+        lp_scheduler=False,
+        gelu_impl="logistic",
+        sub_n_up=512,
+        norm_rows=16,
+        snake_up=True,
+        f32_bias_up=True,
+        one_pass_norm=True,
+    )

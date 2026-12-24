@@ -25,6 +25,7 @@ packing so weights are not duplicated.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import torch
@@ -62,6 +63,19 @@ class _PendingFfn:
         return self._run(x, self._gate)
 
 
+def _ffn_config() -> Any:
+    """Kernel config the Wan2.2 pixels were verified with.
+
+    The kernel defaults to the two-pass norm variance; the one-pass form rounds
+    differently, so switching it changes the generated video.
+    """
+    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+        DEFAULT_NOUTER_V2_CONFIG,
+    )
+
+    return dataclasses.replace(DEFAULT_NOUTER_V2_CONFIG, one_pass_norm=True)
+
+
 def _install_ffn(block: Any, *, cfg: Any) -> None:
     """Replaces ``block.norm3`` / ``block.ffn`` forwards with deferring ones."""
     from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
@@ -89,7 +103,7 @@ def _install_ffn(block: Any, *, cfg: Any) -> None:
 
     def _run(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         scale, shift = pending.pop("mod")
-        from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2_onepass import (
+        from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
             wan_ffn_nouter_v2_op,
         )
 
@@ -134,11 +148,7 @@ def patch_wan_ffn_megakernel() -> None:
     if getattr(WanTransformerBlock.forward, _PATCHED, False):
         return
 
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2_onepass import (
-        DEFAULT_NOUTER_V2_CONFIG,
-    )
-
-    cfg = DEFAULT_NOUTER_V2_CONFIG
+    cfg = _ffn_config()
     orig_forward = WanTransformerBlock.forward
 
     def _mk_ffn_block_forward(self: Any, *args: Any, **kwargs: Any) -> Any:

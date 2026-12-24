@@ -25,7 +25,7 @@ import pytest
 import torch
 from jax.sharding import Mesh, PartitionSpec
 
-from vllm_omni_torchtpu.kernels.megakernels import wan_vae_whole as kernels
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_vae_whole as kernels
 from vllm_omni_torchtpu.patches import wan_vae_whole as hooks
 
 _T_LAT, _T_OUT = 5, 17

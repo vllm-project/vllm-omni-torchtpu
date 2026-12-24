@@ -69,7 +69,7 @@ def _ffn_config() -> Any:
     The kernel defaults to the two-pass norm variance; the one-pass form rounds
     differently, so switching it changes the generated video.
     """
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ffn_nouter_v2 import (
         DEFAULT_NOUTER_V2_CONFIG,
     )
 
@@ -103,7 +103,7 @@ def _install_ffn(block: Any, *, cfg: Any) -> None:
 
     def _run(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         scale, shift = pending.pop("mod")
-        from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+        from vllm_omni_torchtpu.kernels.megakernels.wan.ffn_nouter_v2 import (
             wan_ffn_nouter_v2_op,
         )
 

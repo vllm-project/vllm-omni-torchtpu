@@ -27,7 +27,7 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_omni_torchtpu.kernels.megakernels import ffn_nouter_v2
+from vllm_omni_torchtpu.kernels.megakernels.wan import ffn_nouter_v2
 
 
 def _bf16_jax(

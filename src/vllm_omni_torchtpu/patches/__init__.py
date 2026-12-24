@@ -41,6 +41,8 @@ from vllm_torchtpu.envs import env_with_choices
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
+from vllm_omni_torchtpu.patches.minimax_h3 import apply_minimax_h3_patches
+from vllm_omni_torchtpu.patches.minimax_h3.compat import patch_video_vae_device_module
 from vllm_omni_torchtpu.patches.qwen2_5_vl_vision_window import (
     _patch_qwen2_5_vl_vision_window_attention,
 )
@@ -508,6 +510,9 @@ def apply_omni_tpu_patches() -> None:
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
     apply_wan_output_path_engine_patch()
+    # Cover processes that import the VAE module before any attention layer;
+    # the regular install happens in apply_minimax_h3_patches().
+    patch_video_vae_device_module()
 
     # Before any weight load; see safetensors_load.py.
     patch_safetensors_load_file_tpu_device()
@@ -541,6 +546,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     apply_wan_vae_whole_patches()
+    apply_minimax_h3_patches()
 
 
 def apply_omni_general_plugin_patches() -> None:

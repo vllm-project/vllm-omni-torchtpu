@@ -97,9 +97,9 @@ def _cpu_residual_fn(
     else:
         m = m_online
     p = jnp.exp2(scores - m)
-    l = jnp.sum(p, axis=-1, keepdims=True)
+    lse = jnp.sum(p, axis=-1, keepdims=True)
     o_un = jnp.einsum("bhqk,bhkd->bhqd", p, v32, precision=jax.lax.Precision.HIGHEST)
-    return o_un, m, l
+    return o_un, m, lse
 
 
 def _make_mesh_3d(outer: int, ring: int, uly: int) -> Mesh:

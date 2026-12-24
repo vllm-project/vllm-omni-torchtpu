@@ -97,13 +97,17 @@ def qkv_rope_d2d_jax(
         raise ValueError(f"Expected head_dim=128 dividing d_model={d_model}")
     heads = d_model // head_dim
     if uly_size not in (1, 2) or heads % 2 != 0:
-        raise ValueError(f"Expected uly_size in (1, 2) and even heads, got {uly_size}, {heads}")
+        raise ValueError(
+            f"Expected uly_size in (1, 2) and even heads, got {uly_size}, {heads}"
+        )
     if batch != 1:
         raise ValueError(f"Expected batch=1, got {batch}")
 
     eff_bm = block_rows
     if seq_local < eff_bm or seq_local % eff_bm != 0:
-        eff_bm = 256 if (seq_local >= 256 and seq_local % 256 == 0) else min(block_rows, 256)
+        eff_bm = (
+            256 if (seq_local >= 256 and seq_local % 256 == 0) else min(block_rows, 256)
+        )
     eff_sub_m = min(m_sub, eff_bm)
     if eff_bm % eff_sub_m != 0:
         eff_sub_m = eff_bm
@@ -122,7 +126,9 @@ def qkv_rope_d2d_jax(
         elif w_qkv.shape == (3 * d_model, d_model):
             weights_kn = False
         else:
-            raise ValueError(f"Unexpected w_qkv shape {w_qkv.shape} for d_model={d_model}")
+            raise ValueError(
+                f"Unexpected w_qkv shape {w_qkv.shape} for d_model={d_model}"
+            )
 
     eff_q_scale = (
         q_scale
@@ -133,7 +139,9 @@ def qkv_rope_d2d_jax(
     h_part = heads // 2
     n_part = h_part * head_dim
     one_plus_sc = jnp.broadcast_to(
-        (1.0 + scale_msa.reshape(d_model).astype(jnp.float32)).astype(jnp.bfloat16)[None, :],
+        (1.0 + scale_msa.reshape(d_model).astype(jnp.float32)).astype(jnp.bfloat16)[
+            None, :
+        ],
         (8, d_model),
     )
     sh_8 = jnp.broadcast_to(
@@ -420,7 +428,10 @@ def can_use_mk_qkv(
     norm1 = getattr(block, "norm1", None)
     if norm1 is None or getattr(norm1, "elementwise_affine", False):
         return False
-    if getattr(norm1, "weight", None) is not None or getattr(norm1, "bias", None) is not None:
+    if (
+        getattr(norm1, "weight", None) is not None
+        or getattr(norm1, "bias", None) is not None
+    ):
         return False
 
     attn = getattr(block, "attn1", None)
@@ -503,9 +514,15 @@ def wan_self_attention_mk_qkv(
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
 
     cos, sin = rotary_emb
-    cos_3d = self_attn._table_3d(cos, seq_local, head_dim).expand(batch, seq_local, head_dim)
-    sin_3d = self_attn._table_3d(sin, seq_local, head_dim).expand(batch, seq_local, head_dim)
-    valid_len_t = self_attn._get_valid_local_len_tensor(attn, seq_local, hidden_states.device)
+    cos_3d = self_attn._table_3d(cos, seq_local, head_dim).expand(
+        batch, seq_local, head_dim
+    )
+    sin_3d = self_attn._table_3d(sin, seq_local, head_dim).expand(
+        batch, seq_local, head_dim
+    )
+    valid_len_t = self_attn._get_valid_local_len_tensor(
+        attn, seq_local, hidden_states.device
+    )
 
     op = get_qkv_rope_d2d_op(
         outer,

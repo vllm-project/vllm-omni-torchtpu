@@ -1130,7 +1130,7 @@ def ring_flash_attention_uly_split_v4(
             )
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
-            from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+            from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (  # noqa: E501
                 merge_partials,
                 partial_to_lse,
                 residual_flash_attention_uly_split_bhsd,

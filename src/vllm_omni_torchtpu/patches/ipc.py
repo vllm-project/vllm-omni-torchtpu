@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import mmap
 import os
@@ -321,12 +322,7 @@ def pack_u8_to_i32_for_d2h(val: torch.Tensor) -> torch.Tensor | None:
 
     if channels == 4:
         planar = src.movedim(-1, 0).reshape(4, rows, pixels_per_row).to(torch.int32)
-        return (
-            planar[0]
-            | (planar[1] << 8)
-            | (planar[2] << 16)
-            | (planar[3] << 24)
-        )
+        return planar[0] | (planar[1] << 8) | (planar[2] << 16) | (planar[3] << 24)
 
     # channels == 3 (RGB): single gather over planar [R(P), G(P), B(P)] rows.
     planar_3rp = src.movedim(-1, 0).reshape(3, rows, pixels_per_row)
@@ -372,23 +368,17 @@ class _TpuShmSlot:
 
     def mark_free(self) -> None:
         if not self._closed:
-            try:
+            with contextlib.suppress(BufferError, ValueError):
                 self.shm.buf[0] = 0
-            except (BufferError, ValueError):
-                pass
 
     def close_and_unlink(self) -> None:
         if self._closed:
             return
         self._closed = True
-        try:
+        with contextlib.suppress(BufferError, ValueError):
             self.shm.close()
-        except (BufferError, ValueError):
-            pass
-        try:
+        with contextlib.suppress(FileNotFoundError, OSError):
             self.shm.unlink()
-        except (FileNotFoundError, OSError):
-            pass
 
 
 class _TpuShmPool:
@@ -408,7 +398,9 @@ class _TpuShmPool:
         self._lock = threading.Lock()
         self._slots: list[_TpuShmSlot] = []
 
-    def acquire(self, nbytes: int, *, max_slots: int | None = None) -> _TpuShmSlot | None:
+    def acquire(
+        self, nbytes: int, *, max_slots: int | None = None
+    ) -> _TpuShmSlot | None:
         limit = _zero_copy_shm_max_slots() if max_slots is None else max(0, max_slots)
         if limit <= 0 or nbytes <= 0:
             return None
@@ -416,17 +408,24 @@ class _TpuShmPool:
         with self._lock:
             # Prefer the smallest free slot that fits nbytes.
             candidates = [
-                slot for slot in self._slots if slot.capacity >= nbytes and slot.is_free()
+                slot
+                for slot in self._slots
+                if slot.capacity >= nbytes and slot.is_free()
             ]
             if candidates:
                 best = min(candidates, key=lambda s: s.capacity)
                 best.mark_occupied()
                 return best
 
-            # If at capacity, reclaim one undersized free slot before creating a larger one.
+            # If at capacity, reclaim one undersized free slot before creating a larger
+            # one.
             if len(self._slots) >= limit:
                 undersized = next(
-                    (slot for slot in self._slots if slot.capacity < nbytes and slot.is_free()),
+                    (
+                        slot
+                        for slot in self._slots
+                        if slot.capacity < nbytes and slot.is_free()
+                    ),
                     None,
                 )
                 if undersized is None:
@@ -498,17 +497,19 @@ class _BorrowedShmMapping:
         if self._closed:
             return
         self._closed = True
-        try:
+        # No contextlib.suppress: _PooledSharedMemoryLease.__del__ calls this, and
+        # module globals may already be gone during interpreter shutdown.
+        try:  # noqa: SIM105
             self.buf[0] = 0
         except (BufferError, ValueError):
             pass
         if self._mmap is not None:
-            try:
+            try:  # noqa: SIM105
                 self._mmap.close()
             except (BufferError, ValueError):
                 pass
         elif self._shm is not None:
-            try:
+            try:  # noqa: SIM105
                 self._shm.close()
             except (BufferError, ValueError):
                 pass
@@ -550,7 +551,7 @@ def _copy_tensor_into_buffer(
     *,
     view_dtype: torch.dtype | None = None,
 ) -> None:
-    """Copy *src* directly into ``buf[offset : offset + nbytes]`` without keeping views."""
+    """Copy *src* into ``buf[offset : offset + nbytes]`` without keeping views."""
     mv = memoryview(buf)
     payload_mv = None
     arr = None
@@ -684,15 +685,11 @@ def _direct_tpu_tensor_to_shm(
         }
         succeeded = True
     finally:
-        try:
+        with contextlib.suppress(BufferError, ValueError):
             shm.close()
-        except (BufferError, ValueError):
-            pass
         if not succeeded:
-            try:
+            with contextlib.suppress(FileNotFoundError, OSError):
                 shm.unlink()
-            except (FileNotFoundError, OSError):
-                pass
 
     if created is not None:
         created.append(handle)
@@ -769,9 +766,7 @@ def _patch_direct_planar_video_ipc() -> None:
             and isinstance(prep_tensor, torch.Tensor)
         ):
             do_denorm = src_spec.value_range is VideoValueRange.NEGATIVE_ONE_TO_ONE
-            res = pack_bcthw_video_to_i32_for_d2h(
-                src_tensor, do_denormalize=do_denorm
-            )
+            res = pack_bcthw_video_to_i32_for_d2h(src_tensor, do_denormalize=do_denorm)
             if res is not None and tuple(prep_tensor.shape) == res[1]:
                 packed_i32, bthwc_shape = res
                 _maybe_sync_tensors([packed_i32], wait=False)
@@ -794,10 +789,8 @@ def _patch_direct_planar_video_ipc() -> None:
             and getattr(mod, "prepare_diffusion_media_for_transport", None)
             is orig_prepare
         ):
-            setattr(
-                mod,
-                "prepare_diffusion_media_for_transport",
-                _tpu_prepare_diffusion_media_for_transport,
+            mod.prepare_diffusion_media_for_transport = (
+                _tpu_prepare_diffusion_media_for_transport
             )
 
 
@@ -931,9 +924,7 @@ def _patch_tpu_ipc_fast_pack() -> None:
 
     orig_pack_tensor = ipc._pack_tensor_if_large
 
-    def _safe_pack_tensor_if_large(
-        val: torch.Tensor, *args: Any, **kwargs: Any
-    ) -> Any:
+    def _safe_pack_tensor_if_large(val: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         if (
             _zero_copy_shm_ipc_enabled()
             and isinstance(val, torch.Tensor)

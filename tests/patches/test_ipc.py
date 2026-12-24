@@ -170,7 +170,9 @@ def test_pack_u8_to_i32_batch_slice_with_storage_offset() -> None:
 
 def test_pack_u8_to_i32_rejects_ineligible_tensors() -> None:
     assert (
-        ipc_patches.pack_u8_to_i32_for_d2h(torch.zeros((1, 8, 8, 3), dtype=torch.float32))
+        ipc_patches.pack_u8_to_i32_for_d2h(
+            torch.zeros((1, 8, 8, 3), dtype=torch.float32)
+        )
         is None
     )
     non_contig = torch.zeros((1, 3, 8, 8), dtype=torch.uint8).permute(0, 2, 3, 1)
@@ -180,7 +182,9 @@ def test_pack_u8_to_i32_rejects_ineligible_tensors() -> None:
         ipc_patches.pack_u8_to_i32_for_d2h(torch.zeros((1, 8, 8, 5), dtype=torch.uint8))
         is None
     )
-    assert ipc_patches.pack_u8_to_i32_for_d2h(torch.zeros(12, dtype=torch.uint8)) is None
+    assert (
+        ipc_patches.pack_u8_to_i32_for_d2h(torch.zeros(12, dtype=torch.uint8)) is None
+    )
     small = torch.zeros((1, 4, 8, 8, 3), dtype=torch.uint8)
     assert not ipc_patches.can_pack_u8_to_i32_for_d2h(small)
     assert ipc_patches.can_pack_u8_to_i32_for_d2h(small, min_bytes=1)
@@ -231,7 +235,8 @@ def test_fast_u8_d2h_and_zero_copy_shm_default_off(
     assert not pack_called
     assert not direct_called
 
-    # Enabled via env vars: flags return strict True; CPU tensors still bypass device paths.
+    # Enabled via env vars: flags return strict True; CPU tensors still bypass
+    # device paths.
     monkeypatch.setenv("VLLM_OMNI_TPU_FAST_U8_D2H", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", "1")
     assert ipc_patches._fast_u8_d2h_enabled() is True
@@ -338,7 +343,9 @@ def test_o2_pooled_shm_roundtrip_reuse_and_retention(
             assert not Path("/dev/shm", name).exists()
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16, torch.int32])
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float32, torch.float16, torch.int32]
+)
 def test_o2_pooled_shm_dtypes_and_non_contiguous_bit_exact(
     monkeypatch: pytest.MonkeyPatch,
     dtype: torch.dtype,
@@ -351,7 +358,9 @@ def test_o2_pooled_shm_dtypes_and_non_contiguous_bit_exact(
     try:
         torch.manual_seed(77)
         if dtype == torch.int32:
-            src = torch.randint(-10_000, 10_000, (4, 8, 16), dtype=dtype).transpose(0, 1)
+            src = torch.randint(-10_000, 10_000, (4, 8, 16), dtype=dtype).transpose(
+                0, 1
+            )
         else:
             src = torch.randn((4, 8, 16), dtype=dtype).transpose(0, 1)
         assert not src.is_contiguous()
@@ -361,7 +370,9 @@ def test_o2_pooled_shm_dtypes_and_non_contiguous_bit_exact(
         assert out.dtype == dtype
         assert tuple(out.shape) == tuple(src.shape)
         if dtype == torch.bfloat16:
-            assert torch.equal(out.view(torch.int16), src.contiguous().view(torch.int16))
+            assert torch.equal(
+                out.view(torch.int16), src.contiguous().view(torch.int16)
+            )
         else:
             assert torch.equal(out, src)
         del out
@@ -391,7 +402,8 @@ def test_o2_pooled_shm_size_growth_and_unlink_after_lease(
         del out_small
         gc.collect()
 
-        # Larger tensor with max_slots=1 must cleanly unlink old slot and allocate new one.
+        # Larger tensor with max_slots=1 must cleanly unlink old slot and allocate
+        # new one.
         large = torch.randint(0, 256, (1, 4, 16, 32, 3), dtype=torch.uint8)
         h_large = ipc_patches._direct_tpu_tensor_to_shm(
             large, pool=pool, min_u8_pack_bytes=1
@@ -587,7 +599,8 @@ def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
             assert torch.equal(unpacked, ref)
 
         # 2. Fast uint8 D2H + pooled SHM via _pack_tensor_if_large (> 1 MB):
-        #    tensor created inside inference_mode(), packed outside (matches WorkerProc).
+        #    tensor created inside inference_mode(), packed outside (matches
+        #    WorkerProc).
         monkeypatch.setenv("VLLM_OMNI_TPU_FAST_U8_D2H", "1")
         monkeypatch.setenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", "1")
         big_shape = (1, 4, 256, 512, 3)  # 1,572,864 bytes > 1 MB threshold

@@ -113,17 +113,17 @@ def _core_barrier(bsem_ref: Any, peer_id: dict[str, Any]) -> None:
 
 
 def _oproj_reva2a_kernel(
-    out_ring_hbm: jax.Ref,   # (2, K_u, S_local) BF16
-    w_o_hbm: jax.Ref,        # (D, D) BF16 (K, N)
-    b_o_hbm: jax.Ref,        # (8, D) FP32
-    x_res_hbm: jax.Ref,      # (S_local, D) BF16
-    gate_hbm: jax.Ref,       # (8, D) FP32
-    out_hbm: jax.Ref,        # (S_local, D) BF16
+    out_ring_hbm: jax.Ref,  # (2, K_u, S_local) BF16
+    w_o_hbm: jax.Ref,  # (D, D) BF16 (K, N)
+    b_o_hbm: jax.Ref,  # (8, D) FP32
+    x_res_hbm: jax.Ref,  # (S_local, D) BF16
+    gate_hbm: jax.Ref,  # (8, D) FP32
+    out_hbm: jax.Ref,  # (S_local, D) BF16
     peer_recv_hbm: jax.Ref,  # (K_u, S_local) BF16 HBM scratch
-    send_sems: jax.Ref,      # DMA(n_m)
-    recv_sems: jax.Ref,      # DMA(n_m)
-    local_sems: jax.Ref,     # DMA(4)
-    bsem: jax.Ref,           # REGULAR(1)
+    send_sems: jax.Ref,  # DMA(n_m)
+    recv_sems: jax.Ref,  # DMA(n_m)
+    local_sems: jax.Ref,  # DMA(4)
+    bsem: jax.Ref,  # REGULAR(1)
     *,
     seq_len: int,
     dim: int,
@@ -222,7 +222,9 @@ def _oproj_reva2a_kernel(
                 )
 
             s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
-            _dma_wait(peer_recv_hbm.at[:, s_sl], peer_vmem.at[slot], local_sems.at[1 + slot])
+            _dma_wait(
+                peer_recv_hbm.at[:, s_sl], peer_vmem.at[slot], local_sems.at[1 + slot]
+            )
 
             def _prefetch_peer_next() -> None:
                 n_sl = pl.ds(pl.multiple_of((mi + 1) * bm, NUM_LANES), bm)
@@ -242,8 +244,13 @@ def _oproj_reva2a_kernel(
                     acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
                     for ki in range(n_k_half):
                         k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
-                        k_own = pl.ds(pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step)
-                        k_peer = pl.ds(pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES), bk_step)
+                        k_own = pl.ds(
+                            pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step
+                        )
+                        k_peer = pl.ds(
+                            pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES),
+                            bk_step,
+                        )
                         if weights_kn:
                             acc = acc + lax.dot_general(
                                 own_ref[k_sl, sm : sm + sub_m],
@@ -318,8 +325,13 @@ def _oproj_reva2a_kernel(
                     acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
                     for ki in range(n_k_half):
                         k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
-                        k_own = pl.ds(pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step)
-                        k_peer = pl.ds(pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES), bk_step)
+                        k_own = pl.ds(
+                            pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step
+                        )
+                        k_peer = pl.ds(
+                            pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES),
+                            bk_step,
+                        )
                         if weights_kn:
                             acc = acc + lax.dot_general(
                                 own_ref[k_sl, sm : sm + sub_m],
@@ -410,14 +422,19 @@ def oproj_reva2a_bhsd(
     dim = x_res.shape[-1]
     if u_size != 2 or k_u * 2 != dim:
         raise ValueError(
-            f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), got {out_ring.shape}"
+            f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), "
+            f"got {out_ring.shape}"
         )
     eff_bm = _choose_bm(seq_len, bm)
     n_m = seq_len // eff_bm
     vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
 
-    b_o_8 = jnp.broadcast_to(b_o.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim))
-    gate_8 = jnp.broadcast_to(gate.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim))
+    b_o_8 = jnp.broadcast_to(
+        b_o.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
+    )
+    gate_8 = jnp.broadcast_to(
+        gate.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
+    )
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     compiler_kwargs: dict[str, Any] = {
@@ -520,7 +537,9 @@ def _oproj_xattn_ring_attn_reva2a_op(
             fuse_final_norm=fuse_final_norm,
         )[0]
         s_local = q.shape[1]
-        out_ring_2d = out_ring.reshape(uly_size, (heads // uly_size) * head_dim, s_local)
+        out_ring_2d = out_ring.reshape(
+            uly_size, (heads // uly_size) * head_dim, s_local
+        )
         return oproj_reva2a_bhsd(
             out_ring_2d,
             w_o1,
@@ -610,6 +629,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
         )
     )
     return op
+
 
 @functools.cache
 def _mk_qkv_attn_reva2a_op(
@@ -796,9 +816,23 @@ def _mk_qkv_attn_reva2a_op(
         output_partition_specs=(spec_2d,),
     )
     op.register_fake(
-        lambda x, scale_msa, shift_msa, w_qkv, b_qkv, wq_norm, wk_norm, cos, sin, valid_local_len, w_o1, b_o1, gate1, eps_norm1, eps_qk, q_scale, softmax_scale: x.new_empty(
-            (*x.shape[:3], x.shape[4], x.shape[5])
-        )
+        lambda x,
+        scale_msa,
+        shift_msa,
+        w_qkv,
+        b_qkv,
+        wq_norm,
+        wk_norm,
+        cos,
+        sin,
+        valid_local_len,
+        w_o1,
+        b_o1,
+        gate1,
+        eps_norm1,
+        eps_qk,
+        q_scale,
+        softmax_scale: x.new_empty((*x.shape[:3], x.shape[4], x.shape[5]))
     )
     return op
 
@@ -959,9 +993,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                     and ru_mod.can_use_ring_ulysses_bhsd(
                         self.attn1, hidden_states, self_attn_metadata
                     )
-                    and can_fuse_qk_norm_rope(
-                        self.attn1, hidden_states, rotary_emb
-                    )
+                    and can_fuse_qk_norm_rope(self.attn1, hidden_states, rotary_emb)
                     and attn_kernel_mod._uly_split_plan(
                         s_local,
                         kv_seq_len,
@@ -977,7 +1009,9 @@ def patch_wan_mk_oproj_xattn() -> None:
                     sin_3d = self_attn_mod._table_3d(sin, s_local, self.attn1.head_dim)
                     prescale = (
                         self_attn_mod._wan_prescale_qk_enabled()
-                        and not getattr(getattr(self.attn1, "attn", None), "causal", False)
+                        and not getattr(
+                            getattr(self.attn1, "attn", None), "causal", False
+                        )
                         and getattr(self_attn_metadata, "attn_mask", None) is None
                     )
                     q_scale = (
@@ -994,7 +1028,9 @@ def patch_wan_mk_oproj_xattn() -> None:
                     )
                     if use_mk_qkv:
                         qkv_weights_kn = bool(
-                            _resolve_to_qkv_kn(self.attn1.to_qkv, hidden_states.shape[2])
+                            _resolve_to_qkv_kn(
+                                self.attn1.to_qkv, hidden_states.shape[2]
+                            )
                         )
                         fused_cd_op = _mk_qkv_attn_reva2a_op(
                             outer,
@@ -1074,13 +1110,28 @@ def patch_wan_mk_oproj_xattn() -> None:
                         )
                         hidden_states = fused_d_op(
                             q_bhsd.reshape(
-                                1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
                             ),
                             k_bhsd.reshape(
-                                1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
                             ),
                             v_bhsd.reshape(
-                                1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                                1,
+                                1,
+                                1,
+                                self.attn1.num_heads,
+                                s_local,
+                                self.attn1.head_dim,
                             ),
                             qkv_stats.reshape(
                                 1, 1, 1, self.attn1.num_heads, qkv_stats.shape[2]
@@ -1116,8 +1167,7 @@ def patch_wan_mk_oproj_xattn() -> None:
 
         norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
         hidden_states = (
-            hidden_states
-            + self.attn2(norm_hidden_states, encoder_hidden_states, None)
+            hidden_states + self.attn2(norm_hidden_states, encoder_hidden_states, None)
         ).type_as(hidden_states)
 
         norm_hidden_states = self.norm3(

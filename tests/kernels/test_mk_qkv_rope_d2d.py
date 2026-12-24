@@ -93,7 +93,9 @@ def _reference_qkv_norm_rope(
         stats[..., head_dim + 1] = (
             (kr[:, :, :valid_local_len].float() ** 2).sum(dim=-1).max(dim=-1).values
         )
-        stats[..., head_dim + 2] = vr[:, :, :valid_local_len].float().abs().amax(dim=(-1, -2))
+        stats[..., head_dim + 2] = (
+            vr[:, :, :valid_local_len].float().abs().amax(dim=(-1, -2))
+        )
     return qr, kr, vr, stats
 
 
@@ -128,7 +130,9 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
     wq_t = torch.randn(dim, dtype=torch.bfloat16) * 0.2 + 1.0
     wk_t = torch.randn(dim, dtype=torch.bfloat16) * 0.2 + 1.0
     pos = torch.arange(seq_local, dtype=torch.float32)[:, None]
-    freqs = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    freqs = 1.0 / (
+        10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
     cos_h = torch.cos(pos * freqs).to(torch.bfloat16)
     sin_h = torch.sin(pos * freqs).to(torch.bfloat16)
     cos_t = cos_h.repeat_interleave(2, dim=-1)[None]
@@ -182,14 +186,16 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
         g_arr = np.asarray(got, np.float64).ravel()
         r_arr = ref.float().numpy().astype(np.float64).ravel()
         mae, _, cos = _metrics(g_arr, r_arr)
-        rel_l2 = float(np.linalg.norm(g_arr - r_arr) / max(np.linalg.norm(r_arr), 1e-12))
+        rel_l2 = float(
+            np.linalg.norm(g_arr - r_arr) / max(np.linalg.norm(r_arr), 1e-12)
+        )
         assert mae <= mae_lim, f"{name} mae={mae}"
         assert rel_l2 <= rel_lim, f"{name} rel_l2={rel_l2}"
         assert cos >= cos_min, f"{name} cos={cos}"
 
 
 def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
-    """Skipping forward all_to_all when q/k/v/stats are pre-exchanged matches exact baseline."""
+    """Pre-exchanged q/k/v/stats without the forward all_to_all match the baseline."""
     devs = jax.devices()
     if len(devs) < 8:
         pytest.skip(f"Need 8 JAX devices, found {len(devs)}")
@@ -209,11 +215,18 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     q_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
     k_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
     v_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
-    q_sh = q_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(0, 1, 2, 4, 3, 5)
-    k_sh = k_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(0, 1, 2, 4, 3, 5)
-    v_sh = v_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(0, 1, 2, 4, 3, 5)
+    q_sh = q_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    k_sh = k_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    v_sh = v_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
 
-    # Local masked stats pre-exchange (all tokens valid -> kv_seq_len = ring*uly*s_local).
+    # Local masked stats pre-exchange (all tokens valid, so
+    # kv_seq_len = ring*uly*s_local).
     stats_sh = np.zeros((outer, ring, uly, heads, 2 * head_dim), dtype=np.float32)
     stats_sh[..., :head_dim] = k_sh.sum(axis=-2)
     stats_sh[..., head_dim] = (q_sh**2).sum(axis=-1).max(axis=-1)
@@ -279,7 +292,10 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
 
     diff = np.asarray(
         jax.jit(_run_pair)(
-            jnp.asarray(q_sh), jnp.asarray(k_sh), jnp.asarray(v_sh), jnp.asarray(stats_sh)
+            jnp.asarray(q_sh),
+            jnp.asarray(k_sh),
+            jnp.asarray(v_sh),
+            jnp.asarray(stats_sh),
         ),
         dtype=np.float32,
     )
@@ -287,7 +303,7 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
 
 
 def test_qkv_rope_d2d_tpu_stablehlo_export() -> None:
-    """Export production 18944x5120 shape for TPU; verify zero partition_id and zero all_to_all."""
+    """Export the 18944x5120 shape for TPU without partition_id or all_to_all."""
     devs = jax.devices()
     if len(devs) < 8:
         pytest.skip(f"Need 8 JAX devices, found {len(devs)}")

@@ -25,14 +25,6 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
-    FIXED_M_RECENTER,
-    LOG2_E,
-    LSE_EPS,
-    BlockSizes,
-    _splash_attention_uly_split_forward,
-    partial_to_lse,
-)
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_FIXED_M_ENV,
     ring_fixed_m_operands,
@@ -41,6 +33,14 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_flash_attention_bhsd,
     ring_flash_attention_bshd,
     ring_flash_attention_uly_split_bhsd,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.wan_splash_kernel import (
+    FIXED_M_RECENTER,
+    LOG2_E,
+    LSE_EPS,
+    BlockSizes,
+    _splash_attention_uly_split_forward,
+    partial_to_lse,
 )
 
 
@@ -118,9 +118,9 @@ def _cpu_residual_fn(
         m = m_online
 
     p = jnp.exp2(scores - m)
-    l = jnp.sum(p, axis=-1, keepdims=True)
+    lse = jnp.sum(p, axis=-1, keepdims=True)
     o_un = jnp.einsum("bhqk,bhkd->bhqd", p, v32, precision=jax.lax.Precision.HIGHEST)
-    return o_un, m, l
+    return o_un, m, lse
 
 
 def _make_mesh(ring_size: int) -> Mesh:
@@ -430,7 +430,7 @@ def test_bf16_k_centered_ring_matches_full_sequence_attention() -> None:
 
 
 def test_fixed_m_symmetric_per_ring_shard_padding_excludes_pad_tokens() -> None:
-    """Symmetric per-ring-shard padding masks pad keys & excludes pad rows from bounds."""
+    """Per-ring-shard padding masks pad keys and excludes pad rows from bounds."""
     rng = np.random.default_rng(777)
     ring_size = 2
     b, h, s_real_shard, pad_shard, d = 1, 4, 24, 8, 32
@@ -516,9 +516,9 @@ def test_ring_fixed_m_1pass_strictly_tighter_and_exact(
 
     # Include non-zero key mean so 1-pass Q*(K+M) < 2-pass Q*(K_cent+2M).
     q_real = rng.normal(0.0, 1.5, (b, h, ring_size * s_real, d)).astype(np.float32)
-    k_real = (
-        rng.normal(0.0, 1.5, (b, h, ring_size * s_real, d)) + 2.0
-    ).astype(np.float32)
+    k_real = (rng.normal(0.0, 1.5, (b, h, ring_size * s_real, d)) + 2.0).astype(
+        np.float32
+    )
     v_real = rng.normal(0.0, 0.5, (b, h, ring_size * s_real, d)).astype(np.float32)
 
     def _pad(x: np.ndarray) -> np.ndarray:
@@ -597,10 +597,7 @@ def test_ring_fixed_m_1pass_strictly_tighter_and_exact(
         dtype=np.float32,
     )
     got_real = np.concatenate(
-        [
-            got_pad[:, :, r * s_buf : r * s_buf + s_real, :]
-            for r in range(ring_size)
-        ],
+        [got_pad[:, :, r * s_buf : r * s_buf + s_real, :] for r in range(ring_size)],
         axis=2,
     )
     ref = _reference_attention_bhsd(q_real, k_real, v_real, scale=scale)
@@ -710,9 +707,9 @@ def test_ring_fixed_m_operands_from_stats_exact_parity(
     score_scale = scale * LOG2_E
 
     q_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
-    k_real = (
-        rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)) + 1.5
-    ).astype(np.float32)
+    k_real = (rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)) + 1.5).astype(
+        np.float32
+    )
     v_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
 
     def _pad(x: np.ndarray, sentinel: float) -> np.ndarray:
@@ -721,9 +718,7 @@ def test_ring_fixed_m_operands_from_stats_exact_parity(
             return np.stack(shards, axis=1)
         pad_blk = np.full((b, h, pad_per_ring, d), sentinel, dtype=np.float32)
         pad_blk[:, :, -2:, :] = np.nan
-        return np.stack(
-            [np.concatenate([s, pad_blk], axis=2) for s in shards], axis=1
-        )
+        return np.stack([np.concatenate([s, pad_blk], axis=2) for s in shards], axis=1)
 
     # Shape: (b, ring, h, shard_buf, d)
     q_r = _pad(q_real, 1e3)

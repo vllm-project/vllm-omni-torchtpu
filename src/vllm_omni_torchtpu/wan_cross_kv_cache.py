@@ -108,9 +108,7 @@ def clear_wan_cross_kv_cache(model: Any) -> None:
 def _extract_transformer_inputs(
     args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[torch.Tensor | None, Any]:
-    raw_enc = kwargs.get(
-        "encoder_hidden_states", args[2] if len(args) >= 3 else None
-    )
+    raw_enc = kwargs.get("encoder_hidden_states", args[2] if len(args) >= 3 else None)
     raw_img = kwargs.get(
         "encoder_hidden_states_image", args[3] if len(args) >= 4 else None
     )
@@ -133,8 +131,7 @@ def _precompute_cross_kv(
     kv_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     kv_hm_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     precompute_hm = (
-        wan_mk_cross_attn_enabled()
-        and raw_encoder_hidden_states.device.type == "tpu"
+        wan_mk_cross_attn_enabled() and raw_encoder_hidden_states.device.type == "tpu"
     )
     blocks = getattr(model, "blocks", ())
     start = getattr(model, "start_layer", 0)

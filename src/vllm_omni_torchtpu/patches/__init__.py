@@ -62,6 +62,9 @@ from vllm_omni_torchtpu.patches.wan_host_schedule import (
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
     apply_wan_host_schedule_patch,
 )
+from vllm_omni_torchtpu.patches.wan_norm_adaln import (
+    patch_wan_norm_adaln,
+)
 from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
@@ -542,6 +545,9 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     apply_wan_vae_whole_patches()
+    # Install norm1/block-boundary forward before FFN's outer wrapper so
+    # _mk_ffn_block_forward runs first and installs _norm3_forward/_ffn_forward.
+    patch_wan_norm_adaln()
     patch_wan_ffn_megakernel()
 
 

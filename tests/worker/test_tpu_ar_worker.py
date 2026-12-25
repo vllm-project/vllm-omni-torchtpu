@@ -176,3 +176,43 @@ def test_tpu_ar_worker_init_device_builds_ar_model_runner(
         "thinker",
         0,
     )
+
+
+def test_worker_base_shutdown_closes_runner_before_super(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        TPUWorker,
+        "shutdown",
+        lambda self: events.append("tpu_worker_shutdown"),
+        raising=False,
+    )
+    worker = TPUARWorker.__new__(TPUARWorker)
+    worker.model_runner = SimpleNamespace(
+        shutdown=lambda: events.append("runner_shutdown")
+    )
+    worker.shutdown()
+    assert events == ["runner_shutdown", "tpu_worker_shutdown"]
+
+
+def test_worker_base_shutdown_still_calls_super_on_runner_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        TPUWorker,
+        "shutdown",
+        lambda self: events.append("tpu_worker_shutdown"),
+        raising=False,
+    )
+
+    def _boom() -> None:
+        events.append("runner_boom")
+        raise RuntimeError("close failed")
+
+    worker = TPUARWorker.__new__(TPUARWorker)
+    worker.model_runner = SimpleNamespace(shutdown=_boom)
+    with pytest.raises(RuntimeError, match="close failed"):
+        worker.shutdown()
+    assert events == ["runner_boom", "tpu_worker_shutdown"]

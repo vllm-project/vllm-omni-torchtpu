@@ -67,3 +67,15 @@ class OmniTPUWorkerBase(TPUWorker):
             "allocated_bytes": stats.allocated_bytes,
             "reserved_bytes": stats.reserved_bytes,
         }
+
+    def shutdown(self) -> None:
+        """Close runner-owned Omni data-plane threads before tearing down TPUWorker."""
+        runner = getattr(self, "model_runner", None)
+        runner_shutdown = getattr(runner, "shutdown", None)
+        try:
+            if callable(runner_shutdown):
+                runner_shutdown()
+        finally:
+            parent_shutdown = getattr(super(), "shutdown", None)
+            if callable(parent_shutdown):
+                parent_shutdown()

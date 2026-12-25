@@ -17,14 +17,21 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from vllm.sequence import IntermediateTensors
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm_omni.config import OmniModelConfig
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
 
-from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
+from vllm_omni_torchtpu.worker.tpu_ar_model_runner import (
+    TPUARModelRunner,
+    _OmniAsyncTPUModelRunnerOutput,
+)
 
 
 def _stage_config(**fields: Any) -> OmniModelConfig:
@@ -122,10 +129,12 @@ def test_tpu_ar_model_runner_stage_metadata(
     [
         (
             _stage_config(
-                custom_process_next_stage_input_func="pkg.mod.thinker2talker"
+                custom_process_next_stage_input_func="pkg.mod.thinker2talker",
+                use_v2_model_runner=False,
+                supports_native_mrv2_data_plane=False,
             ),
             None,
-            "connectors",
+            "native MRv2",
         ),
         (
             _stage_config(),
@@ -133,13 +142,21 @@ def test_tpu_ar_model_runner_stage_metadata(
             "speculative_config",
         ),
     ],
-    ids=["connectors", "speculative_config"],
+    ids=["connectors_without_native_mrv2", "speculative_config"],
 )
 def test_tpu_ar_model_runner_init_rejects_unsupported_config(
+    monkeypatch: pytest.MonkeyPatch,
     model_config: Any,
     speculative_config: Any,
     match: str,
 ) -> None:
+    called_super = False
+
+    def _fail_if_super_called(self: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal called_super
+        called_super = True
+
+    monkeypatch.setattr(TPUModelRunner, "__init__", _fail_if_super_called)
     vllm_config = SimpleNamespace(
         model_config=model_config,
         speculative_config=speculative_config,
@@ -151,6 +168,7 @@ def test_tpu_ar_model_runner_init_rejects_unsupported_config(
             profiler_rank=0,
             profiler_world_size=1,
         )
+    assert called_super is False
 
 
 @pytest.mark.parametrize(
@@ -359,3 +377,305 @@ def test_capture_model_audio_warmup(
     if expected is not None:
         want.append(("precompile", unwrapped_model, expected, mm_config, _timed))
     assert events == want
+
+
+class _FakeDataPlane:
+    def __init__(self, *, transfer_rank: bool = True) -> None:
+        self.transfer_rank = transfer_rank
+        self.events: list[tuple[Any, ...]] = []
+        self.connector_output = OmniConnectorOutput(stage_recv_req_ids={"r1"})
+
+    def is_data_transfer_rank(self) -> bool:
+        return self.transfer_rank
+
+    def reserve_outputs(self, req_ids: list[str]) -> None:
+        self.events.append(("reserve", list(req_ids)))
+
+    def publish_output(self, output: OmniModelRunnerOutput) -> None:
+        self.events.append(
+            (
+                "publish_output",
+                list(output.req_ids),
+                output.sampled_token_ids,
+                output.inter_stage_outputs,
+                output.full_payload_token_ranges,
+                output.sampled_token_ids_materialized,
+            )
+        )
+        output.inter_stage_outputs = None
+
+    def get_omni_connector_output(self) -> OmniConnectorOutput:
+        return self.connector_output
+
+    def attach_omni_connector_output(
+        self, output: ModelRunnerOutput
+    ) -> ModelRunnerOutput:
+        out = ModelRunnerOutput(
+            req_ids=list(output.req_ids),
+            sampled_token_ids=list(output.sampled_token_ids),
+        )
+        out.omni_connector_output = self.connector_output  # type: ignore[attr-defined]
+        return out
+
+
+class _FakeAdapter:
+    def __init__(self, *, transfer_rank: bool = True) -> None:
+        self.data_plane = _FakeDataPlane(transfer_rank=transfer_rank)
+        self.req_additional_info: dict[str, dict[str, Any]] = {}
+        self.events: list[tuple[Any, ...]] = []
+
+    def begin_step(self, scheduler_output: Any) -> None:
+        self.events.append(("begin_step", scheduler_output))
+
+    def build_idle_output(
+        self, scheduler_output: Any, base_output: ModelRunnerOutput | None = None
+    ) -> ModelRunnerOutput:
+        self.events.append(("build_idle_output", scheduler_output))
+        return self.data_plane.attach_omni_connector_output(
+            base_output if base_output is not None else EMPTY_MODEL_RUNNER_OUTPUT
+        )
+
+    def publish_step_outputs(
+        self,
+        req_ids: list[str],
+        sampled_token_ids: list[list[int]] | None,
+        multimodal_outputs: list[dict[str, Any] | None] | None,
+    ) -> OmniConnectorOutput:
+        self.events.append(
+            (
+                "publish_step_outputs",
+                list(req_ids),
+                sampled_token_ids,
+                multimodal_outputs,
+            )
+        )
+        return self.data_plane.connector_output
+
+    def release_shm_resources(self, request_ids: list[str]) -> int:
+        self.events.append(("release_shm", list(request_ids)))
+        return len(request_ids)
+
+    def shutdown(self) -> None:
+        self.events.append(("shutdown",))
+
+
+def test_init_creates_omni_data_plane_adapter_for_native_mrv2_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[tuple[Any, Any]] = []
+
+    def _fake_adapter_cls(vllm_config: Any, model_config: Any) -> _FakeAdapter:
+        created.append((vllm_config, model_config))
+        return _FakeAdapter()
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_model_runner.OmniDataPlaneAdapter",
+        _fake_adapter_cls,
+    )
+    cfg = _stage_config(
+        custom_process_next_stage_input_func="pkg.mod.thinker2talker",
+        use_v2_model_runner=True,
+        supports_native_mrv2_data_plane=True,
+    )
+    vllm_config = SimpleNamespace(model_config=cfg, speculative_config=None)
+    runner = TPUARModelRunner(vllm_config, torch.device("cpu"))
+    assert runner._omni_data_plane_adapter is not None
+    assert runner._omni_data_plane is runner._omni_data_plane_adapter.data_plane
+    assert created == [(vllm_config, cfg)]
+
+
+def test_idle_step_pumps_adapter_and_promotes_to_omni_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    adapter = _FakeAdapter()
+    tpu_ar_model_runner._omni_data_plane_adapter = adapter  # type: ignore[assignment]
+    sched_out = SimpleNamespace(finished_req_ids=set(), scheduled_new_reqs=[])
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "execute_model",
+        lambda self, *args, **kwargs: EMPTY_MODEL_RUNNER_OUTPUT,
+    )
+
+    out = tpu_ar_model_runner.execute_model(sched_out)
+    assert isinstance(out, OmniModelRunnerOutput)
+    assert out is not EMPTY_MODEL_RUNNER_OUTPUT
+    assert out.omni_connector_output is adapter.data_plane.connector_output
+    assert getattr(EMPTY_MODEL_RUNNER_OUTPUT, "omni_connector_output", None) is None
+    assert adapter.events == [
+        ("begin_step", sched_out),
+        ("build_idle_output", sched_out),
+    ]
+
+
+def test_sync_step_publishes_via_adapter_and_splits_client_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    adapter = _FakeAdapter()
+    tpu_ar_model_runner._omni_data_plane_adapter = adapter  # type: ignore[assignment]
+    tpu_ar_model_runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["r1"],
+        num_computed_tokens_cpu=np.array([0], dtype=np.int32),
+    )
+    tpu_ar_model_runner.query_start_loc_np = np.array([0, 2], dtype=np.int32)
+    tpu_ar_model_runner._omni_chunk_req_slice = (0, 1)
+
+    class _MixedStageModel:
+        def __call__(self, **kwargs: Any) -> torch.Tensor:
+            return torch.zeros(4, 8)
+
+        def make_omni_output(self, hidden: torch.Tensor) -> OmniOutput:
+            return OmniOutput(
+                text_hidden_states=hidden,
+                multimodal_outputs={
+                    "codes": {"audio": torch.arange(8).reshape(2, 4)},
+                    "audio": [torch.ones(16)],
+                    "sr": 24000,
+                },
+            )
+
+    tpu_ar_model_runner.model = _MixedStageModel()
+    tpu_ar_model_runner.forward_model(torch.zeros(4, dtype=torch.long), torch.arange(4))
+
+    base_out = ModelRunnerOutput(
+        req_ids=["r1"],
+        sampled_token_ids=[[7]],
+    )
+    sched_out = SimpleNamespace(finished_req_ids=set(), scheduled_new_reqs=[])
+    monkeypatch.setattr(TPUModelRunner, "execute_model", lambda self, *a, **kw: None)
+    monkeypatch.setattr(
+        TPUModelRunner, "sample_tokens", lambda self, *a, **kw: base_out
+    )
+
+    # execute_model returning None must preserve staged chunk outputs for sample_tokens.
+    tpu_ar_model_runner._begin_omni_data_plane_step(sched_out)
+    assert tpu_ar_model_runner._with_omni_connector_output(None) is None
+    result = tpu_ar_model_runner.sample_tokens()
+
+    assert isinstance(result, OmniModelRunnerOutput)
+    assert result.omni_connector_output is adapter.data_plane.connector_output
+    assert result.inter_stage_outputs is None
+    assert result.multimodal_outputs is not None
+    assert set(result.multimodal_outputs[0].keys()) == {"audio", "sr"}
+    # full_payload_token_ranges present -> routed via data_plane.publish_output
+    assert len(adapter.data_plane.events) == 2
+    assert adapter.data_plane.events[0] == ("reserve", ["r1"])
+    pub = adapter.data_plane.events[1]
+    assert pub[0] == "publish_output"
+    assert pub[1] == ["r1"]
+    assert pub[2] == [[7]]
+    assert set(pub[3][0].keys()) == {"codes.audio"}
+    assert pub[4] == {"r1": (0, 2)}
+    assert pub[5] is True
+
+
+def test_sync_step_without_token_ranges_calls_adapter_publish_step_outputs(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    adapter = _FakeAdapter()
+    tpu_ar_model_runner._omni_data_plane_adapter = adapter  # type: ignore[assignment]
+    base_out = ModelRunnerOutput(
+        req_ids=["r1"],
+        sampled_token_ids=[[5]],
+    )
+    result = tpu_ar_model_runner._with_omni_connector_output(base_out)
+    assert isinstance(result, OmniModelRunnerOutput)
+    assert result.omni_connector_output is adapter.data_plane.connector_output
+    assert adapter.events == [("publish_step_outputs", ["r1"], [[5]], None)]
+
+
+def test_async_step_reserves_before_returning_and_publishes_on_get_output(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    adapter = _FakeAdapter()
+    tpu_ar_model_runner._omni_data_plane_adapter = adapter  # type: ignore[assignment]
+    tpu_ar_model_runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["r1"],
+        num_computed_tokens_cpu=np.array([3], dtype=np.int32),
+    )
+    tpu_ar_model_runner.query_start_loc_np = np.array([0, 1], dtype=np.int32)
+    tpu_ar_model_runner._omni_chunk_req_slice = (0, 1)
+
+    class _ThinkerModel:
+        def __call__(self, **kwargs: Any) -> torch.Tensor:
+            return torch.zeros(4, 8)
+
+        def make_omni_output(self, hidden: torch.Tensor) -> OmniOutput:
+            return OmniOutput(
+                text_hidden_states=hidden,
+                multimodal_outputs={
+                    "hidden_states": {"layers": {24: torch.ones(4, 8)}}
+                },
+            )
+
+    tpu_ar_model_runner.model = _ThinkerModel()
+    tpu_ar_model_runner.forward_model(torch.zeros(4, dtype=torch.long), torch.arange(4))
+
+    pending_out = ModelRunnerOutput(
+        req_ids=["r1"],
+        sampled_token_ids=[],
+    )
+    materialized_out = ModelRunnerOutput(
+        req_ids=["r1"],
+        sampled_token_ids=[[99]],
+    )
+    async_out = AsyncTPUModelRunnerOutput.__new__(AsyncTPUModelRunnerOutput)
+    async_out._model_runner_output = pending_out
+    async_out.get_output = lambda: materialized_out  # type: ignore[method-assign]
+
+    wrapped = tpu_ar_model_runner._with_omni_connector_output(async_out)
+    assert isinstance(wrapped, _OmniAsyncTPUModelRunnerOutput)
+    # Main thread reserved output BEFORE get_output() ran, without publishing yet.
+    assert adapter.data_plane.events == [("reserve", ["r1"])]
+
+    final = wrapped.get_output()
+    assert isinstance(final, OmniModelRunnerOutput)
+    assert final.sampled_token_ids == [[99]]
+    assert final.omni_connector_output is adapter.data_plane.connector_output
+    assert len(adapter.data_plane.events) == 2
+    pub = adapter.data_plane.events[1]
+    assert pub[0] == "publish_output"
+    assert pub[1] == ["r1"]
+    assert pub[2] == [[99]]
+    assert pub[3][0]["hidden_states.layer_24"].shape == (1, 8)
+    assert pub[4] == {"r1": (3, 4)}
+    assert pub[5] is True
+
+
+def test_release_shm_resources_and_shutdown_delegate_to_adapter(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    adapter = _FakeAdapter()
+    tpu_ar_model_runner._omni_data_plane_adapter = adapter  # type: ignore[assignment]
+    assert tpu_ar_model_runner.release_omni_shm_resources(["r1", "r2"]) == 2
+    tpu_ar_model_runner.shutdown()
+    assert tpu_ar_model_runner._omni_data_plane_adapter is None
+    assert tpu_ar_model_runner._omni_data_plane is None
+    assert tpu_ar_model_runner.release_omni_shm_resources(["r3"]) == 0
+    assert adapter.events == [("release_shm", ["r1", "r2"]), ("shutdown",)]
+
+
+def test_single_stage_skips_inter_stage_only_capture_and_non_driver_d2h(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    assert tpu_ar_model_runner._omni_data_plane_adapter is None
+    assert tpu_ar_model_runner._omni_data_plane is None
+    tpu_ar_model_runner.is_driver_worker = False
+    assert tpu_ar_model_runner._is_omni_data_transfer_rank() is False
+    tpu_ar_model_runner.is_driver_worker = True
+    assert tpu_ar_model_runner._is_omni_data_transfer_rank() is True
+
+    tpu_ar_model_runner.input_batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["r1"],
+        num_computed_tokens_cpu=np.array([0], dtype=np.int32),
+    )
+    tpu_ar_model_runner.query_start_loc_np = np.array([0, 2], dtype=np.int32)
+    tpu_ar_model_runner._omni_chunk_req_slice = (0, 1)
+    tpu_ar_model_runner.model = _StageModel(torch.zeros(4, 8))
+
+    tpu_ar_model_runner.forward_model(torch.zeros(4, dtype=torch.long), torch.arange(4))
+    assert tpu_ar_model_runner._omni_chunk_outputs == []

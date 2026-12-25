@@ -46,7 +46,7 @@ from vllm_torchtpu.envs import env_bool, env_int, env_with_choices
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
-from vllm_omni_torchtpu.kernels.megakernels.wan_vae_whole import (
+from vllm_omni_torchtpu.kernels.megakernels.wan.wan_vae_whole import (
     _MESH_H,
     _MESH_W,
     _WORLD_SIZE,

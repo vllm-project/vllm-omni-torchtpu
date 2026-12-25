@@ -33,7 +33,7 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 from jax import lax  # noqa: E402
 
-from vllm_omni_torchtpu.kernels.megakernels import (  # noqa: E402
+from vllm_omni_torchtpu.kernels.megakernels.wan import (  # noqa: E402
     wan_vae_whole as wvk,
 )
 from vllm_omni_torchtpu.patches import wan_vae_whole as wvp  # noqa: E402
@@ -909,7 +909,7 @@ import torch
 from diffusers import AutoencoderKLWan
 from jax.sharding import PartitionSpec as P
 
-from vllm_omni_torchtpu.kernels.megakernels import wan_vae_whole as wvk
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_vae_whole as wvk
 
 assert len(jax.devices()) == 8, jax.devices()
 t_lat = 5
@@ -982,7 +982,7 @@ from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
-from vllm_omni_torchtpu.kernels.megakernels import wan_vae_whole as wvk
+from vllm_omni_torchtpu.kernels.megakernels.wan import wan_vae_whole as wvk
 
 assert len(jax.devices()) == 8, jax.devices()
 rng = np.random.default_rng(7)

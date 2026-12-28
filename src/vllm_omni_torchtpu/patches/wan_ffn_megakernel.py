@@ -49,7 +49,9 @@ _MODE_CHOICES = ["mouter_up"]
 
 
 def _nouter_cfg() -> Any:
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import FfnNOuterV2Config
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ffn_nouter_v2 import (
+        FfnNOuterV2Config,
+    )
 
     bn_up = env_int(f"{WAN_MK_FFN_ENV}_BN_UP", 1536)()
     bm_dn = env_int(f"{WAN_MK_FFN_ENV}_BM_DN", 512)()
@@ -114,7 +116,7 @@ def _is_broadcast_mod(t: Any, batch: int, dim: int) -> bool:
 
 
 def _has_valid_weight(mod: Any, *, subchunks: bool) -> bool:
-    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_kn_tile_pack
 
     w = getattr(mod, "weight", None)
     if isinstance(w, torch.Tensor) and w.numel() == 0:
@@ -168,8 +170,8 @@ class _PendingFfn:
 
 def _install_ffn(block: Any, *, cfg: Any, replace_weights: bool) -> None:
     """Replace ``block.norm3`` / ``block.ffn`` forwards with deferring ones."""
-    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_kn_tile_pack
+    from vllm_omni_torchtpu.kernels.megakernels.wan.ffn_nouter_v2 import (
         wan_ffn_nouter_v2_op,
     )
 

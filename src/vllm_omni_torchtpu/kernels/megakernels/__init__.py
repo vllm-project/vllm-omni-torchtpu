@@ -11,9 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU v7x Pallas megakernels for Wan2.2 T2V diffusion inference.
-
-Ported from upstream PR #54 by Jitendra Jalwaniya.
-"""
-
-from __future__ import annotations
+"""Pallas megakernels, one sub-package per model family."""

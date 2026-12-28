@@ -59,6 +59,7 @@ Defaults that apply to every recipe below:
 | `Qwen/Qwen-Image` | Text-to-image | Any `v7x` slice (1 device) | Single device | `512×512` / 10 steps | [`test_qwen_image_nightly.py`](../tests/models/qwen_image/test_qwen_image_nightly.py) |
 | `Qwen/Qwen-Image-Edit-2511` | Image editing | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `1024×1024` / 20 steps ([vllm-torchtpu#1432](https://github.com/vllm-project/vllm-torchtpu/pull/1432), [vllm-torchtpu#1748](https://github.com/vllm-project/vllm-torchtpu/pull/1748)); `512×512` / 10 steps (nightly, 1 device) | [`test_qwen_image_nightly.py`](../tests/models/qwen_image/test_qwen_image_nightly.py) |
 | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Image-to-video | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `480×832`, 81 frames / 40 steps ([vllm-torchtpu#1432](https://github.com/vllm-project/vllm-torchtpu/pull/1432) benchmark); `480×832`, 17 frames / 2 steps (nightly, 1 device) | [`test_wan_nightly.py`](../tests/models/wan/test_wan_nightly.py) |
+| `Wan-AI/Wan2.2-Animate-14B-Diffusers` | Character animation | `v7x-8` (1 host, 8 devices) or any `v7x` slice (1 device) | `Ulysses=8` (default `guidance_scale=1.0`, no CFG); or single device | `720×1280`, 77 frames / 20 steps (`Ulysses=8` and 1 device); `480×832`, 17 frames / 2 steps (nightly golden, 1 device and `Ulysses=8`) | [`test_wan_animate_components.py`](../tests/models/wan/test_wan_animate_components.py), [`test_wan_animate_nightly.py`](../tests/models/wan/test_wan_animate_nightly.py) |
 | `Lightricks/LTX-2` | Text-to-video (with audio) | `v7x-8` (1 host, 8 devices) | `CFG=2, Ulysses=4` | `704×1280`, 121 frames / 40 steps | [vllm-torchtpu#2297](https://github.com/vllm-project/vllm-torchtpu/pull/2297), [vllm-torchtpu#2298](https://github.com/vllm-project/vllm-torchtpu/pull/2298) |
 
 ## `black-forest-labs/FLUX.1-dev` (`1 device`, `TP=8`, `CFG=2, TP=4`)
@@ -299,6 +300,50 @@ curl -s http://localhost:8000/v1/videos/sync \
 > (Text-Image-to-Video, 5B) and the Wan2.1 T2V, I2V, and VACE checkpoints are
 > covered by the [`tests/models/wan/`](../tests/models/wan) tests on a single
 > device.
+
+## `Wan-AI/Wan2.2-Animate-14B-Diffusers` (`Ulysses=8`)
+
+Character animation (`mode="animate"`) on `v7x-8` (8 logical devices) with
+`Ulysses=8` (default `guidance_scale=1.0`, no CFG). Validated by component
+parity tests in
+[`tests/models/wan/test_wan_animate_components.py`](../tests/models/wan/test_wan_animate_components.py)
+and against a CPU fp32 golden video (`480×832`, 17 frames, 2 steps,
+`guidance_scale` 1.0, seed 42, single device and `Ulysses=8`) in
+[`tests/models/wan/test_wan_animate_nightly.py`](../tests/models/wan/test_wan_animate_nightly.py):
+
+```bash
+vllm serve Wan-AI/Wan2.2-Animate-14B-Diffusers \
+  --omni \
+  --usp 8 \
+  --stage-init-timeout 600 \
+  --init-timeout 1800 \
+  --port 8000
+```
+
+Request: pass the reference character image and the preprocessed pose and face
+videos in `input_references` (pose video first, then face video; preprocessed
+with Wan2.2's `process_pipepline.py`). `/v1/videos/sync` returns the MP4:
+
+```bash
+curl -s http://localhost:8000/v1/videos/sync \
+  -F "prompt=视频中的人在做动作" \
+  -F "input_references=@src_ref.png" \
+  -F "input_references=@src_pose.mp4" \
+  -F "input_references=@src_face.mp4" \
+  -F "size=1280x720" \
+  -F "fps=30" \
+  -F "num_frames=77" \
+  -F "num_inference_steps=20" \
+  -F "guidance_scale=1.0" \
+  -F "seed=42" \
+  -o output.mp4
+```
+
+> [!TIP]
+> **Single device**: omit `--usp 8` to run on one TPU device.
+>
+> **Mode support**: only `mode="animate"` is currently supported; `"replace"`
+> mode (background and mask video) is rejected with an error.
 
 ## `Lightricks/LTX-2` (`CFG=2, Ulysses=4`)
 

@@ -40,8 +40,9 @@ class OmniDataPlaneAdapter:
     reused as soon as its request finishes, so it cannot identify a request
     across steps.
 
-    Create one only for a stage that ``needs_omni_connector``: the data plane
-    opens the stage connector and starts its transport threads on construction.
+    Create one only for a stage that ``uses_native_mrv2_data_plane``: the data
+    plane opens the stage connector and starts its transport threads on
+    construction.
     """
 
     def __init__(self, vllm_config: Any, model_config: Any) -> None:
@@ -49,7 +50,7 @@ class OmniDataPlaneAdapter:
         # Decoded ``additional_information`` of every live request. vLLM's
         # runner has no slot for it; the stage hooks read it from here.
         self.req_additional_info: dict[str, dict[str, Any]] = {}
-        self._async_chunk = bool(getattr(model_config, "async_chunk", False))
+        self._async_chunk = bool(model_config.async_chunk)
         self._begun_step: OmniSchedulerOutput | None = None
         self._closed = False
 
@@ -63,7 +64,6 @@ class OmniDataPlaneAdapter:
         """
         if scheduler_output is self._begun_step:
             return
-        self._begun_step = scheduler_output
         finished = scheduler_output.finished_req_ids
         # The scheduler lists the requests that ended on their own; every
         # other finished request was aborted, errored or ignored.
@@ -89,6 +89,7 @@ class OmniDataPlaneAdapter:
         self.complete_or_abort_requests(
             finished - resubmitted, terminal_req_ids=terminal - resubmitted
         )
+        self._begun_step = scheduler_output
 
     def register_requests_and_receive_inputs(
         self, scheduler_output: OmniSchedulerOutput
@@ -107,7 +108,7 @@ class OmniDataPlaneAdapter:
             # plane, keep what is already held for it.
             if req_id not in self.req_additional_info:
                 self.req_additional_info[req_id] = _resolve_additional_information(
-                    getattr(new_req, "additional_information", None)
+                    new_req.additional_information
                 )
             self.data_plane.register_request(new_req)
         self.data_plane.register_receivers(scheduler_output.pending_input_registrations)

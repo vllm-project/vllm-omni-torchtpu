@@ -685,7 +685,7 @@ def test_can_use_fast_path_accepts_canonical_720p(
     monkeypatch.setattr(wvp, "dist", _fake_dist(rank=5))
     _stub_pixel_policy(monkeypatch, None)
     vae = _canonical_vae_stub()
-    for t_lat in (5, 7, 21):
+    for t_lat in (4, 5, 6, 7, 20, 21):
         z = _FakeTpuLatents((1, 16, t_lat, 90, 160))
         assert wvp._can_use_whole_vae_fast_path(vae, z, "world", None) == (True, 5)
     assert not hasattr(vae, wvp._FALLBACK_LOGGED_ATTR)
@@ -702,8 +702,8 @@ def test_can_use_fast_path_accepts_canonical_720p(
         ("channels", "latent shape"),
         ("480p", "latent shape"),
         ("t_lat_1", "frame count"),
+        ("t_lat_2", "frame count"),
         ("t_lat_3", "frame count"),
-        ("t_lat_even", "frame count"),
         ("patch_size", "patch_size"),
         ("dist_uninit", "world size"),
         ("world_4", "world size"),
@@ -735,10 +735,10 @@ def test_can_use_fast_path_declines_and_logs_reason(
         z_kwargs["shape"] = (1, 16, 21, 60, 104)
     elif case == "t_lat_1":
         z_kwargs["shape"] = (1, 16, 1, 90, 160)
+    elif case == "t_lat_2":
+        z_kwargs["shape"] = (1, 16, 2, 90, 160)
     elif case == "t_lat_3":
         z_kwargs["shape"] = (1, 16, 3, 90, 160)
-    elif case == "t_lat_even":
-        z_kwargs["shape"] = (1, 16, 6, 90, 160)
     elif case == "patch_size":
         vae.config.patch_size = 2
     elif case == "dist_uninit":
@@ -1164,3 +1164,216 @@ def test_packed_conv3d_pallas_interpret_matches_lax_conv3d() -> None:
     assert proc.returncode == 0, proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("INTERPRET_OK")]
     assert len(lines) == 1, proc.stdout[-2000:]
+
+
+def test_even_t_lat_causal_pad_and_slice_to_original_frames(
+    clean_vae_whole: tuple[Any, Any, Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even t_lat (e.g. 20 for 77 frames) pads one trailing latent frame and slices."""
+    autoenc_cls, _, _, _ = clean_vae_whole
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_ENV, "1")
+    assert wvp.apply_wan_vae_whole_patches() is True
+    monkeypatch.setattr(
+        wvp,
+        "_get_or_pack_weights",
+        lambda vae: (torch.zeros((1,), dtype=torch.bfloat16),),
+    )
+    monkeypatch.setattr(wvp, "_runtime_unsupported_reason", lambda vmem_bytes: None)
+    monkeypatch.setattr(wvp, "synchronize_tensors", lambda tensors, wait=False: None)
+    monkeypatch.setattr(
+        wvp, "_can_use_whole_vae_fast_path", lambda vae, z, group, on_chunk: (True, 0)
+    )
+
+    seen_t_lat: list[int] = []
+
+    def _fake_build_op(got_t_lat: int, vmem_bytes: int):
+        seen_t_lat.append(got_t_lat)
+        t_out_padded = 1 + (got_t_lat - 1) * 4
+
+        def _op(z_loc, rank_sh, *weights):
+            del z_loc, rank_sh, weights
+            frames = torch.arange(t_out_padded, dtype=torch.bfloat16).view(
+                1, t_out_padded, 1, 1, 1
+            )
+            return frames.expand(1, t_out_padded, 360, 320, 3).contiguous()
+
+        return _op
+
+    monkeypatch.setattr(wvp, "_build_whole_vae_jax_op", _fake_build_op)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _noop_opts(opts: dict[str, str]):
+        del opts
+        yield
+
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={"get_pallas_mesh": object()},
+        compiler_attrs={"custom_compiler_options": _noop_opts},
+    )
+    ps_mod = types.ModuleType("vllm_omni.diffusion.distributed.parallel_state")
+    ps_mod.get_world_group = lambda: SimpleNamespace(cpu_group="host_group")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, ps_mod.__name__, ps_mod)
+
+    def _fake_gather(tensor, gather_list=None, dst=0, group=None):
+        del dst, group
+        if gather_list is not None:
+            for buf in gather_list:
+                buf.copy_(tensor)
+
+    monkeypatch.setattr(torch.distributed, "gather", _fake_gather)
+
+    vae = SimpleNamespace(
+        distributed_executor=SimpleNamespace(parallel_size=8, group="dummy"),
+        is_distributed_enabled=lambda: True,
+        _tpu_wan_vae_jax_whole_rank_cache={
+            (0, "cpu"): torch.tensor([0], dtype=torch.int32)
+        },
+    )
+    z = torch.zeros((1, 16, 20, 90, 160), dtype=torch.bfloat16)
+    (out,) = autoenc_cls.tiled_decode(vae, z, return_dict=False)
+    assert seen_t_lat == [21]
+    assert tuple(out.shape) == (1, 3, 77, 720, 1280)
+    assert int(out[0, 0, 76, 0, 0]) == 76
+
+
+def test_wan_vae_encode_jax_weights_and_guards(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    diffusers = pytest.importorskip("diffusers")
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_vae_encode_jax as wve
+
+    torch.manual_seed(0)
+    vae = diffusers.AutoencoderKLWan()
+    packed = wve._extract_encoder_weights(vae)
+    assert packed is not None
+    w_bf16, w_f32, layout_spec = packed
+    assert w_bf16.dtype == torch.bfloat16 and w_bf16.ndim == 1
+    assert w_f32.dtype == torch.float32 and w_f32.ndim == 1
+    assert len(layout_spec) > 60
+    assert wve._extract_encoder_weights(diffusers.AutoencoderKLWan(base_dim=16)) is None
+
+    # CPU / wrong shape guards return None cleanly and log once per VAE.
+    caplog.set_level("WARNING", logger=wve._logger.name)
+    assert wve.try_whole_vae_encode(vae, torch.zeros((1, 3, 77, 720, 1280))) is None
+    assert (
+        wve.try_whole_vae_encode_frames(
+            vae, np.zeros((77, 720, 1280, 3), dtype=np.uint8), torch.device("cpu")
+        )
+        is None
+    )
+    assert len(caplog.records) == 1
+
+    # CPU-offloaded weights on a TPU call return None instead of crashing.
+    offloaded_vae = SimpleNamespace(
+        config=SimpleNamespace(patch_size=None, is_residual=False),
+        dtype=torch.bfloat16,
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: wve._WORLD_SIZE)
+    _stub_torch_tpu(monkeypatch, pallas_attrs={"get_pallas_mesh": object()})
+    monkeypatch.setattr(
+        wve,
+        "_get_or_pack_enc_weights",
+        lambda _v: (
+            torch.zeros(1, dtype=torch.bfloat16),
+            torch.zeros(1, dtype=torch.float32),
+            (),
+        ),
+    )
+    fake_tpu_dev = SimpleNamespace(type="tpu")
+    caplog.clear()
+    assert (
+        wve._prepare_whole_vae_encode(offloaded_vae, 77, 720, 1280, fake_tpu_dev)
+        is None
+    )
+    assert len(caplog.records) == 1
+    assert "CPU-offloaded" in caplog.records[0].message
+
+
+def test_wan_vae_encode_run_op_accepts_o3(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from vllm_omni_torchtpu.kernels.megakernels.wan import wan_vae_encode_jax as wve
+
+    seen_opts: list[dict[str, str]] = []
+
+    @contextmanager
+    def _record_opts(opts: dict[str, str]):
+        seen_opts.append(dict(opts))
+        yield
+
+    _stub_torch_tpu(
+        monkeypatch, compiler_attrs={"custom_compiler_options": _record_opts}
+    )
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_OPT_ENV, "O3")
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", lambda *a, **k: None)
+
+    out_tensor = torch.zeros(1)
+    got = wve._run_encode_op(
+        lambda *args: (out_tensor,),
+        torch.zeros(1),
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.bfloat16),
+        torch.zeros(1, dtype=torch.float32),
+    )
+    assert got is out_tensor
+    assert seen_opts == [{"xla_optimization_level": "O3"}]
+
+
+def test_wan_vae_encode_2d_causal_conv_matches_3d() -> None:
+    """Verify the 3x 2D NHWC causal conv decomposition matches 3D NDHWC conv."""
+    rng = np.random.default_rng(3)
+    t_len, h, w, ci, co = 7, 8, 10, 6, 4
+    x = jnp.asarray(rng.standard_normal((t_len, h, w, ci)) * 0.5, jnp.bfloat16)
+    w_dhwio = jnp.asarray(rng.standard_normal((3, 3, 3, ci, co)) * 0.2, jnp.bfloat16)
+    bias = jnp.asarray(rng.standard_normal((co,)) * 0.1, jnp.bfloat16)
+
+    xp = jnp.pad(x, ((2, 0), (1, 1), (1, 1), (0, 0)))
+    ref = (
+        lax.conv_general_dilated(
+            xp[None],
+            w_dhwio,
+            (1, 1, 1),
+            "VALID",
+            dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+            preferred_element_type=jnp.float32,
+        )[0].astype(jnp.bfloat16)
+        + bias
+    )
+
+    xh = jnp.pad(x, ((0, 0), (1, 1), (1, 1), (0, 0)))
+    y = lax.conv_general_dilated(
+        xh,
+        w_dhwio[2],
+        (1, 1),
+        "VALID",
+        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        preferred_element_type=jnp.float32,
+    )
+    y = y.at[1:].add(
+        lax.conv_general_dilated(
+            xh[:-1],
+            w_dhwio[1],
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            preferred_element_type=jnp.float32,
+        )
+    )
+    y = y.at[2:].add(
+        lax.conv_general_dilated(
+            xh[:-2],
+            w_dhwio[0],
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            preferred_element_type=jnp.float32,
+        )
+    )
+    got = y.astype(jnp.bfloat16) + bias
+    np.testing.assert_allclose(
+        np.asarray(got, np.float32), np.asarray(ref, np.float32), rtol=0, atol=1e-2
+    )

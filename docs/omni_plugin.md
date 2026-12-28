@@ -35,6 +35,7 @@ architecture natively, the plugin defers to it.
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE` | `"0"` | Enable the opt-in 8-rank whole-VAE Pallas Mosaic decoder for Wan2.2 720p decode on TPU. |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `"O1"` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `"60416"` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
+| `VLLM_OMNI_WAN_VAE_JAX_ENCODE` | `"0"` | Enable the opt-in 8-rank 2x4 spatial-sharded JAX Wan2.2 720p VAE encoder (used by `WanAnimatePipeline` for pose/segment encoding on TPU). Slices per-rank 360x320 `uint8` tiles on host before transfer and uses `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` for compilation. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN` | `0` | Enable the opt-in Wan2.2 Pallas FFN megakernel (`mouter_up` + rolling `W_dn`) on TPU v7x (skipped if detected chip VMEM < kernel budget). Output is **not** bit-identical to OFF because LN3, tanh-GELU, and `b_up` run in FP32 instead of BF16. With `REPLACE_WEIGHTS=0`, packed FFN weights are held alongside PyTorch weights (~11 GB extra HBM across 40 blocks x 2 experts). |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_MODE` | `mouter_up` | FFN megakernel mode (`mouter_up`). |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_NORM_1PASS` | `0` | Use single-pass FP32 variance in fused LN3 (`one_pass_norm`). |
@@ -59,8 +60,9 @@ hold; otherwise the stock decode runs and the reason is logged once per VAE:
 - One 1280x720 video per decode (latents `(1, 16, T, 90, 160)`), BF16, the
   canonical 16-channel Wan VAE decoder, no `on_chunk` callback, no
   `patch_size`, no pixel output policy.
-- `8k+1` frames with `k >= 2` (17, 25, ..., 81). Only 81 frames has been
-  validated on TPU.
+- `4k+1` frames with `k >= 3` (`t_lat >= 4`, including 77-frame Wan2.2-Animate
+  and 81-frame Wan2.2 T2V/I2V; even `t_lat` pads one trailing causal frame and
+  slices back to `4k+1` frames on host). Validated on TPU at 77 and 81 frames.
 
 The decoder weights are repacked once per VAE object into the kernel layout
 and kept on the VAE for its lifetime (about 141 MiB per rank on top of the

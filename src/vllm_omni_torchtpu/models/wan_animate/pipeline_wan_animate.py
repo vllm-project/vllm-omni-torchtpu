@@ -24,6 +24,7 @@ a preprocessed pose video and face video. The "replace" mode is rejected.
 """
 
 import dataclasses
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
@@ -60,7 +61,9 @@ from vllm_omni.diffusion.worker.request_batch import (
 )
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
+from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
 from vllm_omni_torchtpu.models.wan_animate.transformer_wan_animate import (
     WanAnimateTransformer3DModel,
@@ -79,6 +82,7 @@ PREV_SEGMENT_CONDITIONING_FRAMES = 1
 FACE_SIZE = 512  # motion_encoder_size of the released checkpoint
 SPATIAL_MULTIPLE = 16  # VAE stride 8 times patch size 2
 WARMUP_FRAMES = 5
+_ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES = 8
 
 
 # --------------------------------------------------------------------------- #
@@ -86,33 +90,48 @@ WARMUP_FRAMES = 5
 # --------------------------------------------------------------------------- #
 def _read_video(
     source: str | Sequence[PIL.Image.Image], max_frames: int | None
-) -> list[PIL.Image.Image]:
+) -> list[PIL.Image.Image] | list[np.ndarray]:
     if not isinstance(source, str):
         return [frame.convert("RGB") for frame in source[:max_frames]]
     import av
 
-    frames: list[PIL.Image.Image] = []
+    frames: list[np.ndarray] = []
     with av.open(source) as container:
-        for frame in container.decode(video=0):
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        for frame in container.decode(stream):
             if max_frames is not None and len(frames) >= max_frames:
                 break
-            frames.append(frame.to_image())
+            frames.append(frame.to_ndarray(format="rgb24"))
     return frames
 
 
+def _frame_size(frame: PIL.Image.Image | np.ndarray) -> tuple[int, int]:
+    """Return (width, height) for either a PIL image or an HWC ndarray."""
+    if isinstance(frame, np.ndarray):
+        return int(frame.shape[1]), int(frame.shape[0])
+    return frame.width, frame.height
+
+
 def _resize_frames(
-    frames: list[PIL.Image.Image], width: int, height: int
+    frames: Sequence[PIL.Image.Image | np.ndarray], width: int, height: int
 ) -> np.ndarray:
     """uint8 (frames, height, width, 3), resized like diffusers' VideoProcessor."""
     lanczos = PIL.Image.Resampling.LANCZOS
-    return np.stack(
-        [
-            np.asarray(
-                f if f.size == (width, height) else f.resize((width, height), lanczos)
-            )
-            for f in frames
-        ]
-    )
+    out = np.empty((len(frames), height, width, 3), dtype=np.uint8)
+    for i, f in enumerate(frames):
+        if isinstance(f, np.ndarray):
+            if f.shape[1] == width and f.shape[0] == height:
+                out[i] = f
+            else:
+                out[i] = np.asarray(
+                    PIL.Image.fromarray(f).resize((width, height), lanczos)
+                )
+        elif f.size == (width, height):
+            out[i] = np.asarray(f)
+        else:
+            out[i] = np.asarray(f.resize((width, height), lanczos))
+    return out
 
 
 def letterbox(image: PIL.Image.Image, width: int, height: int) -> PIL.Image.Image:
@@ -215,8 +234,9 @@ def get_wan_animate_pre_process_func(
                 f"The driving video is too short: {len(pose)} frames."
             )
 
-        width = params.width or pose[0].width // SPATIAL_MULTIPLE * SPATIAL_MULTIPLE
-        height = params.height or pose[0].height // SPATIAL_MULTIPLE * SPATIAL_MULTIPLE
+        pose_w, pose_h = _frame_size(pose[0])
+        width = params.width or pose_w // SPATIAL_MULTIPLE * SPATIAL_MULTIPLE
+        height = params.height or pose_h // SPATIAL_MULTIPLE * SPATIAL_MULTIPLE
         if width % SPATIAL_MULTIPLE or height % SPATIAL_MULTIPLE:
             raise OmniClientError(
                 f"width and height must be multiples of {SPATIAL_MULTIPLE}, got "
@@ -266,8 +286,9 @@ class SegmentPlan:
 
 def _to_pixels(frames: np.ndarray, device: torch.device) -> torch.Tensor:
     """uint8 (F, H, W, 3) to fp32 (1, 3, F, H, W) in [-1, 1]."""
-    video = torch.tensor(frames).permute(3, 0, 1, 2).unsqueeze(0)
-    return (video.contiguous().float() / 127.5 - 1.0).to(device)
+    # Transfer uint8 (4x smaller than fp32) to device before converting/scaling.
+    video = torch.tensor(frames, device=device).permute(3, 0, 1, 2).unsqueeze(0)
+    return video.float() / 127.5 - 1.0
 
 
 class WanAnimatePipeline(Wan22I2VPipeline):
@@ -317,7 +338,18 @@ class WanAnimatePipeline(Wan22I2VPipeline):
 
     def _encode_video(self, pixels: torch.Tensor) -> torch.Tensor:
         """Normalized VAE latents (posterior mode) of a video in [-1, 1]."""
-        encoded = self.vae.encode(pixels.to(self.vae.dtype))
+        x = pixels.to(self.vae.dtype)
+        if env_bool("VLLM_OMNI_WAN_VAE_JAX_ENCODE", False)():
+            from vllm_omni_torchtpu.kernels.megakernels.wan.wan_vae_encode_jax import (
+                try_whole_vae_encode,
+            )
+
+            moments = try_whole_vae_encode(self.vae, x)
+            if moments is not None:
+                latents = moments[:, : self.vae.config.z_dim].float()
+                mean, std = self._latent_stats(latents)
+                return (latents - mean) / std
+        encoded = self.vae.encode(x)
         latents = retrieve_latents(encoded, sample_mode="argmax").float()
         mean, std = self._latent_stats(latents)
         return (latents - mean) / std
@@ -332,6 +364,16 @@ class WanAnimatePipeline(Wan22I2VPipeline):
 
     def encode_pose(self, pose_frames: np.ndarray) -> torch.Tensor:
         """Latents of one segment of the pose video, (1, 16, T, h, w)."""
+        if env_bool("VLLM_OMNI_WAN_VAE_JAX_ENCODE", False)():
+            from vllm_omni_torchtpu.kernels.megakernels.wan.wan_vae_encode_jax import (
+                try_whole_vae_encode_frames,
+            )
+
+            moments = try_whole_vae_encode_frames(self.vae, pose_frames, self.device)
+            if moments is not None:
+                latents = moments[:, : self.vae.config.z_dim].float()
+                mean, std = self._latent_stats(latents)
+                return (latents - mean) / std
         return self._encode_video(_to_pixels(pose_frames, self.device))
 
     def encode_prev_segment(
@@ -348,6 +390,17 @@ class WanAnimatePipeline(Wan22I2VPipeline):
         frames: an all-gray video under an all-zero mask.
         """
         known = 0 if prev_frames is None else prev_frames.shape[2]
+        if known == 0:
+            cache: OrderedDict[tuple[Any, ...], torch.Tensor] | None = getattr(
+                self, "_zero_prev_segment_cache", None
+            )
+            if cache is None:
+                cache = OrderedDict()
+            key = (segment_length, height, width, self.vae.dtype, self.device)
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
         video = torch.zeros(
             (1, 3, segment_length - known, height, width), device=self.device
         )
@@ -360,7 +413,18 @@ class WanAnimatePipeline(Wan22I2VPipeline):
         if known:
             frame_mask[:, : (known - 1) // 4 + 1] = 1
         mask = frame_mask.view(1, 4, -1, 1, 1).to(latents.device)
-        return torch.cat([mask.expand(-1, -1, -1, *latents.shape[3:]), latents], dim=1)
+        result = torch.cat(
+            [mask.expand(-1, -1, -1, *latents.shape[3:]), latents], dim=1
+        )
+        if known == 0:
+            if result.device.type == "tpu":
+                synchronize_tensors([result], wait=False)
+            cache[key] = result
+            cache.move_to_end(key)
+            while len(cache) > _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+            self._zero_prev_segment_cache = cache
+        return result
 
     def encode_motion(
         self, face_frames: np.ndarray, *, blank: bool = False

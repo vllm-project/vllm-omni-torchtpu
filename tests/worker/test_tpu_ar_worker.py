@@ -30,6 +30,10 @@ from vllm_omni_torchtpu.platform import OmniTpuPlatform
 from vllm_omni_torchtpu.worker.base import OmniTPUWorkerBase
 from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
 from vllm_omni_torchtpu.worker.tpu_ar_worker import TPUARWorker
+from vllm_omni_torchtpu.worker.tpu_generation_model_runner import (
+    TPUGenerationModelRunner,
+)
+from vllm_omni_torchtpu.worker.tpu_generation_worker import TPUGenerationWorker
 
 
 def test_tpu_ar_worker_wiring():
@@ -43,8 +47,8 @@ def test_tpu_ar_worker_wiring():
 
 @pytest.mark.parametrize(
     "worker_cls",
-    [OmniTPUWorkerBase, TPUARWorker],
-    ids=["base", "ar_worker"],
+    [OmniTPUWorkerBase, TPUARWorker, TPUGenerationWorker],
+    ids=["base", "ar_worker", "generation_worker"],
 )
 @pytest.mark.parametrize(
     ("method", "args"),
@@ -110,32 +114,70 @@ def _fake_runner_init(self, vllm_config, device, **kwargs):
     self.vllm_config = vllm_config
     self.model_config = vllm_config.model_config
     self.speculative_config = vllm_config.speculative_config
+    self.enforce_eager = True
     self.device = device
 
 
-def test_tpu_ar_worker_init_device_builds_ar_model_runner(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _make_omni_vllm_config(
+    *,
+    model_stage: str = "code2wav",
+    stage_id: int = 1,
+    async_chunk: bool = False,
+    requires_full_payload_input: bool = False,
+    max_model_len: int = 1024,
+    max_num_seqs: int = 1,
+    max_num_batched_tokens: int = 1024,
+    max_num_scheduled_tokens: int | None = None,
+    async_scheduling: bool = False,
+    speculative_config=None,
+    parallel_kwargs: dict[str, int] | None = None,
+) -> SimpleNamespace:
     model_config = OmniModelConfig.__new__(OmniModelConfig)
     for name, value in {
         "dtype": torch.bfloat16,
-        "model_stage": "thinker",
-        "stage_id": 0,
-        "requires_full_payload_input": False,
+        "model_stage": model_stage,
+        "stage_id": stage_id,
+        "async_chunk": async_chunk,
+        "max_model_len": max_model_len,
+        "requires_full_payload_input": requires_full_payload_input,
         "custom_process_next_stage_input_func": None,
         "stage_connector_config": None,
     }.items():
         object.__setattr__(model_config, name, value)
 
-    vllm_config = SimpleNamespace(
+    return SimpleNamespace(
         model_config=model_config,
         cache_config=SimpleNamespace(cache_dtype="auto"),
-        parallel_config=ParallelConfig(),
+        parallel_config=ParallelConfig(**(parallel_kwargs or {})),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=async_scheduling,
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_scheduled_tokens=max_num_scheduled_tokens,
+        ),
         compilation_config=SimpleNamespace(compile_ranges_endpoints=[]),
         profiler_config=SimpleNamespace(torch_profiler_dir=None),
-        speculative_config=None,
+        speculative_config=speculative_config,
         additional_config={},
     )
+
+
+@pytest.mark.parametrize(
+    ("worker_cls", "runner_cls", "model_stage", "stage_id"),
+    [
+        (TPUARWorker, TPUARModelRunner, "thinker", 0),
+        (TPUGenerationWorker, TPUGenerationModelRunner, "code2wav", 1),
+    ],
+    ids=["ar_worker", "generation_worker"],
+)
+def test_omni_worker_init_device_builds_model_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_cls: type[OmniTPUWorkerBase],
+    runner_cls: type,
+    model_stage: str,
+    stage_id: int,
+) -> None:
+    vllm_config = _make_omni_vllm_config(model_stage=model_stage, stage_id=stage_id)
 
     monkeypatch.setattr("vllm_torchtpu.patch_registry.apply", lambda *_, **__: None)
     monkeypatch.setattr(
@@ -160,7 +202,7 @@ def test_tpu_ar_worker_init_device_builds_ar_model_runner(
     )
     monkeypatch.setattr(TPUModelRunner, "__init__", _fake_runner_init)
 
-    worker = TPUARWorker(
+    worker = worker_cls(
         vllm_config=vllm_config,
         local_rank=0,
         rank=0,
@@ -171,8 +213,8 @@ def test_tpu_ar_worker_init_device_builds_ar_model_runner(
     with patch.dict(os.environ):
         worker.init_device()
 
-    assert isinstance(worker.model_runner, TPUARModelRunner)
+    assert isinstance(worker.model_runner, runner_cls)
     assert (worker.model_runner.model_stage, worker.model_runner.stage_id) == (
-        "thinker",
-        0,
+        model_stage,
+        stage_id,
     )

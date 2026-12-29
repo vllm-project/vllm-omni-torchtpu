@@ -15,5 +15,6 @@
 
 Laid out like ``vllm_omni/worker``: ``base`` holds the Omni worker base,
 ``tpu_model_runner`` the shared runner base, and one module per stage kind
-(``tpu_ar_*`` for autoregressive stages).
+(``tpu_ar_*`` for autoregressive stages, ``tpu_generation_*`` for
+non-autoregressive generation stages).
 """

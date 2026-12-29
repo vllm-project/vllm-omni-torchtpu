@@ -49,7 +49,10 @@ except ImportError:
     _lc.KEEP_VLLM_LAYOUT_ATTR = KEEP_VLLM_LAYOUT_ATTR  # type: ignore[attr-defined]
     _lc.WEIGHT_FLIPPED_ATTR = WEIGHT_FLIPPED_ATTR  # type: ignore[attr-defined]
 
-from vllm_omni_torchtpu.kernels.megakernels import ffn_nouter_v2, wan_kn_tile_pack
+from vllm_omni_torchtpu.kernels.megakernels.wan import (
+    ffn_nouter_v2,
+    wan_kn_tile_pack,
+)
 from vllm_omni_torchtpu.patches import wan_ffn_megakernel
 
 

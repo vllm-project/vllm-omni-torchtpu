@@ -905,6 +905,14 @@ def test_upstream_signatures_match_patch_assumptions() -> None:
     )
 
     def _params(fn: Any) -> list[str]:
+        fn = inspect.unwrap(fn)
+        # tests/conftest.py applies _patch_wan_fresh_timestep, whose wrapper
+        # does not use @functools.wraps; peel its ``forward`` closure cell so
+        # we inspect upstream WanTransformer3DModel.forward directly.
+        if getattr(fn, "_tpu_fresh_timestep_patched", False) and fn.__closure__:
+            free = dict(zip(fn.__code__.co_freevars, fn.__closure__))
+            if "forward" in free:
+                fn = inspect.unwrap(free["forward"].cell_contents)
         return list(inspect.signature(fn).parameters)
 
     # _extract_transformer_inputs reads args[2] / args[3].

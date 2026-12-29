@@ -478,6 +478,10 @@ class WanAnimatePipeline(Wan22I2VPipeline):
             segment_length=params.extra_args["segment_frame_length"],
             overlap=params.extra_args["prev_segment_conditioning_frames"],
         )
+        if params.output_type == "latent" and plan.num_segments > 1:
+            raise OmniClientError(
+                "output_type='latent' needs a video of a single segment."
+            )
         guidance_scale, _ = resolve_wan_guidance_scales(
             params, default_guidance_scale=1.0
         )
@@ -504,8 +508,12 @@ class WanAnimatePipeline(Wan22I2VPipeline):
         for segment in range(plan.num_segments):
             indices = plan.frame_indices(segment)
             if segment > 0 or latents is None:
-                shape = (1, *reference.shape[1:])
-                shape = (1, 16, (plan.segment_length - 1) // 4 + 2, *shape[3:])
+                shape = (
+                    1,
+                    16,
+                    (plan.segment_length - 1) // 4 + 2,
+                    *reference.shape[3:],
+                )
                 latents = randn_tensor(
                     shape,
                     generator=generator,
@@ -546,10 +554,6 @@ class WanAnimatePipeline(Wan22I2VPipeline):
                 negative=negative,
             )
             if params.output_type == "latent":
-                if plan.num_segments > 1:
-                    raise OmniClientError(
-                        "output_type='latent' needs a video of a single segment."
-                    )
                 segments.append(latents)
                 break
             if current_omni_platform.is_available():

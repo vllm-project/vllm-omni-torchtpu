@@ -98,6 +98,114 @@ def test_registered_with_vllm_omni() -> None:
     assert get_diffusion_post_process_func(od_config) is not None
 
 
+def test_registration_defers_to_existing_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni.diffusion import model_metadata, registry
+    from vllm_omni.model_extras import registry as extras_registry
+
+    sentinel_model = ("upstream_pkg", "upstream_mod", "UpstreamWanAnimate")
+    sentinel_meta = model_metadata.DiffusionModelMetadata(final_output_type="video")
+    sentinel_extra = {"reference_image_size_resolver": lambda **_: False}
+
+    monkeypatch.setitem(registry._DIFFUSION_MODELS, WAN_ANIMATE_ARCH, sentinel_model)
+    monkeypatch.setitem(
+        model_metadata._DIFFUSION_MODEL_METADATA, WAN_ANIMATE_ARCH, sentinel_meta
+    )
+    monkeypatch.setitem(extras_registry._EXTRA_SPECS, WAN_ANIMATE_ARCH, sentinel_extra)
+
+    def _unexpected_register(*args, **kwargs):
+        raise AssertionError("register_diffusion_model should not be called")
+
+    monkeypatch.setattr(registry, "register_diffusion_model", _unexpected_register)
+
+    register_omni_models()
+
+    assert registry._DIFFUSION_MODELS[WAN_ANIMATE_ARCH] is sentinel_model
+    assert model_metadata._DIFFUSION_MODEL_METADATA[WAN_ANIMATE_ARCH] is sentinel_meta
+    assert extras_registry._EXTRA_SPECS[WAN_ANIMATE_ARCH] is sentinel_extra
+
+
+def test_last_frames_cpu_broadcast(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    full = torch.arange(1 * 3 * 5 * 4 * 6, dtype=torch.bfloat16).reshape(1, 3, 5, 4, 6)
+    expected = full[:, :, -2:].to(torch.float32)
+
+    # Non-distributed VAE slices directly without calling dist.broadcast.
+    local_pipe = SimpleNamespace(
+        vae=SimpleNamespace(is_distributed_enabled=lambda: False),
+        device=torch.device("cpu"),
+    )
+    local_out = WanAnimatePipeline._last_frames(local_pipe, full, 2, 4, 6)
+    torch.testing.assert_close(local_out, full[:, :, -2:])
+
+    fake_cpu_group = object()
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(cpu_group=fake_cpu_group),
+    )
+
+    calls: list[tuple[tuple[int, ...], torch.dtype, int, object]] = []
+
+    def _fake_broadcast(
+        tensor: torch.Tensor, src: int = 0, group: object = None
+    ) -> None:
+        assert tensor.device.type == "cpu"
+        assert tensor.is_contiguous()
+        calls.append((tuple(tensor.shape), tensor.dtype, src, group))
+        if not torch.equal(tensor, expected):
+            tensor.copy_(expected)
+
+    monkeypatch.setattr(torch.distributed, "broadcast", _fake_broadcast)
+
+    dist_pipe = SimpleNamespace(
+        vae=SimpleNamespace(is_distributed_enabled=lambda: True),
+        device=torch.device("cpu"),
+    )
+    # Rank 0 (ndim == 5): broadcasts its trailing slice.
+    rank0_out = WanAnimatePipeline._last_frames(dist_pipe, full, 2, 4, 6)
+    torch.testing.assert_close(rank0_out, expected)
+
+    # Non-zero rank (ndim == 1 empty tensor): receives rank 0's trailing slice.
+    other_out = WanAnimatePipeline._last_frames(dist_pipe, torch.empty(0), 2, 4, 6)
+    torch.testing.assert_close(other_out, expected)
+
+    assert calls == [
+        ((1, 3, 2, 4, 6), torch.float32, 0, fake_cpu_group),
+        ((1, 3, 2, 4, 6), torch.float32, 0, fake_cpu_group),
+    ]
+
+
+def test_forward_rejects_multisegment_latent_output_before_encoding() -> None:
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("encoding should not run when latent output is invalid")
+
+    pipe = SimpleNamespace(
+        default_num_inference_steps=20,
+        transformer=SimpleNamespace(dtype=torch.bfloat16),
+        encode_prompt=_must_not_run,
+    )
+    req = SimpleNamespace(
+        num_reqs=1,
+        requests=[SimpleNamespace()],
+        prompts=[{"prompt": "p", "multi_modal_data": {}}],
+        sampling_params=OmniDiffusionSamplingParams(
+            height=480,
+            width=832,
+            num_frames=20,
+            output_type="latent",
+            extra_args={
+                "segment_frame_length": 17,
+                "prev_segment_conditioning_frames": 1,
+            },
+        ),
+    )
+    with pytest.raises(OmniClientError, match="single segment"):
+        WanAnimatePipeline.forward(pipe, req)
+
+
 def test_fresh_timestep_patch_covers_wan_animate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

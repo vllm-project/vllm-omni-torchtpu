@@ -62,7 +62,7 @@ The lanes are defined in
 
 | Model | Validation | Test | Recipe |
 | :--- | :--- | :--- | :--- |
-| `Wan-AI/Wan2.2-Animate-14B-Diffusers` | PR CI (components), Nightly, Multichip | [`test_wan_animate_components.py`](../tests/models/wan/test_wan_animate_components.py), [`test_wan_animate_nightly.py`](../tests/models/wan/test_wan_animate_nightly.py) | [Wan2.2-Animate-14B](v7x_recipes.md#wan-aiwan22-animate-14b-diffusers-ulysses8) |
+| `Wan-AI/Wan2.2-Animate-14B-Diffusers` | PR CI (components) | [`test_wan_animate_components.py`](../tests/models/wan/test_wan_animate_components.py) | [Wan2.2-Animate-14B](v7x_recipes.md#wan-aiwan22-animate-14b-diffusers-ulysses8) |
 
 ## Feature Support
 

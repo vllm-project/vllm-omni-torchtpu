@@ -152,9 +152,12 @@ def test_wrapped_norm1_matches_stock_adaln(
         got = norm1(x, scale, shift)
     assert fake_tpu == ["adaln"]
     assert got.dtype == dtype
-    # BF16: one-ulp rounding flips in the BF16 LN output are allowed.
-    atol = 6e-2 if dtype == torch.bfloat16 else 1e-5
-    torch.testing.assert_close(got.float(), ref.float(), rtol=0, atol=atol)
+    # BF16: one-ulp rounding flips in the BF16 LN output are allowed (1 ULP is
+    # 0.0625 / ~0.78% at magnitude 8..16, which can differ between CPU and TPU).
+    if dtype == torch.bfloat16:
+        torch.testing.assert_close(got.float(), ref.float(), rtol=1e-2, atol=0.0625)
+    else:
+        torch.testing.assert_close(got.float(), ref.float(), rtol=0, atol=1e-5)
 
 
 def _affine_norm2(dtype: torch.dtype) -> nn.LayerNorm:

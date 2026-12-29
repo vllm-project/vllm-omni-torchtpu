@@ -392,6 +392,95 @@ def test_condition_latents_match_diffusers(known: int) -> None:
     torch.testing.assert_close(segment, ref_segment)
 
 
+def test_encode_prev_segment_caches_zero_only() -> None:
+    """First-segment all-zero VAE encode is cached; non-zero prev_frames bypass."""
+    calls = 0
+
+    class _CountingVae(_FakeVae):
+        def encode(self, video: torch.Tensor) -> SimpleNamespace:
+            nonlocal calls
+            calls += 1
+            return super().encode(video)
+
+    ours = SimpleNamespace(vae=_CountingVae(), device=torch.device("cpu"))
+    for name in ("_encode_video", "_latent_stats"):
+        setattr(ours, name, getattr(WanAnimatePipeline, name).__get__(ours))
+
+    seg0_a = WanAnimatePipeline.encode_prev_segment(ours, None, 17, 80, 96)
+    seg0_b = WanAnimatePipeline.encode_prev_segment(ours, None, 17, 80, 96)
+    assert calls == 1
+    assert torch.equal(seg0_a, seg0_b)
+
+    prev = torch.rand(1, 3, 1, 80, 96)
+    seg1 = WanAnimatePipeline.encode_prev_segment(ours, prev, 17, 80, 96)
+    assert calls == 2
+    assert not torch.equal(seg0_a, seg1)
+
+    # Cache is bounded (LRU eviction) so varied shapes cannot grow HBM unboundedly.
+    from vllm_omni_torchtpu.models.wan_animate.pipeline_wan_animate import (
+        _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES,
+    )
+
+    ours._zero_prev_segment_cache.clear()
+    calls = 0
+    for i in range(_ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES):
+        WanAnimatePipeline.encode_prev_segment(ours, None, 17, 64, 64 + 16 * i)
+    assert len(ours._zero_prev_segment_cache) == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES
+    assert calls == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES
+
+    # Touch the oldest entry (i=0) so i=1 becomes least-recently-used.
+    WanAnimatePipeline.encode_prev_segment(ours, None, 17, 64, 64)
+    assert calls == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES
+
+    # Inserting one more evicts i=1, keeping i=0 cached.
+    WanAnimatePipeline.encode_prev_segment(
+        ours, None, 17, 64, 64 + 16 * _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES
+    )
+    assert len(ours._zero_prev_segment_cache) == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES
+    assert calls == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES + 1
+
+    WanAnimatePipeline.encode_prev_segment(ours, None, 17, 64, 64)
+    assert calls == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES + 1  # i=0 still cached
+    WanAnimatePipeline.encode_prev_segment(ours, None, 17, 64, 80)
+    assert calls == _ZERO_PREV_SEGMENT_CACHE_MAX_ENTRIES + 2  # i=1 was evicted
+
+
+def test_read_video_mp4_bit_identical_to_pil(tmp_path) -> None:
+    """Fast PyAV ndarray decode matches PIL frame-by-frame bit-identically."""
+    av = pytest.importorskip("av")
+    from vllm_omni_torchtpu.models.wan_animate.pipeline_wan_animate import (
+        _read_video,
+        _resize_frames,
+    )
+
+    path = str(tmp_path / "tiny.mp4")
+    rng = np.random.default_rng(42)
+    with av.open(path, "w") as container:
+        stream = container.add_stream("mpeg4", rate=16)
+        stream.width, stream.height = 64, 48
+        stream.pix_fmt = "yuv420p"
+        for _ in range(5):
+            arr = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(arr, format="rgb24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    with av.open(path) as container:
+        pil_frames = [f.to_image() for f in container.decode(video=0)][:4]
+    ref_same = np.stack([np.asarray(f) for f in pil_frames])
+    ref_resized = np.stack(
+        [
+            np.asarray(f.resize((96, 80), PIL.Image.Resampling.LANCZOS))
+            for f in pil_frames
+        ]
+    )
+
+    got_frames = _read_video(path, max_frames=4)
+    assert np.array_equal(_resize_frames(got_frames, 64, 48), ref_same)
+    assert np.array_equal(_resize_frames(got_frames, 96, 80), ref_resized)
+
+
 def test_schedule_is_close_to_checkpoint_scheduler() -> None:
     """The checkpoint's scheduler is diffusers' UniPC with flow_shift 5. The port
     uses vLLM-Omni's, which follows Wan's own sigma grid: it starts at 0.999

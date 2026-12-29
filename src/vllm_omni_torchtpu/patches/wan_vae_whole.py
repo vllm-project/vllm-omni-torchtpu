@@ -104,9 +104,13 @@ def _fast_path_decline_reason(
     if bsz != 1 or ch != 16 or h_lat != 90 or w_lat != 160:
         return "latent shape is not (1, 16, T, 90, 160) (single 720p video)", -1
     t_rem = t_lat - 1
-    # Require >= 2 blocks/kernel for exact double-buffered drain.
-    if t_rem < 4 or (t_rem * 2) % 4 != 0 or (t_rem * 4) % 8 != 0:
-        return "latent frame count is not 2k+1 with k >= 2", -1
+    # Require >= 2 blocks/kernel for exact double-buffered drain. Even t_lat
+    # (odd t_rem >= 3, e.g. 77 frames / t_lat=20) is handled by padding one
+    # trailing latent frame (causal decoder: frame t depends only on <= t) and
+    # slicing the output back to 1 + 4 * t_rem frames.
+    t_rem_eff = t_rem + (t_rem % 2)
+    if t_rem < 3 or (t_rem_eff * 2) % 4 != 0 or (t_rem_eff * 4) % 8 != 0:
+        return "latent frame count must be >= 4 (13+ frames)", -1
     cfg = getattr(vae, "config", None)
     if getattr(cfg, "patch_size", None) is not None:
         return "VAE config.patch_size is set", -1
@@ -204,7 +208,9 @@ def _assemble_video(shards: list[torch.Tensor]) -> torch.Tensor:
     )
 
 
-def _gather_video_to_rank0(out_loc: torch.Tensor, rank: int) -> torch.Tensor | None:
+def _gather_video_to_rank0(
+    out_loc: torch.Tensor, rank: int, t_out_orig: int | None = None
+) -> torch.Tensor | None:
     """Gather per-rank ``(1, t_out, 360, 320, 3)`` tiles onto rank 0 only.
 
     Uses the host (gloo) world group: a device ``dist.gather`` deadlocks under
@@ -214,6 +220,8 @@ def _gather_video_to_rank0(out_loc: torch.Tensor, rank: int) -> torch.Tensor | N
     from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 
     shard = out_loc.squeeze(0).cpu()
+    if t_out_orig is not None and shard.shape[0] > t_out_orig:
+        shard = shard[:t_out_orig].contiguous()
     gather_list = (
         [torch.empty_like(shard) for _ in range(_WORLD_SIZE)] if rank == 0 else None
     )
@@ -253,15 +261,20 @@ def _try_whole_vae_decode(
     if hasattr(vae, "clear_cache"):
         vae.clear_cache()
 
+    t_lat_orig = int(z.shape[2])
+    t_out_orig = 1 + (t_lat_orig - 1) * 4
+    pad_t = (t_lat_orig - 1) % 2
+    z_in = torch.cat([z, z[:, :, -1:]], dim=2) if pad_t else z
+
     rh, rw = rank // _MESH_W, rank % _MESH_W
-    hl, wl = z.shape[3] // _MESH_H, z.shape[4] // _MESH_W
+    hl, wl = z_in.shape[3] // _MESH_H, z_in.shape[4] // _MESH_W
     z_loc = (
-        z[:, :, :, rh * hl : (rh + 1) * hl, rw * wl : (rw + 1) * wl]
+        z_in[:, :, :, rh * hl : (rh + 1) * hl, rw * wl : (rw + 1) * wl]
         .permute(0, 2, 3, 4, 1)
         .contiguous()
         .unsqueeze(0)
     )
-    op = _build_whole_vae_jax_op(int(z.shape[2]), vmem_limit_bytes)
+    op = _build_whole_vae_jax_op(int(z_in.shape[2]), vmem_limit_bytes)
     rank_cache: dict[tuple[int, str], torch.Tensor] | None = getattr(
         vae, "_tpu_wan_vae_jax_whole_rank_cache", None
     )
@@ -282,7 +295,9 @@ def _try_whole_vae_decode(
         out_loc = op(z_loc, rank_sh, *weights)
         synchronize_tensors([out_loc], wait=False)
 
-    out = _gather_video_to_rank0(out_loc, rank)
+    out = _gather_video_to_rank0(
+        out_loc, rank, t_out_orig=t_out_orig if pad_t else None
+    )
     if out is None:
         out = z.new_zeros(0)
 

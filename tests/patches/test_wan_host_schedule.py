@@ -257,10 +257,13 @@ def test_host_unipc_registry_scope_and_cpu_schedule(
         is_wan = "wan" in model_arch.lower() or "wan" in mod_folder.lower()
         if is_wan:
             wan_folders.add(mod_folder)
+        module_name = (
+            mod_folder
+            if mod_relname == ""
+            else f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
+        )
         try:
-            importable[model_arch] = importlib.import_module(
-                f"vllm_omni.diffusion.models.{mod_folder}.{mod_relname}"
-            )
+            importable[model_arch] = importlib.import_module(module_name)
         except ImportError:
             if is_wan:
                 raise

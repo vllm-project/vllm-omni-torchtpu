@@ -514,6 +514,12 @@ def apply_omni_tpu_patches() -> None:
     patch_safetensors_load_file_tpu_device()
     _patch_diffusion_master_port_range()
 
+    # Register serving metadata (final_output_type="video", mixed references)
+    # before vllm-omni builds stage configs in the API server / engine process.
+    from vllm_omni_torchtpu.models import register_omni_model_metadata
+
+    register_omni_model_metadata()
+
 
 @run_once
 def apply_omni_model_specific_patches() -> None:
@@ -1061,9 +1067,10 @@ def _patch_wan_fresh_timestep() -> None:
     # Effect (v7x, 480x832x81, 8 cores): first 12-step request 53.0 s -> 26.9 s
     #   (warm: 15.3 s); output is bit-identical.
     # Scope: WanTransformer3DModel (T2V, I2V, TI2V, both A14B experts),
-    #   WanVACETransformer3DModel (overrides forward) and
-    #   WanS2VTransformer3DModel (separate class). The numbers above are T2V;
-    #   the VACE and S2V classes are covered but not measured on TPU.
+    #   WanVACETransformer3DModel and WanAnimateTransformer3DModel (override
+    #   forward) and WanS2VTransformer3DModel (separate class). The numbers
+    #   above are T2V; the VACE and S2V classes are covered but not measured
+    #   on TPU.
     # TODO: remove once torch_tpu passes view offsets as runtime inputs.
     from vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer import (
         WanS2VTransformer3DModel,
@@ -1075,15 +1082,21 @@ def _patch_wan_fresh_timestep() -> None:
         WanVACETransformer3DModel,
     )
 
+    from vllm_omni_torchtpu.models.wan_animate.transformer_wan_animate import (
+        WanAnimateTransformer3DModel,
+    )
+
     for cls in (
         WanTransformer3DModel,
         WanVACETransformer3DModel,
         WanS2VTransformer3DModel,
+        WanAnimateTransformer3DModel,
     ):
         _wrap_fresh_timestep(cls)
     logger.info(
         "Applied TPU patch: fresh timestep buffer for WanTransformer3DModel, "
-        "WanVACETransformer3DModel and WanS2VTransformer3DModel."
+        "WanVACETransformer3DModel, WanS2VTransformer3DModel and "
+        "WanAnimateTransformer3DModel."
     )
 
 

@@ -13,7 +13,14 @@ vLLM's own platform (`TpuPlatform`) comes from `vllm-torchtpu-core`'s
 `torchtpu` entry point in `vllm.platform_plugins`; this package registers no
 vLLM platform plugin, so a `VLLM_PLUGINS` allowlist must name both `torchtpu`
 and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)).
-Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
+Model code normally comes from vLLM-Omni and TPU fixes are applied as runtime
+patches. Models that the pinned vLLM-Omni release does not ship (currently
+`WanAnimatePipeline` for `Wan-AI/Wan2.2-Animate-14B-Diffusers`) live under
+`vllm_omni_torchtpu.models` and are registered via
+`vllm_omni.diffusion.registry.register_diffusion_model` from
+`register_omni_general_plugins`, with serving metadata registered in
+`apply_omni_tpu_patches`; if a newer vLLM-Omni release registers the same
+architecture natively, the plugin defers to it.
 
 ## Environment variables
 

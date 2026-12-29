@@ -28,15 +28,19 @@ def register_omni_general_plugins() -> None:
 
     vLLM-Omni runs its general plugins in every process before it builds or
     warms up a DiffusionEngine, so startup-warmup device sync is installed in
-    the engine process for both uniproc and multiprocess executors. Returns
+    the engine process for both uniproc and multiprocess executors, and the
+    models that this plugin adds (vllm_omni_torchtpu.models) can be resolved
+    wherever vLLM-Omni looks up a pipeline. Returns
     early unless register_omni_tpu_platform() finds TPU chips
     (get_num_chips() > 0); safe to call more than once.
     """
     if register_omni_tpu_platform() is None:
         return
+    from vllm_omni_torchtpu.models import register_omni_models
     from vllm_omni_torchtpu.patches import apply_omni_general_plugin_patches
 
     apply_omni_general_plugin_patches()
+    register_omni_models()
 
 
 __all__ = [

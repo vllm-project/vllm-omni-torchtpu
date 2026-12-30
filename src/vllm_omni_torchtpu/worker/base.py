@@ -18,6 +18,8 @@ from typing import Any
 
 from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
+from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
+
 
 class OmniTPUWorkerBase(TPUWorker):
     """Base TPU worker for vLLM-Omni stages, counterpart of ``OmniGPUWorkerBase``.
@@ -29,6 +31,16 @@ class OmniTPUWorkerBase(TPUWorker):
     HBM KV-cache profiling (``determine_available_memory``) from
     ``TPUWorker``.
     """
+
+    def shutdown(self) -> None:
+        """Close the runner's inter-stage data plane, then shut the worker down."""
+        try:
+            # ``TPUWorker.shutdown`` does not shut its runner down. The runner
+            # is None until init_device builds it.
+            if isinstance(self.model_runner, OmniTPUModelRunner):
+                self.model_runner.shutdown()
+        finally:
+            super().shutdown()
 
     def handle_sleep_task(self, task: Any) -> Any:
         raise NotImplementedError("Sleep mode is not supported for Omni stages on TPU.")

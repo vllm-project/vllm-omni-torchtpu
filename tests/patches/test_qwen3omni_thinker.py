@@ -35,8 +35,10 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 
 from tests.omni_test_utils import restore_class_attrs
+from vllm_omni_torchtpu.mm_static_rows import mm_row_buckets
 from vllm_omni_torchtpu.patches import (
     apply_omni_ar_model_patches,
+    omni_ar_encoder_output_rows,
     precompile_omni_ar_encoders,
     qwen3omni_thinker,
 )
@@ -50,8 +52,10 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_audio_forward_with_encoder_metadata,
     _prepare_audio_encoder_metadata,
     _reachable_audio_buckets,
+    _tokens_per_chunk,
     maybe_patch_qwen3_omni_thinker,
     maybe_precompile_qwen3_omni_audio_encoder,
+    qwen3_omni_audio_encoder_output_rows,
 )
 
 TINY_AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
@@ -578,3 +582,71 @@ def test_precompile_omni_ar_encoders_respects_audio_limit(
     timed = _make_timed_recorder([])
     precompile_omni_ar_encoders(sentinel, 512, multimodal_config=mm_config, timed=timed)
     assert calls == ([(sentinel, 512, timed)] if expect_called else [])
+
+
+@pytest.mark.parametrize(
+    ("max_audio_tokens", "expected_buckets"),
+    [(32, (8, 16, 32)), (8192, _AUDIO_CHUNK_BUCKETS)],
+)
+@torch.no_grad()
+def test_audio_encoder_output_rows_match_bucket_outputs(
+    patched_audio_encoder: None,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    max_audio_tokens: int,
+    expected_buckets: tuple[int, ...],
+) -> None:
+    window_size = tiny_audio_encoder.n_window * 2
+    tokens_per_chunk = _tokens_per_chunk(tiny_audio_encoder, window_size)
+    model = SimpleNamespace(thinker=SimpleNamespace(audio_tower=tiny_audio_encoder))
+    assert qwen3_omni_audio_encoder_output_rows(model, 0) == ()
+    rows = qwen3_omni_audio_encoder_output_rows(model, max_audio_tokens)
+    bucket_rows = {tokens_per_chunk * b for b in expected_buckets}
+    assert rows == tuple(sorted(bucket_rows | set(mm_row_buckets(max_audio_tokens))))
+    # A clip filling the smallest bucket returns that bucket's whole output.
+    bucket = expected_buckets[0]
+    features = torch.zeros((TINY_AUDIO_CONFIG.num_mel_bins, bucket * window_size))
+    output = tiny_audio_encoder.forward_with_encoder_metadata(
+        features,
+        {
+            "chunk_lengths": [window_size] * bucket,
+            "aftercnn_lens": [bucket * tokens_per_chunk],
+        },
+    )
+    assert output.shape[0] == min(bucket_rows)
+
+
+def test_audio_encoder_output_rows_empty_without_patched_encoder(
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+) -> None:
+    with restore_class_attrs(Qwen3OmniMoeAudioEncoder, _PATCHED_ATTRS):
+        model = SimpleNamespace(audio_tower=tiny_audio_encoder)
+        assert qwen3_omni_audio_encoder_output_rows(model, 2048) == ()
+    assert qwen3_omni_audio_encoder_output_rows(SimpleNamespace(), 2048) == ()
+
+
+@pytest.mark.parametrize(
+    ("audio_limit", "expected"),
+    [(None, (104,)), (1, (104,)), (0, ())],
+    ids=["no_mm_config", "audio_enabled", "audio_disabled"],
+)
+def test_omni_ar_encoder_output_rows_respects_audio_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    audio_limit: int | None,
+    expected: tuple[int, ...],
+) -> None:
+    monkeypatch.setattr(
+        qwen3omni_thinker,
+        "qwen3_omni_audio_encoder_output_rows",
+        lambda _model, _budget: (104,),
+    )
+    mm_config = (
+        SimpleNamespace(
+            get_limit_per_prompt=lambda m: audio_limit if m == "audio" else 0
+        )
+        if audio_limit is not None
+        else None
+    )
+    rows = omni_ar_encoder_output_rows(
+        SimpleNamespace(), 512, multimodal_config=mm_config
+    )
+    assert rows == expected

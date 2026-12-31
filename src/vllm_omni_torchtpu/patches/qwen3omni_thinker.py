@@ -45,6 +45,12 @@ from vllm.utils.math_utils import cdiv
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.mm_static_rows import (
+    gather_rows_padded,
+    mm_row_buckets,
+    precompile_gather_rows_padded,
+)
+
 logger = init_logger(__name__)
 
 _QWEN3_OMNI_ARCHS = frozenset(
@@ -427,7 +433,16 @@ def _padded_audio_forward_with_encoder_metadata(
         if is_tpu:
             synchronize_tensors(hidden, wait=False)
         outputs.extend(hidden[start:end] for start, end in valid_spans)
-    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+    if len(outputs) == 1:
+        return outputs[0]
+    if is_tpu:
+        # One host-indexed gather into a power-of-2 row bucket instead of a
+        # torch.cat whose shape depends on every clip's length (see
+        # mm_static_rows); the real rows are a leading view of it.
+        packed = gather_rows_padded(outputs)
+        if packed is not None:
+            return packed[: sum(int(o.shape[0]) for o in outputs)]
+    return torch.cat(outputs, dim=0)
 
 
 def maybe_patch_qwen3_omni_thinker(
@@ -476,6 +491,57 @@ def _reachable_audio_buckets(
         (b for b in _AUDIO_CHUNK_BUCKETS if max_chunks <= b), _AUDIO_CHUNK_BUCKETS[-1]
     )
     return tuple(b for b in _AUDIO_CHUNK_BUCKETS if b <= last_bucket)
+
+
+def patched_audio_tower(model: Any) -> Any:
+    """Return the stage's audio tower if it runs the static-bucket forward."""
+    audio_tower = getattr(getattr(model, "thinker", None) or model, "audio_tower", None)
+    if audio_tower is None:
+        return None
+    forward_with_metadata = getattr(audio_tower, "forward_with_encoder_metadata", None)
+    if (
+        getattr(forward_with_metadata, "__func__", forward_with_metadata)
+        is not _padded_audio_forward_with_encoder_metadata
+    ):
+        return None
+    return audio_tower
+
+
+def qwen3_omni_audio_encoder_output_rows(
+    model: Any, max_audio_tokens: int
+) -> tuple[int, ...]:
+    """Row counts of every tensor the patched audio encoder returns rows of.
+
+    ``_padded_audio_forward_with_encoder_metadata`` returns row slices of one
+    bucket pass's output (``tokens_per_chunk * bucket`` rows, one size per
+    reachable bucket) or of its ``gather_rows_padded`` packing of several
+    spans (one size per row bucket up to ``max_audio_tokens``). These are the
+    sources the runner's row-handle merge reads from.
+
+    Returns:
+        Row counts, or ``()`` when the stage has no patched audio encoder or no
+        audio token budget.
+    """
+    audio_tower = patched_audio_tower(model)
+    if audio_tower is None or max_audio_tokens <= 0:
+        return ()
+    return tuple(
+        sorted(
+            {
+                *_bucket_output_rows(audio_tower, max_audio_tokens),
+                *mm_row_buckets(max_audio_tokens),
+            }
+        )
+    )
+
+
+def _bucket_output_rows(audio_tower: Any, max_audio_tokens: int) -> tuple[int, ...]:
+    """Row counts of the reachable bucket passes' outputs."""
+    tokens_per_chunk = _tokens_per_chunk(audio_tower, audio_tower.n_window * 2)
+    return tuple(
+        tokens_per_chunk * bucket
+        for bucket in _reachable_audio_buckets(audio_tower, max_audio_tokens)
+    )
 
 
 @torch.no_grad()
@@ -527,4 +593,13 @@ def maybe_precompile_qwen3_omni_audio_encoder(
             output = audio_tower.forward_with_encoder_metadata(features, metadata)
             if output.device.type == "tpu":
                 synchronize_tensors(output)
+        if audio_tower.device.type == "tpu":
+            # Packing valid spans of several bucket passes (gather_rows_padded).
+            precompile_gather_rows_padded(
+                _bucket_output_rows(audio_tower, max_audio_tokens),
+                mm_row_buckets(max_audio_tokens),
+                audio_tower.proj2.output_size,
+                dtype,
+                audio_tower.device,
+            )
     return buckets

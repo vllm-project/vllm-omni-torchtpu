@@ -604,6 +604,34 @@ def precompile_omni_ar_encoders(
         )
 
 
+def omni_ar_encoder_output_rows(
+    model: Any,
+    max_encoder_tokens: int,
+    *,
+    multimodal_config: Any = None,
+) -> tuple[int, ...]:
+    """Row counts of every encoder output tensor an AR stage returns rows of.
+
+    Args:
+        model: Loaded stage model (wrapped stage-0 or standalone thinker).
+        max_encoder_tokens: Per-step encoder token budget for bucket sizing.
+        multimodal_config: Optional ``MultiModalConfig`` (``None`` assumes enabled).
+
+    Returns:
+        Row counts of every reachable encoder output (may be empty).
+    """
+    from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+        qwen3_omni_audio_encoder_output_rows,
+    )
+
+    if (
+        multimodal_config is not None
+        and multimodal_config.get_limit_per_prompt("audio") == 0
+    ):
+        return ()
+    return qwen3_omni_audio_encoder_output_rows(model, max_encoder_tokens)
+
+
 def _patch_diffusion_ipc_cpu_pack() -> None:
     # -------------------------------------------------------------------------
     # Upstream torch_tpu Root Cause Tracking:

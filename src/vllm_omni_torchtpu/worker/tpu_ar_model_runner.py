@@ -13,8 +13,10 @@
 # limitations under the License.
 """TPU model runner for autoregressive vLLM-Omni stages."""
 
+import functools
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.sequence import IntermediateTensors
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -22,18 +24,48 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
     needs_omni_connector,
 )
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.mm_static_rows import row_slice
 from vllm_omni_torchtpu.patches import (
     apply_omni_ar_model_patches,
+    omni_ar_encoder_output_rows,
     precompile_omni_ar_encoders,
 )
+from vllm_omni_torchtpu.patches.qwen3omni_thinker import patched_audio_tower
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
+
+logger = init_logger(__name__)
 
 # Model capability flags that ``GPUARModelRunner`` reads (through
 # ``_model_omni_flag``) to drive the per-step preprocess / postprocess hooks.
 # vLLM-Omni models set them in ``__init__``: the Qwen3-Omni thinker sets both
 # to False, the talker sets both to True.
 _UNSUPPORTED_HOOK_FLAGS = ("has_preprocess", "has_postprocess")
+
+
+@functools.cache
+def _row_handles_supported(device: torch.device) -> bool:
+    """Whether multimodal rows can reach the merge as vllm-torchtpu row handles.
+
+    Needs vllm-torchtpu's ``EncoderEmbeds`` (``runner.mm_encoder_rows``), its
+    static ``_merge_multimodal_embeddings`` and ``padded_embeddings``, which
+    lets that merge read only the valid rows of a token-bucket gather.
+    """
+    if device.type != "tpu":
+        return False
+    import vllm.model_executor.models.utils as vllm_model_utils
+
+    try:
+        from vllm_torchtpu.layers.adapter.multimodal_utils import (  # noqa: F401
+            padded_embeddings,
+        )
+        from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds  # noqa: F401
+    except ImportError:
+        logger.info("vllm-torchtpu has no multimodal row handles; rows stay tensors.")
+        return False
+    return bool(getattr(vllm_model_utils, "_tpu_static_merge_mm_patch", False))
 
 
 class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
@@ -96,7 +128,7 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             )
 
     def capture_model(self) -> None:
-        """Precompile backbone and reachable static encoder buckets on TPU."""
+        """Precompile backbone, static encoder buckets and the row-handle merge."""
         super().capture_model()
         if self.enforce_eager or not self._pp_is_first:
             return
@@ -110,6 +142,157 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
             max_encoder_tokens,
             multimodal_config=self.model_config.multimodal_config,
             timed=self._precompile_timed,
+        )
+        if self._audio_row_handles():
+            with self._precompile_timed("multimodal row handles"):
+                self._precompile_mm_row_handles(max_encoder_tokens)
+
+    def _audio_row_handles(self) -> bool:
+        """Whether this stage's audio rows reach the merge as row handles.
+
+        Only for the patched Qwen3-Omni audio encoder: its output shapes are
+        the ones warmed up, and its model merges audio rows through the vLLM
+        merge that ``padded_embeddings`` applies to. ``False`` when the audio
+        limit per prompt is 0: the stage then has no audio rows.
+        """
+        mm_config = self.model_config.multimodal_config
+        return (
+            self.supports_mm_inputs
+            and (mm_config is None or mm_config.get_limit_per_prompt("audio") != 0)
+            and _row_handles_supported(self.device)
+            and patched_audio_tower(self.get_model()) is not None
+        )
+
+    def post_profile_hbm_reserves(self) -> Any:
+        """Reserve HBM for the padding of cached audio encoder outputs too.
+
+        ``mm_encoder_rows.hbm_reserve_bytes`` covers ``MMEncoderManager``
+        outputs only. ``gather_rows_padded`` pads a call of N >= 64 rows by
+        fewer than N, so one encoder cache size in rows covers it. Not
+        covered: smaller calls, padded to 64 rows, and outputs that stay whole
+        while one of their items is cached (as without row handles); copying
+        items out, as ``MMEncoderManager.own_rows`` does, would compile per
+        item length.
+        """
+        reserves = super().post_profile_hbm_reserves()
+        if (
+            not self._pp_is_first
+            or self.mm_budget is None
+            or not self._audio_row_handles()
+            or reserves.encoder_rows
+        ):
+            return reserves
+        row_bytes = (
+            self.model_config.get_hidden_size() * self.model_config.dtype.itemsize
+        )
+        return reserves._replace(
+            encoder_rows=self.mm_budget.encoder_cache_size * row_bytes
+        )
+
+    def _gather_mm_embeddings(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[list[Any], torch.Tensor]:
+        """Return the step's multimodal rows as row handles.
+
+        Upstream: ``GPUModelRunner._gather_mm_embeddings`` returns one row slice
+        of an encoder output per scheduled item; ``TPUModelRunner.execute_model``
+        then ``torch.cat``s them and the merge gathers from the result, both
+        keyed on the step's multimodal row count, so every new mix of clip
+        lengths compiled them again. As vllm-torchtpu's ``EncoderRows`` (the
+        encoder output plus host row indices), ``execute_model`` slices them on
+        the host and merges them with ``EncoderEmbeds.gather``, whose programs
+        take their shapes from the encoder output and the token bucket only.
+        """
+        mm_embeds, is_mm_embed = super()._gather_mm_embeddings(*args, **kwargs)
+        if mm_embeds and self._audio_row_handles():
+            handles = self._as_row_handles(mm_embeds)
+            if handles is not None:
+                return handles, is_mm_embed
+        return mm_embeds, is_mm_embed
+
+    def _as_row_handles(self, mm_embeds: list[Any]) -> list[Any] | None:
+        """``mm_embeds`` as ``EncoderRows``, or ``None`` to keep them as they are.
+
+        Only row slices of audio encoder outputs become handles. A step with
+        anything else (vision items, prompt embeddings) keeps the upstream path.
+        Items that an ``MMEncoderManager`` encoded are row handles already.
+        """
+        from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
+
+        # One tensor per source: EncoderEmbeds groups rows by source identity.
+        sources: dict[int, torch.Tensor] = {}
+        handles = []
+        for embeds in mm_embeds:
+            if isinstance(embeds, EncoderRows):
+                handles.append(embeds)
+                continue
+            # vLLM's gather tags every encoder output with its modality.
+            is_audio = getattr(embeds, "modality", None) == "audio"
+            view = row_slice(embeds) if is_audio else None
+            if view is None:
+                return None
+            base, base_2d, first_row = view
+            source = sources.setdefault(id(base), base_2d)
+            rows = np.arange(first_row, first_row + embeds.shape[0], dtype=np.int64)
+            handles.append(EncoderRows(source, rows))
+        return handles
+
+    @torch.no_grad()
+    def _precompile_mm_row_handles(self, max_encoder_tokens: int) -> None:
+        """Compile the merge of row handles for every encoder output shape.
+
+        Mirrors ``vllm_torchtpu.runner.mm_encoder_rows.precompile`` for encoder
+        outputs that do not come from an ``MMEncoderManager``: one source's
+        gather fused into the merge, at every token bucket; several sources'
+        per-source gathers; and the merge of their rows at every token bucket.
+        """
+        from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds, EncoderRows
+
+        output_rows = sorted(
+            omni_ar_encoder_output_rows(
+                self.get_model(),
+                max_encoder_tokens,
+                multimodal_config=self.model_config.multimodal_config,
+            )
+        )
+        if not output_rows:
+            return
+        hidden_size = self.model_config.get_hidden_size()
+        dtype = self.model_config.dtype
+        one = np.zeros(1, dtype=np.int64)
+
+        def merge(sources: list[torch.Tensor], num_tokens: int) -> None:
+            # A serving chunk's fence discipline (see mm_encoder_rows.precompile).
+            self._wait_input_staging_fence()
+            is_mm = torch.zeros(num_tokens, dtype=torch.bool)
+            is_mm[: len(sources)] = True
+            ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+            parts = [EncoderRows(source, one) for source in sources]
+            _, embeds = self._get_model_inputs(ids, ([EncoderEmbeds(parts)], is_mm))
+            assert embeds is not None
+            synchronize_tensors([embeds])
+            self._record_input_staging_fence()
+
+        def outputs(rows: int, count: int) -> list[torch.Tensor]:
+            return [
+                torch.zeros((rows, hidden_size), dtype=dtype).to(self.device)
+                for _ in range(count)
+            ]
+
+        # Two sources fill two placeholders, which a 1-token bucket lacks.
+        shared = [n for n in self.num_tokens_paddings if n >= 2]
+        for rows in output_rows:
+            source = outputs(rows, 1)
+            for num_tokens in self.num_tokens_paddings:
+                merge(source, num_tokens)
+            if shared:
+                merge(outputs(rows, 2), shared[0])
+        for num_tokens in shared[1:]:
+            merge(outputs(output_rows[0], 2), num_tokens)
+        logger.info(
+            "Precompiled the multimodal row-handle merge for encoder outputs of "
+            "%s rows.",
+            output_rows,
         )
 
     def forward_model(

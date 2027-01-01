@@ -39,6 +39,24 @@ def _fd_links() -> list[str]:
     return glob.glob("/proc/[0-9]*/fd/*")
 
 
+def _own_fd_links() -> list[str]:
+    """Every open file descriptor of this process."""
+    return glob.glob("/proc/self/fd/*")
+
+
+def own_tpu_device_nodes() -> list[str]:
+    """Sorted unique TPU device nodes currently opened by this process."""
+    nodes: set[str] = set()
+    for link in _own_fd_links():
+        try:
+            target = os.readlink(link)
+        except FileNotFoundError:
+            continue
+        if _TPU_NODE.fullmatch(target):
+            nodes.add(target)
+    return sorted(nodes)
+
+
 def tpu_device_owners() -> dict[str, int]:
     """Device nodes held by a process other than this one.
 

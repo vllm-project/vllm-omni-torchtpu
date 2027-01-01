@@ -127,7 +127,6 @@ def _run(x, params, cos, sin, kv_seq_len, *, weights_kn, axis_size=2, **kwargs):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.skipif(len(jax.devices()) < 2, reason="needs at least 2 JAX devices")
 @pytest.mark.parametrize(
     ("seq_local", "kv_seq_len", "weights_kn", "norm_dtype"),
     [
@@ -138,6 +137,8 @@ def _run(x, params, cos, sin, kv_seq_len, *, weights_kn, axis_size=2, **kwargs):
     ids=["no_padding", "padding", "fp32_norm_weights"],
 )
 def test_matches_the_unfused_modules(seq_local, kv_seq_len, weights_kn, norm_dtype):
+    if len(jax.devices()) < 2:
+        pytest.skip("needs at least 2 JAX devices")
     x, params, cos, sin = _inputs(seq_local, norm_dtype=norm_dtype)
     valid = (seq_local, (kv_seq_len or 2 * seq_local) - seq_local)
     ref = [_reference(x[u], *params, cos[u], sin[u], valid[u]) for u in range(2)]

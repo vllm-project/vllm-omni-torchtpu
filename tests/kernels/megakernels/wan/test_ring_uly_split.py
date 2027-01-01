@@ -45,11 +45,14 @@ def _num_cpu_devices() -> int:
         return 0
 
 
-# Interpret mode inside shard_map needs CPU as the default backend.
-requires_8_cpu_devices = pytest.mark.skipif(
-    jax.default_backend() != "cpu" or _num_cpu_devices() < 8,
-    reason="needs JAX_PLATFORMS=cpu and --xla_force_host_platform_device_count=8",
-)
+def _require_8_cpu_devices() -> None:
+    # Interpret mode inside shard_map needs CPU as the default backend.
+    # Evaluated at test runtime (not collection time) so importing this module
+    # does not initialize JAX's TPU backend in the pytest parent process.
+    if jax.default_backend() != "cpu" or _num_cpu_devices() < 8:
+        pytest.skip(
+            "needs JAX_PLATFORMS=cpu and --xla_force_host_platform_device_count=8"
+        )
 
 
 @functools.cache
@@ -185,9 +188,9 @@ def test_ring_plan_rejects_unaligned_tails(monkeypatch):
     assert ring.ring_plan(18944, 37796, 2, D) is None
 
 
-@requires_8_cpu_devices
 @pytest.mark.parametrize("case", ["clean", "outlier", "large_v"])
 def test_fixed_m_operands(case):
+    _require_8_cpu_devices()
     q, k, v = _qkv(outlier=case == "outlier", seed=3)
     if case == "large_v":
         # One value, on ring rank 1 and the last valid row.
@@ -246,9 +249,9 @@ _BRANCHES = pytest.mark.parametrize(
 )
 
 
-@requires_8_cpu_devices
 @_BRANCHES
 def test_ring_attention_matches_reference(monkeypatch, outlier):
+    _require_8_cpu_devices()
     interpret = pltpu.InterpretParams(detect_races=True)
     _check_ring_attention(monkeypatch, outlier, interpret)
 
@@ -256,17 +259,15 @@ def test_ring_attention_matches_reference(monkeypatch, outlier):
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.nightly
-@pytest.mark.skipif(
-    jax.default_backend() != "tpu" or jax.device_count() < 8,
-    reason="needs the 8 devices of a v7x 2x2x1 slice",
-)
 @_BRANCHES
 def test_ring_attention_matches_reference_on_tpu(monkeypatch, outlier):
+    if jax.default_backend() != "tpu" or jax.device_count() < 8:
+        pytest.skip("needs the 8 devices of a v7x 2x2x1 slice")
     _check_ring_attention(monkeypatch, outlier, interpret=False)
 
 
-@requires_8_cpu_devices
 def test_gqa_mismatched_heads_raises():
+    _require_8_cpu_devices()
     q = jnp.zeros((OUTER, RING, U, U * 4, S_LOCAL, D), jnp.bfloat16)
     kv = jnp.zeros((OUTER, RING, U, U * 2, S_LOCAL, D), jnp.bfloat16)
     st = jnp.zeros((OUTER, RING, U, U * 4, 2 * D), jnp.float32)
@@ -282,8 +283,8 @@ def test_gqa_mismatched_heads_raises():
         )
 
 
-@requires_8_cpu_devices
 def test_ring_size_must_be_two():
+    _require_8_cpu_devices()
     x = jnp.zeros((OUTER, RING, U, U * H, 8, D), jnp.bfloat16)
     mesh = Mesh(np.array(jax.devices("cpu")[:8]).reshape(2, 4), ("batch", "ring"))
     with pytest.raises(ValueError, match="ring size must be 2"):

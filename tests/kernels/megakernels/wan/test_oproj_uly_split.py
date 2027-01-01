@@ -26,12 +26,13 @@ DIM = 1024
 
 
 @pytest.mark.tpu_test
-@pytest.mark.skipif(len(jax.devices()) < 2, reason="needs at least 2 JAX devices")
 @pytest.mark.parametrize(
     ("seq_len", "weights_kn"),
     [(3 * 512, True), (5 * 256, False), (9 * 256, True), (128, True)],
 )
 def test_matches_projection_and_residual(seq_len, weights_kn):
+    if len(jax.devices()) < 2:
+        pytest.skip("needs at least 2 JAX devices")
     rng = np.random.default_rng(seq_len)
 
     def _bf16(*shape, std):

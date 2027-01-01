@@ -47,7 +47,7 @@ import psutil
 import pytest
 import torch
 
-from tests.tpu_release import wait_for_tpu_release
+from tests.tpu_release import own_tpu_device_nodes, wait_for_tpu_release
 
 omni_fixture_lock = threading.Lock()
 
@@ -329,3 +329,17 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
     indexed = sorted(enumerate(items), key=_sort_key)
     items[:] = [item for _, item in indexed]
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Fail fast if test collection opened a TPU device before worker tests run."""
+    if not any(item.get_closest_marker("spawns_tpu_workers") for item in session.items):
+        return
+    held = own_tpu_device_nodes()
+    if held:
+        raise pytest.UsageError(
+            f"pytest parent (pid={os.getpid()}) opened TPU device node(s) "
+            f"{', '.join(held)} during collection, which will block "
+            "spawns_tpu_workers tests. Move import-time / @pytest.mark.skipif "
+            "JAX or torch_tpu device queries inside test bodies or fixtures."
+        )

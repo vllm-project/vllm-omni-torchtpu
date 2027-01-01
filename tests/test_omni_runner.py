@@ -168,3 +168,57 @@ def test_cleanup_test_environment_clears_tpu_bootstrap_env(
 
     for var in _TPU_BOOTSTRAP_ENV_VARS:
         assert var not in os.environ
+
+
+def test_own_tpu_device_nodes_filters_proc_self_fds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests import tpu_release
+
+    links = {
+        "/proc/self/fd/3": "/dev/vfio/5",
+        "/proc/self/fd/4": "/dev/null",
+        "/proc/self/fd/5": "/dev/accel0",
+        "/proc/self/fd/6": "/dev/vfio/5",
+        "/proc/self/fd/7": "/dev/vfio/vfio",
+    }
+    monkeypatch.setattr(
+        tpu_release, "_own_fd_links", lambda: [*links, "/proc/self/fd/99"]
+    )
+
+    def _fake_readlink(path: str) -> str:
+        if path not in links:
+            raise FileNotFoundError(path)
+        return links[path]
+
+    monkeypatch.setattr(tpu_release.os, "readlink", _fake_readlink)
+    assert tpu_release.own_tpu_device_nodes() == ["/dev/accel0", "/dev/vfio/5"]
+
+
+def test_collection_finish_fails_when_parent_holds_tpu_for_worker_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    def _item(spawns: bool) -> Any:
+        marker = object() if spawns else None
+        return SimpleNamespace(
+            get_closest_marker=lambda name: (
+                marker if name == "spawns_tpu_workers" else None
+            )
+        )
+
+    monkeypatch.setattr(omni_conftest, "own_tpu_device_nodes", lambda: ["/dev/vfio/5"])
+
+    # No spawns_tpu_workers items selected -> allowed even if parent holds a TPU node.
+    omni_conftest.pytest_collection_finish(SimpleNamespace(items=[_item(False)]))
+
+    # spawns_tpu_workers item selected + parent holds a TPU node -> fail fast.
+    with pytest.raises(pytest.UsageError, match="/dev/vfio/5"):
+        omni_conftest.pytest_collection_finish(
+            SimpleNamespace(items=[_item(False), _item(True)])
+        )
+
+    # spawns_tpu_workers item selected + parent holds no TPU nodes -> allowed.
+    monkeypatch.setattr(omni_conftest, "own_tpu_device_nodes", lambda: [])
+    omni_conftest.pytest_collection_finish(SimpleNamespace(items=[_item(True)]))
